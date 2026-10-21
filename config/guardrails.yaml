@@ -1,0 +1,17 @@
+timezone: Asia/Kolkata
+email:
+  max_per_domain_per_day: 20
+  send_time: "19:30"
+  one_founder_per_company_per_day: true
+linkedin:
+  max_invites_per_day: 15
+  dm_only_after_accept: true
+x:
+  max_dms_per_day: 10
+social:
+  enabled_env: SOCIAL_ENABLED
+  gap_minutes: [3, 10]
+  active_hours: ["10:00", "20:00"]
+  stop_on: [captcha, login_prompt, unusual_activity]
+stop_contact_on_reply: [not_interested, unsubscribe]
+pause_on_reply: [not_now]

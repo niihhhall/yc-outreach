@@ -1,0 +1,23 @@
+providers:
+  llm: fireworks          # p2: ai_gateway
+  researcher: [tavily, exa]
+  email_finder: [published, pattern, getprospect_csv, exa_agent]
+  verifier: [reoon, millionverifier]
+  mailer: agentmail
+  store: airtable
+  notifier: slack
+  gate: rules             # p2: jev
+models:                   # role -> model (fireworks paths; verify in catalog)
+  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash
+  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash
+  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash
+  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash   # swap to GLM 5.3 Flash path
+limits:                   # free-tier budgets per day
+  tavily_credits: 32
+  reoon_checks: 20
+  exa_usd: 0.35
+copy:
+  sender_name: "{{your name}}"
+  offer: "{{one-line offer}}"
+  gift_url: "{{sheet or Loom link}}"
+  proof: "{{one real result with a number}}"
