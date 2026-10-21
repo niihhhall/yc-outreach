@@ -1,0 +1,340 @@
+"""AirtableStore request/response tests over httpx.MockTransport (no formula evaluation)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+
+from outreach.domain import (
+    Channel,
+    Event,
+    EventType,
+    RecordKind,
+    Stage,
+    SuppressionReason,
+    suppression_for,
+)
+from outreach.domain.stages import identity_sha256
+from outreach.errors import AuthError, ConfigError, NotFoundError, VendorError
+from outreach.services.airtable import AirtableStore, from_record, q, to_fields
+from outreach.services.http import RateLimiter
+from tests.conftest import make_company, make_draft, make_founder
+
+BASE = "appBASE0000000001"
+ROOT = f"https://api.airtable.com/v0/{BASE}"
+AT = datetime(2026, 10, 21, 8, tzinfo=UTC)
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+class Recorder:
+    def __init__(self, *responses: httpx.Response | Handler) -> None:
+        self.responses = list(responses)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        nxt = self.responses.pop(0)
+        return nxt(request) if callable(nxt) else nxt
+
+    def body(self, i: int = -1) -> Any:
+        return json.loads(self.requests[i].content)
+
+    def param(self, name: str, i: int = -1) -> str | None:
+        return self.requests[i].url.params.get(name)
+
+
+def ok(payload: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(200, json=payload)
+
+
+def store_with(rec: Recorder, sleeps: list[float] | None = None) -> AirtableStore:
+    log = sleeps if sleeps is not None else []
+    return AirtableStore(
+        "patTEST",
+        BASE,
+        client=httpx.Client(transport=httpx.MockTransport(rec)),
+        limiter=RateLimiter(rate=1e9),
+        sleep=log.append,
+    )
+
+
+def founder_rec(**fields: Any) -> dict[str, Any]:
+    return {"id": "recFOUNDER0000001", "createdTime": "2026-10-21T00:00:00.000Z", "fields": fields}
+
+
+def test_config_errors() -> None:
+    with pytest.raises(ConfigError, match="AIRTABLE_TOKEN"):
+        AirtableStore("", BASE)
+    with pytest.raises(ConfigError, match="AIRTABLE_BASE_ID"):
+        AirtableStore("pat", "not-a-base")
+
+
+def test_formula_quoting() -> None:
+    assert q("O'Example") == "'O\\'Example'"
+    assert q("a\\b") == "'a\\\\b'"
+
+
+def test_auth_header_and_url() -> None:
+    rec = Recorder(ok(founder_rec(name="Ada Example", company_id="recCOMPANY0000001")))
+    store_with(rec).get_founder("recFOUNDER0000001")
+    req = rec.requests[0]
+    assert req.method == "GET"
+    assert str(req.url) == f"{ROOT}/founders/recFOUNDER0000001"
+    assert req.headers["Authorization"] == "Bearer patTEST"
+
+
+def test_minimal_record_parses_with_defaults() -> None:
+    f = from_record(
+        type(make_founder()), founder_rec(name="Ada Example", company_id="recCOMPANY0000001")
+    )
+    assert f.title is None
+    assert f.email is None
+    assert f.stage is None
+    d = from_record(
+        type(make_draft()),
+        {
+            "id": "recDRAFT000000001",
+            "fields": {"founder_id": "recF", "channel": "email", "body": "x"},
+        },
+    )
+    assert d.approved is False  # unchecked checkbox is omitted by Airtable
+
+
+def test_unknown_and_link_fields_dropped() -> None:
+    f = from_record(
+        type(make_founder()),
+        founder_rec(
+            name="Ada Example",
+            company_id="recCOMPANY0000001",
+            company=["recCOMPANY0000001"],
+            operator_notes="added in the UI",
+        ),
+    )
+    assert f.company_id == "recCOMPANY0000001"
+
+
+def test_create_writes_link_text_id_and_key_never_typecast() -> None:
+    rec = Recorder(
+        lambda r: ok(
+            {"records": [{"id": "recDRAFT000000001", **json.loads(r.content)["records"][0]}]}
+        )
+    )
+    d = store_with(rec).create_draft(make_draft(id=None))
+    body = rec.body()
+    assert "typecast" not in body
+    fields = body["records"][0]["fields"]
+    assert fields["founder"] == ["recFOUNDER0000001"]
+    assert fields["founder_id"] == "recFOUNDER0000001"
+    assert fields["key"] == "recFOUNDER0000001:email"
+    assert fields["approved"] is True
+    assert "sent_at" not in fields  # create omits None
+    assert d.id == "recDRAFT000000001"
+    assert rec.requests[0].method == "POST"
+    assert str(rec.requests[0].url) == f"{ROOT}/drafts"
+
+
+def test_update_sends_null_to_clear() -> None:
+    f = make_founder(title=None)
+    fields = to_fields(f, for_update=True)
+    assert fields["title"] is None
+    assert fields["company"] == ["recCOMPANY0000001"]
+
+
+def test_event_class_rename_and_datetime_format() -> None:
+    e = Event(
+        founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="unsubscribe", at=AT
+    )
+    fields = to_fields(e, for_update=False)
+    assert fields["class"] == "unsubscribe"
+    assert "reply_class" not in fields
+    assert fields["at"] == "2026-10-21T08:00:00.000Z"
+    assert fields["key"] == "recFOUNDER0000001:reply:2026-10-21T08:00:00.000Z"
+    back = from_record(Event, {"id": "recEVENT000000001", "fields": fields})
+    assert back.reply_class == "unsubscribe"
+    assert back.at == AT
+    orphan = to_fields(Event(type=EventType.ERROR, at=AT), for_update=False)
+    assert orphan["key"].startswith("-:error:")
+
+
+def test_find_company_formula_and_paging() -> None:
+    page1 = ok(
+        {
+            "records": [
+                {
+                    "id": "recCOMPANY0000001",
+                    "fields": {"name": "A", "yc_url": "https://www.ycombinator.com/companies/a"},
+                }
+            ],
+            "offset": "itrNEXT",
+        }
+    )
+    page2 = ok(
+        {
+            "records": [
+                {
+                    "id": "recCOMPANY0000002",
+                    "fields": {"name": "B", "yc_url": "https://www.ycombinator.com/companies/b"},
+                }
+            ]
+        }
+    )
+    rec = Recorder(page1, page2)
+    companies = store_with(rec).list_companies(Stage.INTAKE)
+    assert [c.name for c in companies] == ["A", "B"]
+    assert rec.param("filterByFormula", 0) == "{stage}='intake'"
+    assert rec.param("pageSize", 0) == "100"
+    assert rec.param("offset", 0) is None
+    assert rec.param("offset", 1) == "itrNEXT"
+
+    rec2 = Recorder(ok({"records": []}))
+    assert (
+        store_with(rec2).find_company_by_yc_url("https://www.ycombinator.com/companies/a") is None
+    )
+    assert rec2.param("filterByFormula") == "{yc_url}='https://www.ycombinator.com/companies/a'"
+    with pytest.raises(ValueError, match="canonical"):
+        store_with(Recorder()).find_company_by_yc_url("https://www.ycombinator.com/companies/a/")
+
+
+def test_drafts_formula() -> None:
+    f = AirtableStore.drafts_formula
+    assert f() is None
+    assert f(approved=True) == "{approved}=TRUE()"
+    assert f(approved=False, sent=False) == "AND(NOT({approved}), {sent_at}='')"
+    assert f(founder_id="recFOUNDER0000001", sent=True, sent_since=AT) == (
+        "AND({founder_id}='recFOUNDER0000001', {sent_at}!='', "
+        "IS_AFTER({sent_at}, DATETIME_PARSE('2026-10-21T08:00:00.000Z')))"
+    )
+
+
+def test_suppression_query() -> None:
+    rec = Recorder(ok({"records": [{"id": "recSUPP0000000001", "fields": {}}]}))
+    hit = store_with(rec).is_suppressed(
+        email="Ada@Example.com", founder_id="recFOUNDER0000001", x_handle="@ada_example"
+    )
+    assert hit is True
+    e, x = identity_sha256("ada@example.com"), identity_sha256("ada_example")
+    assert rec.param("filterByFormula") == (
+        f"OR({{email_sha256}}='{e}', {{x_sha256}}='{x}', {{founder_id}}='recFOUNDER0000001')"
+    )
+    assert rec.param("maxRecords") == "1"
+    # nothing usable -> no request, not suppressed
+    assert store_with(Recorder()).is_suppressed(email="bad", founder_id="nope") is False
+
+
+def test_add_suppression_key() -> None:
+    s = suppression_for(make_founder(), SuppressionReason.UNSUBSCRIBE, AT)
+    fields = to_fields(s, for_update=False)
+    assert fields["key"] == s.email_sha256
+    assert "email" not in fields  # only hashes are stored
+
+
+def test_invalid_record_id_rejected_before_request() -> None:
+    rec = Recorder()
+    with pytest.raises(ValueError, match="record id"):
+        store_with(rec).get_founder("x' OR 1")
+    with pytest.raises(ValueError, match="record id"):
+        store_with(rec).list_founders("bad")
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize(
+    ("status", "exc"),
+    [(401, AuthError), (403, AuthError), (404, NotFoundError), (422, VendorError)],
+)
+def test_error_mapping(status: int, exc: type[Exception]) -> None:
+    rec = Recorder(
+        httpx.Response(
+            status, json={"error": {"type": "INVALID_VALUE", "message": "ada@example.com"}}
+        )
+    )
+    with pytest.raises(exc) as info:
+        store_with(rec).get_founder("recFOUNDER0000001")
+    assert "ada@example.com" not in str(info.value)  # bodies never echoed
+    if isinstance(info.value, VendorError):
+        assert info.value.retryable is False
+        assert "INVALID_VALUE" in str(info.value)
+
+
+def test_429_waits_30s_then_succeeds() -> None:
+    sleeps: list[float] = []
+    rec = Recorder(httpx.Response(429), ok(founder_rec(name="A", company_id="recC")))
+    store_with(rec, sleeps).get_founder("recFOUNDER0000001")
+    assert sleeps == [30.0]
+
+
+def test_post_not_retried_on_5xx() -> None:
+    rec = Recorder(httpx.Response(503))
+    with pytest.raises(VendorError) as info:
+        store_with(rec).create_company(make_company())
+    assert len(rec.requests) == 1
+    assert info.value.retryable is False
+
+
+def test_batch_create_chunks_of_ten() -> None:
+    def echo(r: httpx.Request) -> httpx.Response:
+        recs = json.loads(r.content)["records"]
+        return ok({"records": [{"id": f"recCOMPANY{i:07d}", **x} for i, x in enumerate(recs)]})
+
+    rec = Recorder(echo, echo, echo)
+    companies = [
+        make_company(yc_url=f"https://www.ycombinator.com/companies/c{i}") for i in range(23)
+    ]
+    out = store_with(rec).create_companies(companies)
+    assert len(out) == 23
+    assert [len(rec.body(i)["records"]) for i in range(3)] == [10, 10, 3]
+
+
+class FakeAirtable:
+    """Tiny stateful fake keyed by record id (no formula evaluation)."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+
+    def __call__(self, r: httpx.Request) -> httpx.Response:
+        rid = r.url.path.rsplit("/", 1)[-1]
+        if r.method == "POST":
+            out = []
+            for i, x in enumerate(json.loads(r.content)["records"]):
+                new_id = f"recFAKE{len(self.rows) + i:010d}"
+                self.rows[new_id] = dict(x["fields"])
+                out.append({"id": new_id, "fields": self.rows[new_id]})
+            return ok({"records": out})
+        if r.method == "PATCH":
+            row = self.rows[rid]
+            for k, v in json.loads(r.content)["fields"].items():
+                if v is None:
+                    row.pop(k, None)
+                else:
+                    row[k] = v
+            return ok({"id": rid, "fields": row})
+        if rid not in self.rows:
+            return httpx.Response(404, json={"error": "NOT_FOUND"})
+        return ok({"id": rid, "fields": self.rows[rid]})
+
+
+def test_stateful_create_get_patch_and_mark_stage() -> None:
+    fake = FakeAirtable()
+    store = AirtableStore(
+        "patTEST", BASE, client=httpx.Client(transport=httpx.MockTransport(fake)),
+        limiter=RateLimiter(rate=1e9), sleep=lambda _s: None,
+    )  # fmt: skip
+    c = store.create_company(make_company())
+    assert c.id is not None
+    c.summary = "Example Co does X."
+    store.update_company(c)
+    assert store.get_company(c.id).summary == "Example Co does X."
+    store.mark_stage(RecordKind.COMPANY, c.id, Stage.RESEARCH)
+    store.mark_stage(RecordKind.COMPANY, c.id, Stage.INTAKE)  # GET, no PATCH (no regression)
+    assert store.get_stage(RecordKind.COMPANY, c.id) is Stage.RESEARCH
+    d = store.create_draft(make_draft(id=None, channel=Channel.LI_DM, subject=None))
+    assert d.id is not None
+    d.approved = False
+    store.update_draft(d)
+    assert store.get_draft(d.id).approved is False
+    with pytest.raises(NotFoundError):
+        store.get_company("recMISSING0000000")

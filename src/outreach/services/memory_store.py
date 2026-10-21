@@ -1,0 +1,177 @@
+"""In-memory Store for tests and `store: memory` dry runs. Returns deep copies."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime
+from typing import TypeVar
+
+from outreach.domain.enums import RecordKind, Stage
+from outreach.domain.models import (
+    Company,
+    Draft,
+    Event,
+    Founder,
+    Record,
+    Suppression,
+    identity_hashes,
+)
+from outreach.domain.stages import check_stage_kind, is_done
+from outreach.errors import NotFoundError
+
+R = TypeVar("R", bound=Record)
+
+
+def new_record_id() -> str:
+    return "rec" + uuid.uuid4().hex[:14]
+
+
+class InMemoryStore:
+    def __init__(self) -> None:
+        self._companies: dict[str, Company] = {}
+        self._founders: dict[str, Founder] = {}
+        self._drafts: dict[str, Draft] = {}
+        self._events: dict[str, Event] = {}
+        self._suppressions: dict[str, Suppression] = {}
+        self._lock = threading.Lock()
+
+    # ---- generic helpers ----
+    def _create(self, table: dict[str, R], rec: R) -> R:
+        with self._lock:
+            rid = new_record_id()
+            stored = rec.model_copy(deep=True, update={"id": rid})
+            table[rid] = stored
+            return stored.model_copy(deep=True)
+
+    @staticmethod
+    def _get(table: dict[str, R], kind: str, id: str) -> R:
+        try:
+            return table[id].model_copy(deep=True)
+        except KeyError:
+            raise NotFoundError(f"{kind} {id} not found") from None
+
+    def _update(self, table: dict[str, R], kind: str, rec: R) -> R:
+        if rec.id is None:
+            raise ValueError(f"{kind} update needs an id")
+        with self._lock:
+            if rec.id not in table:
+                raise NotFoundError(f"{kind} {rec.id} not found")
+            table[rec.id] = rec.model_copy(deep=True)
+            return rec.model_copy(deep=True)
+
+    # ---- companies ----
+    def create_company(self, c: Company) -> Company:
+        return self._create(self._companies, c)
+
+    def get_company(self, id: str) -> Company:
+        return self._get(self._companies, "company", id)
+
+    def find_company_by_yc_url(self, yc_url: str) -> Company | None:
+        for c in self._companies.values():
+            if c.yc_url == yc_url:
+                return c.model_copy(deep=True)
+        return None
+
+    def list_companies(self, stage: Stage | None = None) -> list[Company]:
+        return [
+            c.model_copy(deep=True)
+            for c in self._companies.values()
+            if stage is None or c.stage == stage
+        ]
+
+    def update_company(self, c: Company) -> Company:
+        return self._update(self._companies, "company", c)
+
+    # ---- founders ----
+    def create_founder(self, f: Founder) -> Founder:
+        return self._create(self._founders, f)
+
+    def get_founder(self, id: str) -> Founder:
+        return self._get(self._founders, "founder", id)
+
+    def list_founders(self, company_id: str) -> list[Founder]:
+        return [
+            f.model_copy(deep=True) for f in self._founders.values() if f.company_id == company_id
+        ]
+
+    def update_founder(self, f: Founder) -> Founder:
+        return self._update(self._founders, "founder", f)
+
+    # ---- drafts ----
+    def create_draft(self, d: Draft) -> Draft:
+        return self._create(self._drafts, d)
+
+    def get_draft(self, id: str) -> Draft:
+        return self._get(self._drafts, "draft", id)
+
+    def list_drafts(
+        self,
+        *,
+        founder_id: str | None = None,
+        approved: bool | None = None,
+        sent: bool | None = None,
+        sent_since: datetime | None = None,
+    ) -> list[Draft]:
+        out: list[Draft] = []
+        for d in self._drafts.values():
+            if founder_id is not None and d.founder_id != founder_id:
+                continue
+            if approved is not None and d.approved != approved:
+                continue
+            if sent is not None and (d.sent_at is not None) != sent:
+                continue
+            if sent_since is not None and (d.sent_at is None or d.sent_at <= sent_since):
+                continue
+            out.append(d.model_copy(deep=True))
+        return out
+
+    def update_draft(self, d: Draft) -> Draft:
+        return self._update(self._drafts, "draft", d)
+
+    # ---- events ----
+    def add_event(self, e: Event) -> Event:
+        return self._create(self._events, e)
+
+    def list_events(self, founder_id: str) -> list[Event]:
+        return [
+            e.model_copy(deep=True) for e in self._events.values() if e.founder_id == founder_id
+        ]
+
+    # ---- suppressions ----
+    def add_suppression(self, s: Suppression) -> Suppression:
+        return self._create(self._suppressions, s)
+
+    def is_suppressed(
+        self,
+        *,
+        email: str | None,
+        founder_id: str | None,
+        linkedin_url: str | None = None,
+        x_handle: str | None = None,
+    ) -> bool:
+        hashes = identity_hashes(email=email, linkedin_url=linkedin_url, x_handle=x_handle)
+        for s in self._suppressions.values():
+            if founder_id and s.founder_id == founder_id:
+                return True
+            for key, value in hashes.items():
+                if getattr(s, key) == value:
+                    return True
+        return False
+
+    # ---- stages ----
+    def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:
+        if kind is RecordKind.COMPANY:
+            return self.get_company(record_id).stage
+        return self.get_founder(record_id).stage
+
+    def mark_stage(self, kind: RecordKind, record_id: str, stage: Stage) -> None:
+        check_stage_kind(kind, stage)
+        with self._lock:
+            table: dict[str, Company] | dict[str, Founder]
+            table = self._companies if kind is RecordKind.COMPANY else self._founders
+            rec = table.get(record_id)
+            if rec is None:
+                raise NotFoundError(f"{kind} {record_id} not found")
+            if not is_done(rec.stage, stage):
+                rec.stage = stage

@@ -1,0 +1,248 @@
+"""http retry/rate limit, logging, errors, runner, layering rules."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import logging
+import random
+import threading
+from pathlib import Path
+
+import httpx
+import pytest
+
+from outreach.actions.runner import run_stage
+from outreach.domain import RecordKind, Stage, StageResult
+from outreach.errors import (
+    AuthError,
+    CheckpointError,
+    ConfigError,
+    GuardrailError,
+    LLMParseError,
+    NotFoundError,
+    VendorError,
+)
+from outreach.log import JsonFormatter, current_context, log_context
+from outreach.services.http import RateLimiter, RetryPolicy, send_with_retry
+from outreach.services.memory_store import InMemoryStore
+from tests.conftest import make_company
+from tests.unit.test_airtable import Recorder
+
+SRC = Path(__file__).resolve().parents[2] / "src" / "outreach"
+
+
+# ---------- http ----------
+
+
+def _send(
+    rec: Recorder, *, idempotent: bool, sleeps: list[float], **policy: float
+) -> httpx.Response:
+    client = httpx.Client(transport=httpx.MockTransport(rec))
+    return send_with_retry(
+        client,
+        client.build_request("POST" if not idempotent else "GET", "https://api.example.com/x"),
+        vendor="t",
+        policy=RetryPolicy(jitter=0.0, **policy),  # type: ignore[arg-type]
+        idempotent=idempotent,
+        sleep=sleeps.append,
+        rng=random.Random(1),
+    )
+
+
+def test_backoff_and_retry_after() -> None:
+    sleeps: list[float] = []
+    rec = Recorder(
+        httpx.Response(503),
+        httpx.Response(429, headers={"Retry-After": "7"}),
+        httpx.Response(500),
+        httpx.Response(200),
+    )
+    assert _send(rec, idempotent=True, sleeps=sleeps).status_code == 200
+    assert sleeps == [1.0, 7.0, 4.0]
+
+
+def test_backoff_cap_and_jitter() -> None:
+    p = RetryPolicy(base=1.0, factor=2.0, cap=30.0, jitter=0.2)
+    rng = random.Random(3)
+    for attempt in range(8):
+        d = p.backoff(attempt, rng)
+        assert d <= 36.0
+    assert RetryPolicy(jitter=0.0).backoff(10, rng) == 30.0
+
+
+def test_post_retried_on_connect_error_only() -> None:
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    def read_fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    sleeps: list[float] = []
+    assert (
+        _send(Recorder(boom, httpx.Response(201)), idempotent=False, sleeps=sleeps).status_code
+        == 201
+    )
+    with pytest.raises(VendorError) as info:
+        _send(Recorder(read_fail), idempotent=False, sleeps=sleeps)
+    assert info.value.retryable is False
+    assert _send(Recorder(httpx.Response(500)), idempotent=False, sleeps=sleeps).status_code == 500
+
+
+def test_retries_exhausted() -> None:
+    rec = Recorder(*[httpx.Response(503) for _ in range(4)])
+    with pytest.raises(VendorError) as info:
+        _send(rec, idempotent=True, sleeps=[])
+    assert info.value.retryable is True
+    assert info.value.status == 503
+    assert len(rec.requests) == 4
+
+
+def test_rate_limiter_spacing() -> None:
+    t = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(s: float) -> None:
+        sleeps.append(s)
+        t[0] += s
+
+    lim = RateLimiter(rate=5.0, clock=lambda: t[0], sleep=sleep)
+    for _ in range(3):
+        lim.acquire()
+    assert sleeps == pytest.approx([0.2, 0.2])
+
+
+# ---------- logging ----------
+
+
+def _capture() -> tuple[logging.Logger, io.StringIO]:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger("outreach.test." + str(id(stream)))
+    logger.handlers[:] = [handler]
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger, stream
+
+
+def test_json_log_shape_and_context() -> None:
+    logger, stream = _capture()
+    with log_context(company_id="recC", stage="intake"):
+        with log_context(founder_id="recF", stage="research"):
+            logger.info("inner", extra={"api_key": "secret-value", "attempt": 2})
+        logger.info("outer")
+    logger.info("bare")
+    lines = [json.loads(x) for x in stream.getvalue().splitlines()]
+    assert lines[0]["msg"] == "inner"
+    assert lines[0]["stage"] == "research"
+    assert lines[0]["founder_id"] == "recF"
+    assert lines[0]["company_id"] == "recC"
+    assert lines[0]["api_key"] == "[redacted]"
+    assert lines[0]["attempt"] == 2
+    assert lines[1]["stage"] == "intake"
+    assert lines[1]["founder_id"] is None
+    assert {"ts", "level", "logger", "workflow_id"} <= lines[2].keys()
+    assert lines[2]["company_id"] is None
+
+
+def test_log_context_is_thread_local() -> None:
+    seen: list[str | None] = []
+    with log_context(company_id="recMain"):
+        t = threading.Thread(target=lambda: seen.append(current_context()["company_id"]))
+        t.start()
+        t.join()
+    assert seen == [None]
+
+
+def test_log_context_rejects_unknown() -> None:
+    with pytest.raises(ValueError, match="unknown"), log_context(email="x"):
+        pass
+
+
+# ---------- errors ----------
+
+
+def test_retryable_flags() -> None:
+    for exc in (
+        ConfigError("x"),
+        AuthError("x"),
+        CheckpointError("x"),
+        NotFoundError("x"),
+        GuardrailError(["a"]),
+        LLMParseError("r", "m", [], ""),
+    ):
+        assert exc.retryable is False
+    assert VendorError("v", 503, "x", retryable=True).retryable is True
+    assert GuardrailError(["a", "b"]).reasons == ("a", "b")
+
+
+# ---------- runner ----------
+
+
+def test_runner_skip_mark_and_failure() -> None:
+    store = InMemoryStore()
+    c = store.create_company(make_company())
+    assert c.id is not None
+    calls: list[int] = []
+
+    def ok() -> StageResult:
+        calls.append(1)
+        return StageResult(ok=True, cost=0.01)
+
+    assert run_stage(store, RecordKind.COMPANY, c.id, Stage.INTAKE, ok).ok
+    assert store.get_stage(RecordKind.COMPANY, c.id) is Stage.INTAKE
+    skipped = run_stage(store, RecordKind.COMPANY, c.id, Stage.INTAKE, ok)
+    assert skipped.data == {"skipped": True}
+    assert calls == [1]
+
+    failed = run_stage(
+        store, RecordKind.COMPANY, c.id, Stage.RESEARCH, lambda: StageResult(ok=False, error="x")
+    )
+    assert not failed.ok
+    assert store.get_stage(RecordKind.COMPANY, c.id) is Stage.INTAKE
+
+    def raises() -> StageResult:
+        raise AuthError("bad key")
+
+    with pytest.raises(AuthError):
+        run_stage(store, RecordKind.COMPANY, c.id, Stage.RESEARCH, raises)
+    with pytest.raises(ValueError, match="belongs to"):
+        run_stage(store, RecordKind.FOUNDER, c.id, Stage.INTAKE, ok)
+
+
+# ---------- layering ----------
+
+
+def _imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+    return names
+
+
+@pytest.mark.parametrize("layer", ["domain", "actions", "adapters"])
+def test_layers_never_import_vendor_clients(layer: str) -> None:
+    for path in (SRC / layer).rglob("*.py"):
+        for name in _imports(path):
+            assert not name.startswith(("httpx", "outreach.services", "openai")), (path, name)
+
+
+def test_domain_imports_only_stdlib_pydantic_domain() -> None:
+    import sys
+
+    for path in (SRC / "domain").rglob("*.py"):
+        for name in _imports(path):
+            top = name.split(".")[0]
+            ok = (
+                top in sys.stdlib_module_names
+                or top == "pydantic"
+                or name.startswith("outreach.domain")
+                or name == "__future__"
+            )
+            assert ok, (path, name)
