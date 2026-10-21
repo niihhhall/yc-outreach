@@ -1,0 +1,138 @@
+"""Operator CLI. Config is loaded inside commands, so `outreach --help` needs no config or env."""
+
+from __future__ import annotations
+
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, NoReturn
+
+import typer
+
+from outreach.adapters.store import Store
+from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.domain.enums import SuppressionReason
+from outreach.domain.models import Suppression, identity_hashes, suppression_for
+from outreach.errors import ConfigError, NotFoundError, OutreachError
+from outreach.log import setup_logging
+from outreach.services import factory
+
+app = typer.Typer(
+    name="outreach",
+    help="YC founder-outreach pipeline. One operator approves every send.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+
+ConfigDirOpt = Annotated[
+    Path | None,
+    typer.Option("--config-dir", help="Directory with settings.yaml and guardrails.yaml."),
+]
+
+
+def _fail(message: str, code: int) -> NoReturn:
+    print(message, file=sys.stderr)
+    raise typer.Exit(code)
+
+
+def _load(config_dir: Path | None) -> tuple[AppConfig, EnvSettings]:
+    setup_logging()
+    try:
+        env = EnvSettings()
+        cfg = load_config(config_dir or env.OUTREACH_CONFIG_DIR)
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+    except ValueError as exc:  # pydantic-settings env validation
+        _fail(f"config error: invalid environment: {exc}", 2)
+    return cfg, env
+
+
+def get_store(cfg: AppConfig, env: EnvSettings) -> Store:
+    """Seam for tests."""
+    return factory.build_store(cfg, env)
+
+
+def _not_implemented(command: str) -> NoReturn:
+    _fail(f"outreach {command}: not implemented yet (T12)", 1)
+
+
+@app.command("check-config")
+def check_config(config_dir: ConfigDirOpt = None) -> None:
+    """Validate config/*.yaml and print warnings."""
+    cfg, _ = _load(config_dir)
+    for w in cfg.warnings:
+        print(f"warning: {w}")
+    print("config ok")
+
+
+@app.command()
+def run(
+    input: Annotated[Path, typer.Option("--input", help="File with YC company URLs.")],
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Run the pipeline on a list of YC company URLs."""
+    _load(config_dir)
+    _not_implemented("run")
+
+
+@app.command()
+def status(config_dir: ConfigDirOpt = None) -> None:
+    """Show pipeline status per company."""
+    _load(config_dir)
+    _not_implemented("status")
+
+
+@app.command()
+def send(
+    approved: Annotated[
+        bool, typer.Option("--approved", help="Confirm: send only operator-approved drafts.")
+    ] = False,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Send approved email drafts within guardrail caps."""
+    if not approved:
+        _fail("refusing to send: pass --approved", 2)
+    _load(config_dir)
+    _not_implemented("send")
+
+
+@app.command()
+def suppress(
+    reason: Annotated[SuppressionReason, typer.Option("--reason", help="Why contact stops.")],
+    email: Annotated[str | None, typer.Option("--email")] = None,
+    linkedin: Annotated[str | None, typer.Option("--linkedin")] = None,
+    x: Annotated[str | None, typer.Option("--x", help="X handle or URL.")] = None,
+    founder_id: Annotated[str | None, typer.Option("--founder-id")] = None,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stop all contact with a person forever (unsubscribe, not interested, bounce)."""
+    if not (email or linkedin or x or founder_id):
+        _fail("pass at least one of --email, --linkedin, --x, --founder-id", 2)
+    hashes = identity_hashes(email=email, linkedin_url=linkedin, x_handle=x)
+    given = sum(1 for v in (email, linkedin, x) if v)
+    if given and len(hashes) < given:
+        _fail("an identifier did not parse (check email / linkedin /in/ URL / X handle)", 2)
+    cfg, env = _load(config_dir)
+    now = datetime.now(UTC)
+    try:
+        store = get_store(cfg, env)
+        record: Suppression | None = None
+        if founder_id:
+            try:
+                founder = store.get_founder(founder_id)
+            except NotFoundError:
+                founder = None
+            if founder is not None:
+                base = suppression_for(founder, reason, now)
+                merged = {**base.model_dump(exclude={"id"}), **hashes}
+                record = Suppression.model_validate(merged)
+        if record is None:
+            record = Suppression(founder_id=founder_id, reason=reason, at=now, **hashes)
+        saved = store.add_suppression(record)
+    except OutreachError as exc:
+        _fail(f"suppress failed: {type(exc).__name__}: {exc}", 1)
+    print(f"suppressed: {saved.id}")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

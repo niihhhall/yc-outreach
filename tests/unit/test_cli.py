@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from outreach import cli
+from outreach.config import AppConfig, EnvSettings
+from outreach.domain import SuppressionReason
+from outreach.services.memory_store import InMemoryStore
+from tests.conftest import REPO_CONFIG, edit_yaml, make_founder
+
+runner = CliRunner()
+CFG = ["--config-dir", str(REPO_CONFIG)]
+
+
+def test_help_needs_no_config() -> None:
+    result = runner.invoke(cli.app, ["--help"])
+    assert result.exit_code == 0
+    for cmd in ("run", "status", "send", "suppress", "check-config"):
+        assert cmd in result.output
+
+
+def test_check_config_prints_warnings() -> None:
+    result = runner.invoke(cli.app, ["check-config", *CFG])
+    assert result.exit_code == 0
+    assert "config ok" in result.output
+    assert "vision-capable" in result.output
+
+
+@pytest.mark.parametrize(
+    "args", [["run", "--input", "urls.txt"], ["status"], ["send", "--approved"]]
+)
+def test_stubs_exit_1(args: list[str]) -> None:
+    result = runner.invoke(cli.app, [*args, *CFG])
+    assert result.exit_code == 1
+    assert "not implemented yet (T12)" in result.output
+
+
+def test_send_requires_approved_flag() -> None:
+    result = runner.invoke(cli.app, ["send", *CFG])
+    assert result.exit_code == 2
+    assert "refusing to send" in result.output
+
+
+def test_bad_config_exits_2(config_dir: Path) -> None:
+    edit_yaml(config_dir / "guardrails.yaml", **{"x.max_dms_per_day": 50})
+    result = runner.invoke(cli.app, ["status", "--config-dir", str(config_dir)])
+    assert result.exit_code == 2
+    assert "guardrails.yaml" in result.output
+
+
+@pytest.fixture
+def mem_store(monkeypatch: pytest.MonkeyPatch) -> InMemoryStore:
+    store = InMemoryStore()
+
+    def fake(_cfg: AppConfig, _env: EnvSettings) -> InMemoryStore:
+        return store
+
+    monkeypatch.setattr(cli, "get_store", fake)
+    return store
+
+
+def test_suppress_by_email(mem_store: InMemoryStore) -> None:
+    result = runner.invoke(
+        cli.app, ["suppress", "--email", "Ada@Example.com", "--reason", "unsubscribe", *CFG]
+    )
+    assert result.exit_code == 0, result.output
+    assert "suppressed: rec" in result.output
+    assert "ada@example.com" not in result.output.lower()
+    assert mem_store.is_suppressed(email="ada@example.com", founder_id=None)
+
+
+def test_suppress_by_founder_records_all_identities(mem_store: InMemoryStore) -> None:
+    f = mem_store.create_founder(make_founder(id=None))
+    assert f.id is not None
+    result = runner.invoke(
+        cli.app, ["suppress", "--founder-id", f.id, "--reason", "not_interested", *CFG]
+    )
+    assert result.exit_code == 0, result.output
+    assert mem_store.is_suppressed(email=None, founder_id=None, x_handle="ada_example")
+    assert mem_store.is_suppressed(
+        email=None, founder_id=None, linkedin_url="linkedin.com/in/ada-example"
+    )
+
+
+def test_suppress_validation(mem_store: InMemoryStore) -> None:
+    assert runner.invoke(cli.app, ["suppress", "--reason", "manual", *CFG]).exit_code == 2
+    bad = runner.invoke(
+        cli.app, ["suppress", "--linkedin", "https://example.com/x", "--reason", "manual", *CFG]
+    )
+    assert bad.exit_code == 2
+    assert (
+        runner.invoke(
+            cli.app, ["suppress", "--email", "a@example.com", "--reason", "nope", *CFG]
+        ).exit_code
+        == 2
+    )
+    assert SuppressionReason.MANUAL.value == "manual"
