@@ -4,14 +4,20 @@ providers:
   email_finder: [published, pattern, getprospect_csv, exa_agent]
   verifier: [reoon, millionverifier]
   mailer: agentmail
-  store: airtable
+  store: airtable         # or: memory (dry run, nothing persisted)
   notifier: slack
   gate: rules             # p2: jev
-models:                   # role -> model (fireworks paths; verify in catalog)
-  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash   # swap to GLM 5.3 Flash path
+models:                   # role -> model (Fireworks paths)
+  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash     # TODO verify in Fireworks catalog
+  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash   # TODO verify in Fireworks catalog; must be vision-capable
+  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash   # TODO verify in Fireworks catalog
+  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash    # TODO verify in Fireworks catalog; swap to GLM 5.3 Flash path
+# Roles listed here make `outreach check-config` warn. Remove a role once its model is verified.
+models_unverified: [brain-fast, brain-cheap, brain-vision, brain-writer]
+llm:
+  timeout_s: 60
+  max_retries: 3
+  max_tokens: 4096
 limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20

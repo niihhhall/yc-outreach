@@ -1,6 +1,6 @@
 ---
 name: company-research
-description: Extract founders and company facts from a YC page and website. Use at stages 2–3.
+description: Extract founders and company facts from a YC page and website. Use at stage research.
 ---
 In: company record. Out: founders `[{name, title, linkedin_url, x_handle}]` + `facts[]` (each with source URL).
 1. Researcher.extract([yc_url, website, website/about]) — one Tavily call, basic depth.

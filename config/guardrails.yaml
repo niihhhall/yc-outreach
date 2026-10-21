@@ -1,8 +1,11 @@
+# Enforced in code (src/outreach/guardrails.py). The loader rejects values looser than
+# .kiro/steering/guardrails.md: you can tighten these, never loosen them.
 timezone: Asia/Kolkata
 email:
-  max_per_domain_per_day: 20
+  max_per_domain_per_day: 20      # per SENDING domain
   send_time: "19:30"
   one_founder_per_company_per_day: true
+  warmed_domains: []              # your warmed custom sending domain(s); agentmail.to is rejected
 linkedin:
   max_invites_per_day: 15
   dm_only_after_accept: true
@@ -15,3 +18,9 @@ social:
   stop_on: [captcha, login_prompt, unusual_activity]
 stop_contact_on_reply: [not_interested, unsubscribe]
 pause_on_reply: [not_now]
+compliance:                       # CAN-SPAM: appended to every email by compose_email_body()
+  unsubscribe_text: "Not interested? Reply \"unsubscribe\" and I won't email again."
+  postal_address: "{{sender postal address}}"   # must be a real address before any send
+  list_unsubscribe: true          # mailer sets List-Unsubscribe: <mailto:<sender>?subject=unsubscribe>
+data:
+  retention_days: 90              # founder personal data; suppressions are exempt (opt-out is forever)

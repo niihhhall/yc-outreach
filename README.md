@@ -3,11 +3,28 @@
 Agent pipeline: YC company URLs → founders, verified emails, briefs, and outreach drafts. One operator approves every send.
 
 ## Quick start (Phase 1)
-1. `cp .env.example .env` and fill the Phase 1 keys.
+1. Copy the env file and fill the Phase 1 keys (`FIREWORKS_API_KEY`, `AIRTABLE_TOKEN`, `AIRTABLE_BASE_ID`, …):
+   - Windows: `Copy-Item .env.example .env`
+   - macOS/Linux: `cp .env.example .env`
 2. `uv sync`
-3. Put YC company URLs in `urls.txt`, one per line.
-4. `uv run outreach run --input urls.txt` → review drafts in Airtable/Slack → set `approved`.
-5. `uv run outreach send --approved`
+3. Create the Airtable tables from `.kiro/specs/yc-outreach/design.md` (Data section).
+4. Fill `config/guardrails.yaml` → `email.warmed_domains` and `compliance.postal_address` (sends are blocked until you do), then `uv run outreach check-config`.
+5. Put YC company URLs in `urls.txt`, one per line (git-ignored).
+6. `uv run outreach run --input urls.txt` → review drafts in Airtable/Slack → set `approved`.
+7. `uv run outreach send --approved`
+8. Someone unsubscribes or says no: `uv run outreach suppress --email <addr> --reason unsubscribe`.
+
+`run`, `status` and `send` are stubs until T12.
+
+## Develop
+```
+uv sync
+uv run pre-commit install          # gitleaks + ruff on every commit
+uv run ruff check . && uv run ruff format --check .
+uv run mypy src
+uv run pytest -m "not live"        # unit tests, no network
+uv run pytest -m live              # real vendors; needs .env and a scratch Airtable base
+```
 
 ## Layout
 `src/outreach/{domain,adapters,services,actions,workflows,workers,plugins/social,web}` · config in `config/` · agent context in `.kiro/` and `CONTEXT.md`.

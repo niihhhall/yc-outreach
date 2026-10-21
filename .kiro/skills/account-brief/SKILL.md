@@ -1,6 +1,6 @@
 ---
 name: account-brief
-description: Write the 1-sentence summary, 5-line brief and pitch order for a company. Use at stages 6–7.
+description: Write the 1-sentence summary, 5-line brief and pitch order for a company. Use at stages brief and plan.
 ---
 Use only `facts[]` from company-research (cite fact ids). Role `brain-fast`.
 Summary: ≤25 words, "<Company> <does what> for <whom>."

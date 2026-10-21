@@ -1,12 +1,30 @@
+# secrets
 .env
+.env.*
+!.env.example
+
+# python / tooling
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# personal data / run inputs and outputs (never commit founder data or replies)
+*.csv
+!linear-import.csv
+urls.txt
+inputs/
+exports/
+*.sqlite
 logs/
 screenshots/
 data/
 
+# agent scratch
 .agents/
