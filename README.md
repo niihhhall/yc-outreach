@@ -21,10 +21,12 @@ Agent pipeline: YC company URLs → founders, verified emails, briefs, and outre
 uv sync
 uv run pre-commit install          # gitleaks + ruff on every commit
 uv run ruff check . && uv run ruff format --check .
-uv run mypy src
+uv run mypy src scripts
 uv run pytest -m "not live"        # unit tests, no network
 uv run pytest -m live              # real vendors; needs .env and a scratch Airtable base
 ```
+
+PR bot reviews (Greptile, Alex) are posted to the linked Linear issues by `.github/workflows/review-to-linear.yml`. Re-sync one PR by hand: `gh workflow run review-to-linear.yml -f pr_number=<n>`.
 
 ## Layout
 `src/outreach/{domain,adapters,services,actions,workflows,workers,plugins/social,web}` · config in `config/` · agent context in `.kiro/` and `CONTEXT.md`.

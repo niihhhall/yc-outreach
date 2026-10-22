@@ -17,4 +17,4 @@ Rules
 7. Tests: one fixture unit test per action (write it first); live vendor tests marked `@pytest.mark.live`.
 8. Temporal (Phase 2): workflow code is deterministic; all I/O in activities; every activity has retry policy + timeout.
 
-Commands: `uv run pytest -m "not live"` · `uv run ruff check . && uv run mypy src` · `uv run outreach run --input urls.txt`
+Commands: `uv run pytest -m "not live"` · `uv run ruff check . && uv run mypy` · `uv run outreach run --input urls.txt`

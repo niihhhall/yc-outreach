@@ -1,0 +1,60 @@
+# Posts Greptile and Alex review results onto the Linear issues a PR names
+# (branch, title, and Fixes/Refs/Closes/Part of lines), and keeps the review-low label in sync.
+# issue_comment and workflow_dispatch run the copy of this file on the default branch,
+# so those triggers go live after merge. Manual re-sync:
+#   gh workflow run review-to-linear.yml -f pr_number=<n>
+# No check_run trigger: Alex reports through the commit status API ("Alex review" status by
+# alexreview-ai[bot]) and never creates a check run, so a check_run named "Alex review" could
+# only be a spoof. Alex's score arrives in its <!-- alex-summary --> comment, which the
+# issue_comment trigger already handles (gated on the bot login).
+name: review-to-linear
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to re-sync"
+        required: true
+        type: number
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+concurrency:
+  group: review-to-linear-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && contains(fromJSON('["greptile-apps[bot]","alexreview-ai[bot]"]'), github.event.comment.user.login))
+      || (github.event_name == 'pull_request_review'
+        && contains(fromJSON('["greptile-apps[bot]","alexreview-ai[bot]"]'), github.event.review.user.login)
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      || github.event_name == 'workflow_dispatch'
+    steps:
+      # Every trigger checks out the default branch, never PR code, because this job
+      # holds LINEAR_API_KEY. The script reads the PR only through the REST API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          python-version: "3.12"
+      # No-op until the script exists on the default branch. --no-project and --no-config
+      # skip pyproject and uv config; python -I ignores PYTHON* env vars, user site and the
+      # script dir on sys.path.
+      - name: Sync reviews to Linear
+        if: hashFiles('scripts/review_to_linear.py') != ''
+        run: uv run --no-project --no-config python -I scripts/review_to_linear.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          PR_NUMBER: ${{ inputs.pr_number }}

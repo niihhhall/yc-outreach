@@ -1,0 +1,13 @@
+{
+  "number": 6,
+  "title": "MARKEYE-34 outreach run: whole pipeline + pasted Airtable rows",
+  "body": "## Summary\n- `outreach run [--input urls.txt] [--draft] [--no-pasted]`: intake (file + Airtable rows that have a `yc_url` and no `stage`), research, emails, brief + plan, and with `--draft` also draft + gate. Re-runs continue where they stopped. One company failing never stops the others. Never sends.\n- Pasted rows are filled in place; bad, non-YC and duplicate rows are reported and left untouched; nothing is deleted.\n\n## Tested\n- 379 unit tests. Real `outreach run` against Airtable with nothing new: no credits used.\n\nBased on PR #5.\n\nRefs MARKEYE-34, MARKEYE-21\r\n",
+  "html_url": "https://github.com/niihhhall/yc-outreach/pull/6",
+  "head": {
+    "ref": "run-pipeline",
+    "sha": "fe15a9f423926ae47828d518ece2f4654d82bdd5",
+    "repo": {
+      "full_name": "niihhhall/yc-outreach"
+    }
+  }
+}
