@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -13,6 +14,8 @@ from outreach.config import EnvSettings, load_config
 from outreach.domain import ModelRole, RecordKind, Stage, SuppressionReason, suppression_for
 from outreach.services.airtable import AirtableStore
 from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.yc_oss import YcOssDirectory
+from outreach.services.yc_page import YCPageReader
 from tests.conftest import REPO_CONFIG, make_company, make_founder
 
 pytestmark = pytest.mark.live
@@ -44,6 +47,21 @@ def test_airtable_roundtrip() -> None:
     )
     store.add_suppression(s)
     assert store.is_suppressed(email=unique, founder_id=None)
+
+
+def test_yc_oss_has_plyxl(tmp_path: Path) -> None:
+    entry = YcOssDirectory(cache_dir=tmp_path).get("plyxl")
+    assert entry is not None
+    assert entry.website
+
+
+def test_real_yc_page_still_parses() -> None:
+    """Guards against YC changing its page format. Asserts structure only, not names."""
+    profile = YCPageReader().read("https://www.ycombinator.com/companies/plyxl")
+    assert profile is not None
+    assert profile.active_founders
+    assert all(f.title and f.title.startswith("Founder") for f in profile.active_founders)
+    assert any(f.linkedin_url for f in profile.active_founders)
 
 
 class Echo(BaseModel):
