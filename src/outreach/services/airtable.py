@@ -21,7 +21,7 @@ from typing import Any, Final, TypeVar
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import (
@@ -288,7 +288,18 @@ class AirtableStore:
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:
         formula = f"{{stage}}={q(stage.value)}" if stage else None
-        return [from_record(Company, r) for r in self._list("companies", formula)]
+        return self._parse_rows(Company, self._list("companies", formula))
+
+    @staticmethod
+    def _parse_rows(model: type[R], rows: Iterator[dict[str, Any]]) -> list[R]:
+        """Skip rows the operator left blank or half-filled in the UI instead of crashing."""
+        out: list[R] = []
+        for r in rows:
+            try:
+                out.append(from_record(model, r))
+            except ValidationError:
+                log.warning("airtable_row_skipped", extra={"record_id": r.get("id")})
+        return out
 
     def update_company(self, c: Company) -> Company:
         return self._update(c)
@@ -302,7 +313,7 @@ class AirtableStore:
 
     def list_founders(self, company_id: str) -> list[Founder]:
         formula = f"{{company_id}}={q(check_record_id(company_id))}"
-        return [from_record(Founder, r) for r in self._list("founders", formula)]
+        return self._parse_rows(Founder, self._list("founders", formula))
 
     def update_founder(self, f: Founder) -> Founder:
         return self._update(f)
@@ -348,7 +359,7 @@ class AirtableStore:
         formula = self.drafts_formula(
             founder_id=founder_id, approved=approved, sent=sent, sent_since=sent_since
         )
-        return [from_record(Draft, r) for r in self._list("drafts", formula)]
+        return self._parse_rows(Draft, self._list("drafts", formula))
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(d)
@@ -359,7 +370,7 @@ class AirtableStore:
 
     def list_events(self, founder_id: str) -> list[Event]:
         formula = f"{{founder_id}}={q(check_record_id(founder_id))}"
-        return [from_record(Event, r) for r in self._list("events", formula)]
+        return self._parse_rows(Event, self._list("events", formula))
 
     # ---------- suppressions ----------
     def add_suppression(self, s: Suppression) -> Suppression:

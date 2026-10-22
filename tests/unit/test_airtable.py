@@ -338,3 +338,12 @@ def test_stateful_create_get_patch_and_mark_stage() -> None:
     assert store.get_draft(d.id).approved is False
     with pytest.raises(NotFoundError):
         store.get_company("recMISSING0000000")
+
+
+def test_blank_ui_rows_are_skipped_not_fatal() -> None:
+    rows = {"records": [
+        {"id": "recBLANK000000001", "fields": {}},
+        {"id": "recCOMPANY0000001", "fields": {"name": "A", "yc_url": "https://www.ycombinator.com/companies/a"}},
+    ]}  # fmt: skip
+    companies = store_with(Recorder(ok(rows))).list_companies()
+    assert [c.name for c in companies] == ["A"]
