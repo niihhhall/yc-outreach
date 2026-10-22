@@ -29,11 +29,29 @@ def test_check_config_prints_warnings() -> None:
     assert "warning: guardrails.email.warmed_domains is empty" in result.output
 
 
-@pytest.mark.parametrize("args", [["run", "--input", "urls.txt"]])
-def test_stubs_exit_1(args: list[str]) -> None:
-    result = runner.invoke(cli.app, [*args, *CFG])
-    assert result.exit_code == 1
-    assert "not implemented yet (T12)" in result.output
+def test_run_command_uses_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.intake import Intake
+    from outreach.actions.pipeline import Pipeline
+    from outreach.actions.research import Research
+    from tests.unit.test_intake import EXAMPLE, PLYXL, FakeDirectory, FakePages
+
+    store = InMemoryStore()
+    store.paste_company("ycombinator.com/companies/example-co")
+
+    def fake(_cfg: AppConfig, _env: EnvSettings) -> tuple[Pipeline, list[str]]:
+        intake = Intake(store, FakeDirectory(PLYXL), FakePages(EXAMPLE))
+        research = Research(store, FakeDirectory(), FakePages(EXAMPLE), None, None)
+        return Pipeline(store, intake, research, None, None), ["emails stage off: test"]
+
+    monkeypatch.setattr(cli, "get_pipeline", fake)
+    result = runner.invoke(cli.app, ["run", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "intake:   1 new" in result.output
+    assert "research: 1 done" in result.output
+    assert "skipped:  emails (no verifier key)" in result.output
+    assert "next: `outreach run --draft`" in result.output
+    missing = runner.invoke(cli.app, ["run", "--input", "nope.txt", *CFG])
+    assert missing.exit_code == 2
 
 
 def test_send_requires_approved_flag() -> None:

@@ -414,6 +414,24 @@ class AirtableStore:
         )
         return bool(body.get("records"))
 
+    # ---------- pasted rows ----------
+    def list_pasted_companies(self) -> list[tuple[str, str]]:
+        """Rows with a yc_url and no stage: what the operator pasted in the UI."""
+        rows = self._list("companies", "AND({stage}='', {yc_url}!='')")
+        return [
+            (str(r["id"]), str(r["fields"]["yc_url"]))
+            for r in rows
+            if isinstance(r.get("fields"), dict) and r["fields"].get("yc_url")
+        ]
+
+    def adopt_pasted_company(self, id: str, c: Company) -> Company:
+        """Fill a pasted row in place (keeps the operator's row, no duplicate)."""
+        body = self._request(
+            "PATCH", "companies", record_id=id,
+            json={"fields": to_fields(c.model_copy(update={"id": id}), for_update=True)},
+        )  # fmt: skip
+        return from_record(Company, body)
+
     # ---------- stages ----------
     def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:
         if kind is RecordKind.COMPANY:

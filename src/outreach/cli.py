@@ -14,6 +14,7 @@ from outreach.actions.draft import Drafter
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
+from outreach.actions.pipeline import Pipeline
 from outreach.actions.research import Research
 from outreach.actions.send import Sender
 from outreach.actions.track import Tracker
@@ -63,10 +64,6 @@ def get_store(cfg: AppConfig, env: EnvSettings) -> Store:
     return factory.build_store(cfg, env)
 
 
-def _not_implemented(command: str) -> NoReturn:
-    _fail(f"outreach {command}: not implemented yet (T12)", 1)
-
-
 @app.command("check-config")
 def check_config(config_dir: ConfigDirOpt = None) -> None:
     """Validate config/*.yaml and print warnings."""
@@ -76,14 +73,72 @@ def check_config(config_dir: ConfigDirOpt = None) -> None:
     print("config ok")
 
 
+def get_pipeline(cfg: AppConfig, env: EnvSettings) -> tuple[Pipeline, list[str]]:
+    """Seam for tests. Missing optional keys skip a stage with a warning."""
+    store = get_store(cfg, env)
+    warnings: list[str] = []
+    research, research_warn = get_research(cfg, env)
+    warnings += research_warn
+    try:
+        emails, email_warn = get_waterfall(cfg, env)
+        warnings += email_warn
+    except ConfigError as exc:
+        emails = None
+        warnings.append(f"emails stage off: {exc}")
+    try:
+        llm = factory.build_llm(cfg, env)
+    except ConfigError as exc:
+        llm = None
+        warnings.append(f"brief/draft/gate off: {exc}")
+    brief = BriefAndPlan(store, llm) if llm else None
+    drafter = Drafter(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    intake = Intake(store, factory.build_directory(cfg), factory.build_page_reader(cfg), llm)
+    return Pipeline(store, intake, research, emails, brief, drafter, gate), warnings
+
+
 @app.command()
 def run(
-    input: Annotated[Path, typer.Option("--input", help="File with YC company URLs.")],
+    input: Annotated[
+        Path | None, typer.Option("--input", help="Optional file with YC company URLs.")
+    ] = None,
+    draft: Annotated[
+        bool, typer.Option("--draft", help="Also draft + gate companies that are ready.")
+    ] = False,
+    no_pasted: Annotated[
+        bool, typer.Option("--no-pasted", help="Ignore URLs pasted into Airtable companies.")
+    ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
-    """Run the pipeline on a list of YC company URLs."""
-    _load(config_dir)
-    _not_implemented("run")
+    """Every stage in order: intake (file + Airtable rows) > research > emails > brief.
+    Nothing is sent; sending stays `outreach send --approved`."""
+    if input is not None and not input.is_file():
+        _fail(f"file not found: {input}", 2)
+    cfg, env = _load(config_dir)
+    lines = input.read_text(encoding="utf-8").splitlines() if input else []
+    try:
+        pipeline, warnings = get_pipeline(cfg, env)
+        report = pipeline.run(lines, pasted=not no_pasted, draft=draft)
+    except OutreachError as exc:
+        _fail(f"run failed: {type(exc).__name__}: {exc}", 1)
+    for w in warnings:
+        print(f"warning: {w}")
+    i = report.intake
+    print(f"intake:   {len(i.created)} new, {len(i.duplicates)} duplicate, "
+          f"{len(i.invalid) + len(i.not_found)} skipped, {len(i.errors)} errors")  # fmt: skip
+    for item in i.duplicates + i.invalid + i.not_found + i.errors:
+        print(f"          {item}")
+    for stage, c in report.stages.items():
+        label = f"{stage}:"
+        print(f"{label:<9} {c['ok']} done, {c['skipped']} already done, {c['failed']} failed")
+    for s in report.skipped_stages:
+        print(f"skipped:  {s}")
+    for f in report.failures:
+        print(f"failed:   {f}")
+    if draft:
+        print("next: review drafts, tick approved, then `outreach send --approved --dry-run`")
+    else:
+        print("next: `outreach run --draft` once config/playbook.yaml has offers")
 
 
 def get_intake(cfg: AppConfig, env: EnvSettings, *, with_llm: bool) -> Intake:

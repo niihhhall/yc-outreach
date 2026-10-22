@@ -34,6 +34,7 @@ class InMemoryStore:
         self._drafts: dict[str, Draft] = {}
         self._events: dict[str, Event] = {}
         self._suppressions: dict[str, Suppression] = {}
+        self._pasted: dict[str, str] = {}  # record id -> raw yc_url
         self._lock = threading.Lock()
 
     # ---- generic helpers ----
@@ -158,6 +159,26 @@ class InMemoryStore:
                 if getattr(s, key) == value:
                     return True
         return False
+
+    # ---- pasted rows (operator typed only a URL) ----
+    def paste_company(self, raw_yc_url: str) -> str:
+        """Test/dry-run helper: simulate a row with only yc_url filled in."""
+        rid = new_record_id()
+        self._pasted[rid] = raw_yc_url
+        return rid
+
+    def list_pasted_companies(self) -> list[tuple[str, str]]:
+        return list(self._pasted.items())
+
+    def adopt_pasted_company(self, id: str, c: Company) -> Company:
+        """Turn a pasted row into a full company record, keeping its record id."""
+        with self._lock:
+            if id not in self._pasted:
+                raise NotFoundError(f"pasted row {id} not found")
+            del self._pasted[id]
+            stored = c.model_copy(deep=True, update={"id": id})
+            self._companies[id] = stored
+            return stored.model_copy(deep=True)
 
     # ---- stages ----
     def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:
