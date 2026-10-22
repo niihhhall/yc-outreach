@@ -226,6 +226,21 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
+def test_file_state_store_roundtrip(tmp_path: Path) -> None:
+    from outreach.services.statefile import FileStateStore
+
+    state = FileStateStore(tmp_path / "state")
+    assert state.get("inbox_cursor") is None  # missing key, no directory yet
+    state.put("inbox_cursor", '{"v": 1}')
+    state.put("inbox_cursor", '{"v": 2}')
+    assert state.get("inbox_cursor") == '{"v": 2}'
+    assert FileStateStore(tmp_path / "state").get("inbox_cursor") == '{"v": 2}'  # durable
+    for bad in ("../x", "Inbox", "", "a" * 65):
+        with pytest.raises(ValueError, match="bad state key"):
+            state.put(bad, "x")
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+
 @pytest.mark.parametrize("layer", ["domain", "actions", "adapters"])
 def test_layers_never_import_vendor_clients(layer: str) -> None:
     for path in (SRC / layer).rglob("*.py"):

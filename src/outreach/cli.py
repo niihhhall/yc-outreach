@@ -593,15 +593,21 @@ def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracke
     """Seam for tests."""
     inbox = factory.build_inbox(env) if with_inbox else None
     sender = env.value("AGENTMAIL_INBOX") or ""
-    return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender)
+    return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender,
+                   state=factory.build_state_store())  # fmt: skip
 
 
 @app.command("sync-replies")
-def sync_replies(config_dir: ConfigDirOpt = None) -> None:
+def sync_replies(
+    config_dir: ConfigDirOpt = None,
+    full_rescan: Annotated[
+        bool, typer.Option("--full-rescan", help="Ignore the inbox cursor once.")
+    ] = False,
+) -> None:
     """Pull replies and bounces from the inbox; opt-outs are suppressed on every channel."""
     cfg, env = _load(config_dir)
     try:
-        report = get_tracker(cfg, env, with_inbox=True).sync()
+        report = get_tracker(cfg, env, with_inbox=True).sync(full_rescan=full_rescan)
     except OutreachError as exc:
         _fail(f"sync failed: {type(exc).__name__}: {exc}", 1)
     classes = ", ".join(f"{k} {v}" for k, v in sorted(report.replies.items())) or "none"

@@ -27,6 +27,19 @@ def new_record_id() -> str:
     return "rec" + uuid.uuid4().hex[:14]
 
 
+class InMemoryStateStore:
+    """StateStore for tests: a dict."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    def put(self, key: str, value: str) -> None:
+        self.values[key] = value
+
+
 class InMemoryStore:
     def __init__(self) -> None:
         self._companies: dict[str, Company] = {}

@@ -7,6 +7,7 @@ from outreach.adapters.llm import LLM
 from outreach.adapters.lock import RunLock
 from outreach.adapters.mailer import DnsResolver, InboxReader, Mailer, Notifier
 from outreach.adapters.research import Researcher, WebSearch
+from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
@@ -21,6 +22,7 @@ from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.notify import GoogleDoh, SlackNotifier, StdoutNotifier
 from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.statefile import FileStateStore
 from outreach.services.tavily import TavilyResearcher, TavilySearch
 from outreach.services.verifiers import (
     BudgetedVerifier,
@@ -155,6 +157,11 @@ def build_dns() -> DnsResolver:
 def build_run_lock() -> RunLock:
     """Phase 1: a lock file in `.locks/` (git-ignored) of the working directory."""
     return FileRunLock()
+
+
+def build_state_store() -> StateStore:
+    """Phase 1: small JSON files in `.state/` (git-ignored) of the working directory."""
+    return FileStateStore()
 
 
 def build_notifier(env: EnvSettings) -> Notifier:

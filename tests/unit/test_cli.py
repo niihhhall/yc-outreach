@@ -87,7 +87,7 @@ def test_sync_replies_exits_nonzero_when_incomplete(monkeypatch: pytest.MonkeyPa
         def __init__(self, report: SyncReport) -> None:
             self.result = report
 
-        def sync(self) -> SyncReport:
+        def sync(self, *, full_rescan: bool = False) -> SyncReport:
             return self.result
 
     reports = [SyncReport(bounces=1, incomplete=True), SyncReport()]

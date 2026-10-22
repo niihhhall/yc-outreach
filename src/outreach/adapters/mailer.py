@@ -69,6 +69,8 @@ class InboxScan:
 
 
 class InboxReader(Protocol):
-    def list_messages(self, *, after: datetime | None) -> InboxScan: ...
+    def list_messages(self, *, after: datetime | None) -> InboxScan:
+        """Messages newer than `after`, oldest first (the tracker cursor relies on it)."""
+        ...
 
     def get_message(self, message_id: str) -> InboxMessageBody: ...

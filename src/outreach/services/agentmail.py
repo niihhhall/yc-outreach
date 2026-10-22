@@ -111,10 +111,12 @@ class AgentMailMailer:
                            thread_id=thread_id if isinstance(thread_id, str) else None)  # fmt: skip
 
     def list_messages(self, *, after: datetime | None) -> InboxScan:
-        """Every message in the inbox (both directions), newest first, paged.
-        `complete` is False when the page cap stopped the scan with a page token left."""
+        """Every message in the inbox (both directions), oldest first (`ascending=true`,
+        https://docs.agentmail.to/api-reference/inboxes/messages/list), paged.
+        `complete` is False when the page cap stopped the scan with a page token left; the
+        tracker's cursor continues from the newest message read. Page tokens are never kept."""
         url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages"
-        params: dict[str, str] = {"limit": "100"}
+        params: dict[str, str] = {"limit": "100", "ascending": "true"}
         if after is not None:
             params["after"] = after.astimezone(UTC).isoformat()
         out: list[InboxMessage] = []

@@ -59,6 +59,12 @@ class LockHeldError(OutreachError):
     retryable = False
 
 
+class StateError(OutreachError):
+    """A small local state record (e.g. the inbox cursor) could not be read or written."""
+
+    retryable = False
+
+
 class NotFoundError(OutreachError):
     """Record does not exist."""
 

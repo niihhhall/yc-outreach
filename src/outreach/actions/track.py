@@ -15,20 +15,36 @@ sync (idempotent, keyed by the inbox message id in events.payload_ref):
 Effects run before the event is recorded, so a failed effect is retried next sync.
 Reply text is classified in memory and never stored or logged.
 
+Scan window (inbox listed oldest first, capped per sync): a cursor in the StateStore
+(`inbox_cursor`: inbox, `after` = newest message time processed, `resume` = that sync was
+capped) moves the start forward so successive syncs read all mail. A capped sync resumes
+from `after - 1s`; after a complete sync the next one re-reads 24 h (late-listed mail).
+Never earlier than the earliest send minus 5 minutes. `full_rescan` ignores the cursor.
+  - crash while listing or processing: the cursor is not written; the next sync rescans
+    from the old one, and payload_ref dedupe + effects-before-event make the replay safe
+  - the cursor is a time filter, not a message reference, so deleted mail is harmless
+  - a bad, foreign, naive or future cursor is ignored (warning): full rescan from earliest
+  - two concurrent syncs: each writes only a frontier it read contiguously, never moving
+    the cursor back past what it loaded, so the worst case is rework, never a skip
+  - mail listed more than 24 h after its own timestamp can be missed after a complete
+    sync: `sync-replies --full-rescan` (or deleting `.state/inbox_cursor.json`) rereads all
+
 report: sent / replies / bounces / opt-outs / reply rate, grouped by company, by founder
 role, and by copy_source (which offer + proof), so the playbook can be tuned on evidence.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 from outreach.adapters.mailer import InboxMessage, InboxReader
+from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
 from outreach.domain.enums import Channel, EmailStatus, EventType, SuppressionReason
@@ -43,10 +59,32 @@ from outreach.domain.replies import (
     is_dsn_sender,
     reply_text,
 )
-from outreach.errors import NotFoundError
+from outreach.errors import NotFoundError, StateError
 from outreach.guardrails import reply_policy
 
 log = logging.getLogger(__name__)
+
+CURSOR_KEY: Final = "inbox_cursor"
+CURSOR_OVERLAP: Final = timedelta(hours=24)  # after a complete sync: re-read late-listed mail
+RESUME_OVERLAP: Final = timedelta(seconds=1)  # after a capped sync: timestamp ties
+SEND_SLACK: Final = timedelta(minutes=5)  # before the earliest send; future-cursor tolerance
+
+
+def _parse_time(timestamp: object) -> datetime | None:
+    """An aware datetime, or None when missing, unparseable or naive."""
+    if not isinstance(timestamp, str) or not timestamp:
+        return None
+    try:
+        at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
+@dataclass(frozen=True)
+class _Cursor:
+    after: datetime  # newest message time a sync processed
+    resume: bool  # that sync was capped (incomplete)
 
 
 @dataclass
@@ -79,13 +117,62 @@ class Tracker:
         cfg: GuardrailsConfig,
         *,
         sender_address: str = "",
+        state: StateStore | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
         self._inbox = inbox
         self._cfg = cfg
-        self._sender = sender_address.lower()
+        self._sender = sender_address.strip().lower()
+        self._state = state
         self._now = now
+
+    def _load_cursor(self) -> _Cursor | None:
+        """The stored cursor for this inbox, or None (then the scan starts at the earliest
+        send). Anything unusable is ignored: rescanning is always the safe direction."""
+        if self._state is None or not self._sender:
+            return None
+        try:
+            raw = self._state.get(CURSOR_KEY)
+        except StateError:
+            log.warning("inbox_cursor_ignored", extra={"stage": "triage"})
+            return None
+        if raw is None:
+            return None
+        cursor = self._parse_cursor(raw)
+        if cursor is None:
+            log.warning("inbox_cursor_ignored", extra={"stage": "triage"})
+        return cursor
+
+    def _parse_cursor(self, raw: str) -> _Cursor | None:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("v") != 1 or data.get("inbox") != self._sender:
+            return None
+        after, resume = _parse_time(data.get("after")), data.get("resume")
+        if after is None or not isinstance(resume, bool) or after > self._now() + SEND_SLACK:
+            return None
+        return _Cursor(after=after, resume=resume)
+
+    def _advance(
+        self, loaded: _Cursor | None, frontier: datetime | None, complete: bool, ordered: bool
+    ) -> None:
+        """Store the frontier only when every message up to it was read: a complete scan,
+        or a capped one listed oldest first. Never moves back past the loaded cursor.
+        A StateError propagates: what was applied is idempotent, the next sync redoes it."""
+        if self._state is None or not self._sender:
+            return
+        if frontier is None or not (complete or ordered):
+            level = logging.INFO if complete else logging.WARNING
+            log.log(level, "inbox_cursor_not_advanced", extra={"stage": "triage"})
+            return
+        after = max(frontier, loaded.after) if loaded is not None else frontier
+        self._state.put(CURSOR_KEY, json.dumps({
+            "v": 1, "inbox": self._sender, "after": after.astimezone(UTC).isoformat(),
+            "resume": not complete,
+        }))  # fmt: skip
 
     def _sent(self) -> list[tuple[Draft, Founder]]:
         """Sent drafts with their founder. A draft whose founder record is gone is skipped
@@ -116,14 +203,7 @@ class Tracker:
 
     def _at(self, timestamp: str | None) -> datetime:
         """The inbox message time when it parses to an aware datetime, else now."""
-        if timestamp:
-            try:
-                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-            except ValueError:
-                return self._now()
-            if at.tzinfo is not None:
-                return at
-        return self._now()
+        return _parse_time(timestamp) or self._now()
 
     def _seen(self, founder_id: str) -> set[str]:
         return {e.payload_ref for e in self._store.list_events(founder_id) if e.payload_ref}
@@ -162,7 +242,9 @@ class Tracker:
                                     at=self._at(m.timestamp)))  # fmt: skip
         report.bounces += 1
 
-    def sync(self) -> SyncReport:
+    def sync(self, *, full_rescan: bool = False) -> SyncReport:
+        """Read new inbox mail (see the scan window above). `full_rescan` ignores the
+        cursor once and scans from the earliest send."""
         report = SyncReport()
         if self._inbox is None:
             return report
@@ -176,10 +258,21 @@ class Tracker:
         for fid in {f.id for _, f in contacted if f.id}:
             seen |= self._seen(fid)
         times = (d.sent_at or d.send_attempt_at for d, _ in contacted)
-        earliest = min(t for t in times if t is not None) - timedelta(minutes=5)
-        scan = self._inbox.list_messages(after=earliest)
+        earliest = min(t for t in times if t is not None) - SEND_SLACK
+        cursor = None if full_rescan else self._load_cursor()
+        after = earliest
+        if cursor is not None:
+            back = RESUME_OVERLAP if cursor.resume else CURSOR_OVERLAP
+            after = max(earliest, cursor.after - back)
+        scan = self._inbox.list_messages(after=after)
         report.incomplete = not scan.complete
+        frontier: datetime | None = None
+        ordered = True
         for m in scan.messages:
+            at = _parse_time(m.timestamp)
+            if at is not None:
+                ordered = ordered and (frontier is None or at >= frontier)
+                frontier = at if frontier is None else max(frontier, at)
             sender = address_of(m.sender)
             if sender == self._sender:
                 continue  # our own outgoing message
@@ -238,6 +331,7 @@ class Tracker:
             report.replies[cls] += 1
             log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
                                               "stage": "triage"})  # fmt: skip
+        self._advance(cursor, frontier, scan.complete, ordered)  # only after every message
         return report
 
     def report(self) -> dict[str, list[dict[str, Any]]]:

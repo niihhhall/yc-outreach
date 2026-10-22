@@ -21,7 +21,7 @@ from outreach.domain.replies import (
 )
 from outreach.errors import VendorError
 from outreach.services.agentmail import AgentMailMailer
-from outreach.services.memory_store import InMemoryStore
+from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
 from tests.conftest import SENDER, make_company, make_draft, make_founder
 from tests.unit.test_airtable import Recorder
 
@@ -493,6 +493,93 @@ def test_incomplete_scan_reported(gcfg: GuardrailsConfig) -> None:
     assert report.incomplete is True
     assert len(store.list_events(ceo)) == 1  # what was read is still processed
     assert tracker(store, gcfg, FakeInbox([])).sync().incomplete is False
+
+
+class CappedInbox(FakeInbox):
+    """Oldest first, honours `after` (strictly newer), at most `cap` messages per scan with
+    complete=False while more remain: models the AgentMail 50 page cap."""
+
+    def __init__(self, messages: list[InboxMessage], cap: int = 5) -> None:
+        super().__init__(messages)
+        self.cap = cap
+        self.afters: list[datetime | None] = []
+
+    def list_messages(self, *, after: datetime | None) -> InboxScan:
+        self.afters.append(after)
+        rest = [m for m in self.messages
+                if after is None or datetime.fromisoformat(m.timestamp or "") > after]  # fmt: skip
+        return InboxScan(messages=rest[: self.cap], complete=len(rest) <= self.cap)
+
+
+def at_minute(i: int) -> str:
+    return (SENT_AT + timedelta(minutes=i)).isoformat()
+
+
+def big_inbox() -> list[InboxMessage]:
+    out = [msg(f"in-{i}", f"x{i}@example.org", "hello", timestamp=at_minute(i))
+           for i in range(1, 12)]  # fmt: skip
+    out.append(msg("in-12", "ada0@example.com", "please unsubscribe me", in_reply_to="sent-0",
+                   timestamp=at_minute(12)))  # fmt: skip
+    return out
+
+
+def stateful(store: InMemoryStore, gcfg: GuardrailsConfig, inbox: FakeInbox,
+             state: InMemoryStateStore) -> Tracker:  # fmt: skip
+    return Tracker(store, inbox, gcfg, sender_address=SENDER, state=state,
+                   now=lambda: SENT_AT + timedelta(days=3))  # fmt: skip
+
+
+def test_cursor_reads_past_page_cap_across_syncs(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    inbox = CappedInbox(big_inbox())
+    state = InMemoryStateStore()
+    for _ in range(2):
+        report = stateful(store, gcfg, inbox, state).sync()
+        assert report.incomplete is True
+        assert not store.is_suppressed(email="ada0@example.com", founder_id=ceo)
+    report = stateful(store, gcfg, inbox, state).sync()
+    assert report.incomplete is False
+    assert report.suppressed == 1
+    assert store.is_suppressed(email="ada0@example.com", founder_id=ceo)
+    first, second, third = (a for a in inbox.afters if a is not None)
+    assert first < second < third  # every capped scan made progress
+    events = len(store.list_events(ceo))
+    again = stateful(store, gcfg, inbox, state).sync()
+    assert again.suppressed == 0
+    assert len(store.list_events(ceo)) == events  # dedupe: no second event
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "not json {",
+        '{"v": 1, "inbox": "other@send.example.com", "after": "2026-10-23T00:00:00+00:00", '
+        '"resume": false}',
+        f'{{"v": 1, "inbox": "{SENDER}", "after": "2026-10-23T00:00:00", "resume": false}}',
+        f'{{"v": 1, "inbox": "{SENDER}", "after": "2026-10-25T08:00:00+00:00", "resume": false}}',
+    ],
+)
+def test_bad_or_foreign_cursor_is_ignored(gcfg: GuardrailsConfig, cursor: str) -> None:
+    store, (ceo, _) = setup()
+    state = InMemoryStateStore()
+    state.put("inbox_cursor", cursor)
+    inbox = CappedInbox(big_inbox(), cap=100)
+    report = stateful(store, gcfg, inbox, state).sync()
+    assert inbox.afters == [SENT_AT - timedelta(minutes=5)]  # scanned from the earliest send
+    assert report.suppressed == 1
+    assert store.is_suppressed(email="ada0@example.com", founder_id=ceo)
+
+
+def test_agentmail_lists_oldest_first() -> None:
+    page1 = {"messages": [{"message_id": "m1"}], "next_page_token": "p2"}
+    rec = Recorder(httpx.Response(200, json=page1), httpx.Response(200, json={"messages": []}))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    m.list_messages(after=SENT_AT)
+    for req in rec.requests:
+        assert req.url.params["ascending"] == "true"
+        assert req.url.params["after"].startswith("2026-10-21T08:00:00")
+    assert rec.requests[1].url.params["page_token"] == "p2"
 
 
 def test_agentmail_get_message_reads_body_type_and_references() -> None:
