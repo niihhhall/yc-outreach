@@ -187,7 +187,7 @@ ISSUE_PR = {"number": 6, "pull_request": {"url": "x"}}
             "check_run",
             {"check_run": {"name": "Alex review", "pull_requests": [{"number": 5}]}},
             None,
-            5,
+            None,
         ),
         (
             "check_run",
@@ -281,15 +281,28 @@ def test_label_action(g: rtl.Review | None, a: rtl.Review | None, expected: str)
 
 
 class FakeGitHub:
-    def __init__(self, pr: dict[str, Any], comments: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        pr: dict[str, Any],
+        comments: list[dict[str, Any]],
+        open_pulls: list[dict[str, Any]] | None = None,
+        comments_by_pr: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> None:
         self.pr = pr
         self.comments = comments
+        self.open_pulls = open_pulls or []
+        self.comments_by_pr = comments_by_pr or {}
+        self.open_pulls_calls = 0
 
     def get_pr(self, number: int) -> dict[str, Any]:
         return self.pr
 
     def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
-        return self.comments
+        return self.comments_by_pr.get(number, self.comments)
+
+    def list_open_pulls(self) -> list[dict[str, Any]]:
+        self.open_pulls_calls += 1
+        return self.open_pulls
 
 
 @dataclass
@@ -373,14 +386,31 @@ def test_sync_new_commit_posts_again() -> None:
     assert len([c for c in lin.calls if c[0] == "comment"]) == 2  # only the new Alex review
 
 
-def test_sync_removes_label_when_both_clean() -> None:
+def clean_comments() -> list[dict[str, Any]]:
     clean_g = fx("greptile_pr4.md").replace(
         "<!-- greptile_confidence_score:2 -->", "<!-- greptile_confidence_score:5 -->"
     )
     clean_g = "\n".join(ln for ln in clean_g.splitlines() if 'alt="P1"' not in ln)
-    gh = FakeGitHub(
-        pr6(), [comment(rtl.GREPTILE, clean_g, 1), comment(rtl.ALEX, fx("alex_clean.md"), 2)]
-    )
+    return [comment(rtl.GREPTILE, clean_g, 1), comment(rtl.ALEX, fx("alex_clean.md"), 2)]
+
+
+def low_comments() -> list[dict[str, Any]]:
+    return [comment(rtl.ALEX, fx("alex_pr6.md"), 20)]
+
+
+def open_pull(
+    number: int, ref: str, title: str = "t", body: str = "", repo: str = REPO
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "title": title,
+        "body": body,
+        "head": {"ref": ref, "repo": {"full_name": repo}},
+    }
+
+
+def test_sync_removes_label_when_both_clean() -> None:
+    gh = FakeGitHub(pr6(), clean_comments())
     lin = FakeLinear(
         {
             "MARKEYE-34": issue("MARKEYE-34", {rtl.LABEL_NAME: "lbl-9"}),
@@ -391,6 +421,45 @@ def test_sync_removes_label_when_both_clean() -> None:
     assert ("remove_label", "uuid-MARKEYE-34", "lbl-9") in lin.calls
     assert not any(c[0] == "remove_label" and c[1] == "uuid-MARKEYE-21" for c in lin.calls)
     assert not any(c[0] in ("add_label", "find_or_create_label", "create_label") for c in lin.calls)
+
+
+def test_sync_keeps_label_when_other_pr_still_low() -> None:
+    gh = FakeGitHub(
+        pr6(),
+        clean_comments(),
+        open_pulls=[open_pull(6, "markeye-34-run"), open_pull(8, "markeye-34-other")],
+        comments_by_pr={8: low_comments()},
+    )
+    lin = FakeLinear(
+        {
+            "MARKEYE-34": issue("MARKEYE-34", {rtl.LABEL_NAME: "lbl-9"}),
+            "MARKEYE-21": issue("MARKEYE-21"),
+        }
+    )
+    rtl.sync(6, gh, lin, REPO)
+    assert not any(c[0] == "remove_label" for c in lin.calls)
+
+
+def test_sync_removes_label_when_no_other_pr_low() -> None:
+    gh = FakeGitHub(
+        pr6(),
+        clean_comments(),
+        open_pulls=[
+            open_pull(8, "markeye-34-other"),  # same issue, clean
+            open_pull(9, "markeye-34-fork", repo="someone/yc-outreach"),  # fork, low
+            open_pull(10, "markeye-99-other", body="Refs MARKEYE-99"),  # other issue, low
+        ],
+        comments_by_pr={8: clean_comments(), 9: low_comments(), 10: low_comments()},
+    )
+    lin = FakeLinear(
+        {
+            "MARKEYE-34": issue("MARKEYE-34", {rtl.LABEL_NAME: "lbl-9"}),
+            "MARKEYE-21": issue("MARKEYE-21"),
+        }
+    )
+    rtl.sync(6, gh, lin, REPO)
+    assert ("remove_label", "uuid-MARKEYE-34", "lbl-9") in lin.calls
+    assert gh.open_pulls_calls == 1
 
 
 def test_sync_creates_label_only_when_adding() -> None:
@@ -454,17 +523,24 @@ def test_dry_run_makes_no_linear_calls(capsys: pytest.CaptureFixture[str]) -> No
 class Opener:
     """Stands in for urllib.request.urlopen: GitHub from fixtures, Linear scripted."""
 
-    def __init__(self, linear: Any) -> None:
+    def __init__(self, linear: Any, pulls_pages: list[list[dict[str, Any]]] | None = None) -> None:
+        # linear: one response (dict or exception) for every call, or a list served in order.
         self.linear = linear
+        self.pulls_pages = pulls_pages or []
         self.requests: list[urllib.request.Request] = []
 
     def __call__(self, req: urllib.request.Request, timeout: float) -> io.BytesIO:
         self.requests.append(req)
         url = req.full_url
         if url.startswith(rtl.LINEAR_URL):
-            if isinstance(self.linear, Exception):
-                raise self.linear
-            return io.BytesIO(json.dumps(self.linear).encode())
+            resp = self.linear.pop(0) if isinstance(self.linear, list) else self.linear
+            if isinstance(resp, Exception):
+                raise resp
+            return io.BytesIO(json.dumps(resp).encode())
+        if "/pulls?state=open" in url:
+            page = int(url.rsplit("page=", 1)[1])
+            batch = self.pulls_pages[page - 1] if page <= len(self.pulls_pages) else []
+            return io.BytesIO(json.dumps(batch).encode())
         if url.endswith("/pulls/6"):
             return io.BytesIO(json.dumps(pr6()).encode())
         if "/issues/6/comments" in url:
@@ -529,6 +605,109 @@ def test_linear_get_issue_parses_nodes() -> None:
     }
     got = rtl.LinearClient(KEY, opener=Opener(data)).get_issue("MARKEYE-1")
     assert got == rtl.LinearIssue("uuid-1", "MARKEYE-1", {"review-low": "l1"}, ("hello",))
+
+
+def _vars(req: urllib.request.Request) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(req.data or b"{}")  # type: ignore[arg-type]
+    return data
+
+
+def test_linear_get_issue_reads_all_comment_pages() -> None:
+    key_line = f"review-to-linear: alex pr-7 {'b' * 40} r1"
+    page1 = {
+        "data": {
+            "issue": {
+                "id": "uuid-1",
+                "identifier": "MARKEYE-1",
+                "url": "u",
+                "labels": {"nodes": []},
+                "comments": {
+                    "nodes": [{"body": "a"}],
+                    "pageInfo": {"hasNextPage": True, "endCursor": "cur-1"},
+                },
+            }
+        }
+    }
+    page2 = {
+        "data": {
+            "issue": {
+                "comments": {
+                    "nodes": [{"body": key_line}],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "cur-2"},
+                }
+            }
+        }
+    }
+    opener = Opener([page1, page2])
+    got = rtl.LinearClient(KEY, opener=opener).get_issue("MARKEYE-1")
+    assert got is not None
+    assert got.comment_bodies == ("a", key_line)
+    assert len(opener.requests) == 2
+    assert _vars(opener.requests[1])["variables"] == {"id": "MARKEYE-1", "after": "cur-1"}
+
+
+def test_linear_get_issue_stops_on_repeated_cursor() -> None:
+    def page(cursor: str) -> dict[str, Any]:
+        return {
+            "data": {
+                "issue": {
+                    "id": "uuid-1",
+                    "identifier": "MARKEYE-1",
+                    "comments": {
+                        "nodes": [{"body": "x"}],
+                        "pageInfo": {"hasNextPage": True, "endCursor": cursor},
+                    },
+                }
+            }
+        }
+
+    opener = Opener([page("c1"), page("c1")])
+    got = rtl.LinearClient(KEY, opener=opener).get_issue("MARKEYE-1")
+    assert got is not None
+    assert len(opener.requests) == 2
+
+
+def test_find_or_create_label_ignores_team_label() -> None:
+    lookup = {
+        "data": {
+            "issueLabels": {
+                "nodes": [{"id": "team-lbl", "name": rtl.LABEL_NAME, "team": {"id": "t1"}}]
+            }
+        }
+    }
+    created = {"data": {"issueLabelCreate": {"success": True, "issueLabel": {"id": "ws-lbl"}}}}
+    opener = Opener([lookup, created])
+    assert rtl.LinearClient(KEY, opener=opener).find_or_create_label() == "ws-lbl"
+    assert len(opener.requests) == 2
+    second = _vars(opener.requests[1])
+    assert "issueLabelCreate" in second["query"]
+    assert "teamId" not in second["variables"]
+
+
+def test_find_or_create_label_prefers_workspace_label() -> None:
+    lookup = {
+        "data": {
+            "issueLabels": {
+                "nodes": [
+                    {"id": "team-lbl", "name": rtl.LABEL_NAME, "team": {"id": "t1"}},
+                    {"id": "ws-lbl", "name": rtl.LABEL_NAME, "team": None},
+                ]
+            }
+        }
+    }
+    opener = Opener([lookup])
+    assert rtl.LinearClient(KEY, opener=opener).find_or_create_label() == "ws-lbl"
+    assert len(opener.requests) == 1
+
+
+def test_github_list_open_pulls_paginates() -> None:
+    page1 = [open_pull(n, f"b{n}") for n in range(1, 101)]
+    page2 = [open_pull(101, "b101")]
+    opener = Opener({}, pulls_pages=[page1, page2])
+    got = rtl.GitHubClient("ghs_TESTTOKEN", REPO, opener=opener).list_open_pulls()
+    assert len(got) == 101
+    assert all("state=open" in r.full_url for r in opener.requests)
+    assert len(opener.requests) == 2
 
 
 def test_linear_mutation_success_false_is_error() -> None:

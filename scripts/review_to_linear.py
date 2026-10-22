@@ -2,12 +2,14 @@
 
 Stdlib only. Run by `.github/workflows/review-to-linear.yml`, or by hand:
 
-    GITHUB_TOKEN=... uv run --no-project python scripts/review_to_linear.py --pr 6 --dry-run
+    GITHUB_TOKEN=... uv run --no-project --no-config python -I scripts/review_to_linear.py \\
+        --pr 6 --dry-run
 
 Every run re-reads all comments of the PR, takes the latest summary of each bot,
 and posts one Linear comment per bot review that is not on the issue yet (a key line
 at the end of the comment makes re-runs a no-op). The `review-low` label is added
-when a review scores 3/5 or lower or has a P1, and removed once both bots are clean.
+when a review scores 3/5 or lower or has a P1, and removed once both bots are clean
+and no other open same-repo PR naming the issue is still low.
 """
 
 from __future__ import annotations
@@ -30,7 +32,6 @@ ALEX = "alexreview-ai[bot]"
 BOTS = {GREPTILE: "greptile", ALEX: "alex"}
 DISPLAY = {"greptile": "Greptile", "alex": "Alex"}
 MARKERS = {"greptile": "<!-- greptile_summary -->", "alex": "<!-- alex-summary -->"}
-ALEX_CHECK = "Alex review"
 LABEL_NAME = "review-low"
 LABEL_COLOR = "#EB5757"
 LINEAR_URL = "https://api.linear.app/graphql"
@@ -230,12 +231,6 @@ def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None)
         if _login(payload.get("review")) in BOTS:
             return _to_int((payload.get("pull_request") or {}).get("number"))
         return None
-    if event == "check_run":
-        run = payload.get("check_run") or {}
-        prs = run.get("pull_requests") or []
-        if run.get("name") == ALEX_CHECK and prs:
-            return _to_int(prs[0].get("number"))
-        return None
     if event == "workflow_dispatch":
         return _to_int(pr_input or (payload.get("inputs") or {}).get("pr_number"))
     return None
@@ -306,7 +301,12 @@ Q_ISSUE = """query Issue($id: String!) {
     identifier
     url
     labels(first: 50) { nodes { id name } }
-    comments(first: 250) { nodes { body } }
+    comments(first: 100) { nodes { body } pageInfo { hasNextPage endCursor } }
+  }
+}"""
+Q_COMMENTS = """query IssueComments($id: String!, $after: String) {
+  issue(id: $id) {
+    comments(first: 100, after: $after) { nodes { body } pageInfo { hasNextPage endCursor } }
   }
 }"""
 M_COMMENT = """mutation Comment($issueId: String!, $body: String!) {
@@ -389,8 +389,23 @@ class LinearClient:
         if errors:
             raise self._fail(f"issue {identifier}: {'; '.join(errors)}")
         labels = {n["name"]: n["id"] for n in (node.get("labels") or {}).get("nodes", [])}
-        bodies = tuple(n.get("body") or "" for n in (node.get("comments") or {}).get("nodes", []))
-        return LinearIssue(str(node["id"]), str(node["identifier"]), labels, bodies)
+        conn = node.get("comments") or {}
+        bodies = [n.get("body") or "" for n in conn.get("nodes", [])]
+        seen: set[str] = set()
+        while True:
+            info = conn.get("pageInfo") or {}
+            cursor = info.get("endCursor")
+            if not info.get("hasNextPage") or not isinstance(cursor, str) or not cursor:
+                break
+            if cursor in seen:  # a repeated cursor would loop forever
+                break
+            seen.add(cursor)
+            page, errors = self._call(Q_COMMENTS, {"id": identifier, "after": cursor})
+            if errors:
+                raise self._fail(f"issue {identifier} comments: {'; '.join(errors)}")
+            conn = (page.get("issue") or {}).get("comments") or {}
+            bodies += [n.get("body") or "" for n in conn.get("nodes", [])]
+        return LinearIssue(str(node["id"]), str(node["identifier"]), labels, tuple(bodies))
 
     def create_comment(self, issue_id: str, body: str) -> None:
         self._mutate(M_COMMENT, {"issueId": issue_id, "body": body}, "commentCreate")
@@ -399,12 +414,12 @@ class LinearClient:
         data, errors = self._call(Q_LABEL, {"name": LABEL_NAME})
         if errors:
             raise self._fail(f"label lookup: {'; '.join(errors)}")
+        # Only workspace labels (no team): a team label cannot go on another team's issue.
         nodes = [
             n
             for n in (data.get("issueLabels") or {}).get("nodes", [])
-            if n.get("name") == LABEL_NAME
+            if n.get("name") == LABEL_NAME and n.get("team") is None
         ]
-        nodes.sort(key=lambda n: n.get("team") is not None)  # workspace label first
         if nodes:
             return str(nodes[0]["id"])
         created = self._mutate(
@@ -454,30 +469,29 @@ class GitHubClient:
             raise GitHubError(f"unexpected PR payload for #{number}")
         return pr
 
-    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
+    def _get_all(self, path: str, what: str) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         page = 1
         while True:
-            batch = self._get(
-                f"/repos/{self.repo}/issues/{number}/comments?per_page=100&page={page}"
-            )
+            batch = self._get(f"{path}per_page=100&page={page}")
             if not isinstance(batch, list):
-                raise GitHubError(f"unexpected comments payload for #{number}")
+                raise GitHubError(f"unexpected {what} payload")
             out += batch
             if len(batch) < 100:
                 return out
             page += 1
 
-    def pulls_for_commit(self, sha: str) -> list[int]:
-        pulls = self._get(f"/repos/{self.repo}/commits/{sha}/pulls")
-        if not isinstance(pulls, list):
-            return []
-        return [int(p["number"]) for p in pulls if p.get("state") == "open"]
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
+        return self._get_all(f"/repos/{self.repo}/issues/{number}/comments?", f"comments #{number}")
+
+    def list_open_pulls(self) -> list[dict[str, Any]]:
+        return self._get_all(f"/repos/{self.repo}/pulls?state=open&", "pulls")
 
 
 class GitHubLike(Protocol):
     def get_pr(self, number: int) -> dict[str, Any]: ...
     def list_issue_comments(self, number: int) -> list[dict[str, Any]]: ...
+    def list_open_pulls(self) -> list[dict[str, Any]]: ...
 
 
 class LinearLike(Protocol):
@@ -489,6 +503,34 @@ class LinearLike(Protocol):
 
 
 # Orchestration
+
+
+def other_low_prs(
+    ident: str,
+    pr_number: int,
+    gh: GitHubLike,
+    repo: str,
+    pulls: list[dict[str, Any]],
+    cache: dict[int, bool] | None = None,
+) -> list[int]:
+    """Open same-repo PRs, other than pr_number, that name ident and still have a low review."""
+    cache = {} if cache is None else cache
+    low: list[int] = []
+    for p in pulls:
+        number = _to_int(p.get("number"))
+        if number is None or number == pr_number:
+            continue
+        head = p.get("head") or {}
+        if (head.get("repo") or {}).get("full_name") != repo:
+            continue  # fork PRs never get the label (sync skips them)
+        if ident not in extract_issue_ids(head.get("ref"), p.get("title"), p.get("body")):
+            continue
+        if number not in cache:
+            latest = latest_reviews(gh.list_issue_comments(number))
+            cache[number] = label_action(latest) == "add"
+        if cache[number]:
+            low.append(number)
+    return low
 
 
 def sync(
@@ -526,6 +568,8 @@ def sync(
         return 0
 
     label_id: str | None = None
+    open_pulls: list[dict[str, Any]] | None = None  # fetched once, only when removing
+    low_cache: dict[int, bool] = {}
     for ident in ids:
         issue = linear.get_issue(ident)
         if issue is None:
@@ -544,6 +588,13 @@ def sync(
             linear.add_label(issue.id, label_id)
             log(f"{ident}: added label {LABEL_NAME}")
         elif action == "remove" and has_label:
+            if open_pulls is None:
+                open_pulls = gh.list_open_pulls()
+            still_low = other_low_prs(ident, pr_number, gh, repo, open_pulls, low_cache)
+            if still_low:
+                prs = ", ".join(f"#{n}" for n in still_low)
+                log(f"{ident}: kept label {LABEL_NAME}, PR {prs} still low")
+                continue
             linear.remove_label(issue.id, issue.labels[LABEL_NAME])
             log(f"{ident}: removed label {LABEL_NAME}")
     return 0
@@ -577,10 +628,6 @@ def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen)
     gh = GitHubClient(token, repo, opener=opener)
     try:
         pr_number = args.pr or resolve_pr_number(event, payload, os.environ.get("PR_NUMBER"))
-        run = payload.get("check_run") or {}
-        if pr_number is None and event == "check_run" and run.get("name") == ALEX_CHECK:
-            open_prs = gh.pulls_for_commit(str(run.get("head_sha") or ""))
-            pr_number = open_prs[0] if open_prs else None
         if pr_number is None:
             log(f"event {event or 'none'} is not a bot review on a PR; nothing to do")
             return 0
