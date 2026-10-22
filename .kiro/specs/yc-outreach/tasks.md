@@ -10,8 +10,8 @@
 - [x] 7 Action research · R2 · skill: company-research
 - [x] 8 Actions email_find + verify · R3 R4 · skill: email-waterfall
 - [x] 9 Actions brief + plan · R5 R6 · skill: account-brief
-- [ ] 10 Action draft · R7 · skill: outreach-copy
-- [ ] 11 Action gate (rules only, no Jev) · R8 · skill: draft-gate
+- [x] 10 Action draft · R7 · skill: outreach-copy
+- [x] 11 Action gate (rules only, no Jev) · R8 · skill: draft-gate
 - [ ] 12 CLI `run | status | send --approved`; Slack approval message · R9 R10 · skill: code-review-and-quality
 - [ ] 13 Run on 6 companies; review; send approved emails; log results · skill: crystallize
 

@@ -12,3 +12,4 @@ Checks (P1 rules in code; P2 Jev Noul questions in ONE call):
 Fail → rewrite once with the failed checks listed → re-check → still fail → `gate_result=human`.
 Jev error/timeout → `gate_result=unchecked` (human queue). Jev threshold: pass if p≥0.8 (tune on first 30 labelled drafts).
 At send time `can_send_email` re-checks 4 and 6 on every draft, whatever the gate result.
+Code: `src/outreach/domain/gate.py` (rules), `src/outreach/actions/gate.py` · CLI: `outreach gate --company-id ID [--regate]`. Extra P1 checks: CTA must be the last line, no em/en dash, no number absent from facts or copy, banned phrases (flattery, filler, market claims). Placeholder-only failures are not rewritten. Failed codes go to `drafts.gate_notes`. The gate never sets `approved`.
