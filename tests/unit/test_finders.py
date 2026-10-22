@@ -30,8 +30,9 @@ Q = FinderQuery(
 
 
 def _mk(cls: Any, rec: Recorder, tmp_path: Path, limit: float = 10) -> Any:
-    return cls("key-1", DailyBudget("f", limit, tz=IST, directory=tmp_path),
-               client=httpx.Client(transport=httpx.MockTransport(rec)), sleep=lambda _s: None)  # fmt: skip
+    client = httpx.Client(transport=httpx.MockTransport(rec))
+    budget = DailyBudget("f", limit, tz=IST, directory=tmp_path)
+    return cls("key-1", budget, client=client, sleep=lambda _s: None)
 
 
 def _budget_used(tmp_path: Path) -> float:
@@ -124,8 +125,8 @@ def test_hunter_no_email_free_and_limits(tmp_path: Path) -> None:
 
 
 def test_getprospect_valid_only(tmp_path: Path) -> None:
-    ok = Recorder(httpx.Response(200, json={"success": True, "data": {
-        "email": "ada@example.com", "status": "valid", "domain_status": "accept_all"}}))  # fmt: skip
+    data = {"email": "ada@example.com", "status": "valid", "domain_status": "accept_all"}
+    ok = Recorder(httpx.Response(200, json={"success": True, "data": data}))
     assert _mk(GetProspectFinder, ok, tmp_path).find(Q) == FinderHit(
         "ada@example.com", "getprospect"
     )
