@@ -88,7 +88,8 @@ def finalize(draft: BriefDraft, company: Company) -> tuple[str, dict[str, BriefL
     if lines["hook"].text == UNKNOWN:
         product = next((f for f in company.facts if f.kind is FactKind.PRODUCT), None)
         if product is not None:
-            lines["hook"] = BriefLine(text=product.text, fact_ids=[product.id])
+            hook = sanitize_dashes(" ".join(product.text.split()))
+            lines["hook"] = BriefLine(text=hook, fact_ids=[product.id])
     summary = sanitize_dashes(" ".join(draft.summary.text.split()))
     if not _clean(draft.summary, ids).fact_ids or not summary.startswith(company.name):
         summary = ""
