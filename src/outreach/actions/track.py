@@ -222,9 +222,24 @@ class Tracker:
             "copy_source": defaultdict(lambda: defaultdict(int)),
         }
         companies = {c.id: c.name for c in self._store.list_companies()}
-        for d, f in self._sent():
+        sent = self._sent()
+        by_founder: dict[str, list[Draft]] = defaultdict(list)
+        for d, f in sent:
+            if f.id and d.sent_at:
+                by_founder[f.id].append(d)
+
+        def credited(e: Event, d: Draft, founder_id: str) -> bool:
+            """Via the matched message; a From-only event goes to the founder's latest
+            send at or before it."""
+            if e.sent_message_id is not None:
+                return e.sent_message_id == d.message_id
+            before = [x for x in by_founder[founder_id] if x.sent_at and x.sent_at <= e.at]
+            latest = max(before, key=lambda x: x.sent_at or e.at, default=None)
+            return latest is not None and latest.id == d.id
+
+        for d, f in sent:
             events = [e for e in self._store.list_events(f.id or "")
-                      if d.sent_at and e.at >= d.sent_at]  # fmt: skip
+                      if f.id and credited(e, d, f.id)]  # fmt: skip
             replied = [e for e in events if e.type is EventType.REPLY]
             keys = {
                 "company": companies.get(f.company_id, f.company_id),

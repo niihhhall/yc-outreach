@@ -348,6 +348,44 @@ def test_report_groups(gcfg: GuardrailsConfig) -> None:
     assert {row["key"] for row in r["copy_source"]} == {"offer:role:ceo", "offer:role:cto"}
 
 
+def two_sends() -> InMemoryStore:
+    store = InMemoryStore()
+    c = store.create_company(make_company())
+    assert c.id is not None
+    f = store.create_founder(make_founder(id=None, company_id=c.id, email="ada0@example.com",
+                                          stage=Stage.SEND))  # fmt: skip
+    assert f.id is not None
+    for i, tag in enumerate(("a", "b")):
+        store.create_draft(make_draft(id=None, founder_id=f.id, sent_at=SENT_AT + timedelta(i),
+                                      sent_from=SENDER, message_id=f"sent-{tag}",
+                                      copy_source=f"copy:{tag}"))  # fmt: skip
+    return store
+
+
+def replied_by_copy(t: Tracker) -> dict[str, int]:
+    return {row["key"]: row["replied"] for row in t.report()["copy_source"]}
+
+
+def test_reply_credited_only_to_matched_draft(gcfg: GuardrailsConfig) -> None:
+    late = (SENT_AT + timedelta(days=2)).isoformat()
+    store = two_sends()
+    t = tracker(store, gcfg, FakeInbox([msg("in-1", "ada0@example.com", "Sounds good",
+                                            in_reply_to="sent-a", timestamp=late)]))  # fmt: skip
+    t.sync()
+    assert replied_by_copy(t) == {"copy:a": 1, "copy:b": 0}  # thread wins over time
+    store = two_sends()
+    t = tracker(store, gcfg, FakeInbox([msg("in-2", "ada0@example.com", "Who is this?",
+                                            timestamp=late)]))  # fmt: skip
+    t.sync()
+    assert replied_by_copy(t) == {"copy:a": 0, "copy:b": 1}  # latest send before the reply
+    store = two_sends()
+    between = (SENT_AT + timedelta(hours=12)).isoformat()
+    t = tracker(store, gcfg, FakeInbox([msg("in-3", "ada0@example.com", "Who is this?",
+                                            timestamp=between)]))  # fmt: skip
+    t.sync()
+    assert replied_by_copy(t) == {"copy:a": 1, "copy:b": 0}
+
+
 def test_no_inbox_or_nothing_sent(gcfg: GuardrailsConfig) -> None:
     assert Tracker(InMemoryStore(), None, gcfg).sync().unmatched == 0
     empty = Tracker(InMemoryStore(), FakeInbox([msg("x", "a@example.com", "hi")]), gcfg)
