@@ -21,7 +21,7 @@ from outreach.actions.track import Tracker
 from outreach.adapters.email import Verifier
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.domain.enums import Stage, SuppressionReason
+from outreach.domain.enums import Confidence, EmailStatus, GateResult, Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes, suppression_for
 from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
@@ -488,7 +488,8 @@ def gate(
 
 
 def company_status(store: Store) -> list[dict[str, Any]]:
-    """One row per company: stage, founders, emails, drafts by gate result, approved, sent."""
+    """One row per company: stage, founders, sendable emails, drafts by gate result, approved,
+    sent, and waiting_pass / waiting_human (not approved, not sent: what notify asks about)."""
     rows = []
     for c in store.list_companies():
         if c.id is None:
@@ -496,15 +497,22 @@ def company_status(store: Store) -> list[dict[str, Any]]:
         founders = store.list_founders(c.id)
         drafts = [d for f in founders if f.id for d in store.list_drafts(founder_id=f.id)]
         sendable = sum(
-            1 for f in founders if f.email and f.confidence and f.confidence.value != "low"
-        )
+            1 for f in founders
+            if f.email and f.confidence and f.confidence is not Confidence.LOW
+            and f.email_status is not EmailStatus.INVALID
+            and not store.is_suppressed(email=f.email, founder_id=f.id,
+                                        linkedin_url=f.linkedin_url, x_handle=f.x_handle)
+        )  # fmt: skip
+        waiting = [d for d in drafts if not d.approved and d.sent_at is None]
         rows.append({
             "id": c.id, "name": c.name, "stage": c.stage.value if c.stage else "-",
             "founders": len(founders), "emails": sendable, "drafts": len(drafts),
-            "pass": sum(1 for d in drafts if d.gate_result and d.gate_result.value == "pass"),
-            "human": sum(1 for d in drafts if d.gate_result and d.gate_result.value == "human"),
+            "pass": sum(1 for d in drafts if d.gate_result is GateResult.PASS),
+            "human": sum(1 for d in drafts if d.gate_result is GateResult.HUMAN),
             "approved": sum(1 for d in drafts if d.approved and d.sent_at is None),
             "sent": sum(1 for d in drafts if d.sent_at is not None),
+            "waiting_pass": sum(1 for d in waiting if d.gate_result is GateResult.PASS),
+            "waiting_human": sum(1 for d in waiting if d.gate_result is GateResult.HUMAN),
         })  # fmt: skip
     return rows
 
@@ -628,9 +636,10 @@ def notify(config_dir: ConfigDirOpt = None) -> None:
     cfg, env = _load(config_dir)
     try:
         rows = company_status(get_store(cfg, env))
-        waiting = [r for r in rows if r["drafts"] and r["approved"] + r["sent"] < r["drafts"]]
+        waiting = [r for r in rows if r["waiting_pass"] + r["waiting_human"]]
         lines = ["Drafts waiting for approval (Airtable > drafts, tick `approved`):"]
-        lines += [f"- {r['name']}: {r['pass']} pass, {r['human']} need review" for r in waiting]
+        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {r['waiting_human']} need review"
+                  for r in waiting]  # fmt: skip
         if not waiting:
             lines = ["No drafts waiting for approval."]
         factory.build_notifier(env).post("\n".join(lines))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_founder
 
 runner = CliRunner()
 CFG = ["--config-dir", str(REPO_CONFIG)]
+NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
 
 
 def test_help_needs_no_config() -> None:
@@ -185,6 +187,60 @@ def test_get_sender_requires_verifier_for_real_send(
     with pytest.raises(ConfigError, match="REOON"):
         cli.get_sender(cfg, env, dry_run=False)
     assert isinstance(cli.get_sender(cfg, env, dry_run=True), Sender)
+
+
+def test_status_excludes_invalid_and_suppressed(mem_store: InMemoryStore) -> None:
+    from outreach.domain import EmailStatus, suppression_for
+
+    c = mem_store.create_company(make_company())
+    assert c.id is not None
+    mem_store.create_founder(make_founder(id=None, company_id=c.id, email="ada@example.com",
+                                          linkedin_url=None, x_handle=None))  # fmt: skip
+    mem_store.create_founder(make_founder(id=None, company_id=c.id, email="bo@example.com",
+                                          email_status=EmailStatus.INVALID,
+                                          linkedin_url=None, x_handle=None))  # fmt: skip
+    cy = mem_store.create_founder(make_founder(id=None, company_id=c.id, email="cy@example.com",
+                                               linkedin_url=None, x_handle=None))  # fmt: skip
+    mem_store.add_suppression(suppression_for(cy, SuppressionReason.UNSUBSCRIBE, NOW))
+    (row,) = cli.company_status(mem_store)
+    assert (row["founders"], row["emails"]) == (3, 1)
+
+
+def test_notify_counts_only_waiting_drafts(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.domain import GateResult
+    from outreach.services import factory
+    from tests.conftest import SENDER, make_draft
+
+    posts: list[str] = []
+
+    class Recording:
+        def post(self, text: str) -> None:
+            posts.append(text)
+
+    monkeypatch.setattr(factory, "build_notifier", lambda _env: Recording())
+    waiting = mem_store.create_company(make_company(name="Waiting Co"))
+    done = mem_store.create_company(
+        make_company(name="Done Co", yc_url="https://www.ycombinator.com/companies/done-co")
+    )
+    assert waiting.id is not None
+    assert done.id is not None
+    fw = mem_store.create_founder(make_founder(id=None, company_id=waiting.id))
+    fd = mem_store.create_founder(make_founder(id=None, company_id=done.id))
+    assert fw.id is not None
+    assert fd.id is not None
+    pass_ = GateResult.PASS
+    mem_store.create_draft(make_draft(id=None, founder_id=fw.id, gate_result=pass_, approved=False))
+    mem_store.create_draft(make_draft(id=None, founder_id=fw.id, gate_result=pass_, approved=True))
+    mem_store.create_draft(make_draft(id=None, founder_id=fd.id, gate_result=GateResult.HUMAN,
+                                      approved=True, sent_at=NOW, sent_from=SENDER,
+                                      message_id="m1"))  # fmt: skip
+    result = runner.invoke(cli.app, ["notify", *CFG])
+    assert result.exit_code == 0, result.output
+    (text,) = posts
+    assert "- Waiting Co: 1 pass, 0 need review" in text
+    assert "Done Co" not in text
 
 
 def test_write_review_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
