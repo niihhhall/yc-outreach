@@ -42,6 +42,7 @@ from outreach.domain.replies import (
     is_dsn_sender,
     reply_text,
 )
+from outreach.errors import NotFoundError
 from outreach.guardrails import reply_policy
 
 log = logging.getLogger(__name__)
@@ -86,9 +87,15 @@ class Tracker:
         self._now = now
 
     def _sent(self) -> list[tuple[Draft, Founder]]:
+        """Sent drafts with their founder. A draft whose founder record is gone is skipped
+        (as in send), so one orphan never stops opt-out processing for everyone else."""
         rows = []
         for d in self._store.list_drafts(sent=True):
-            rows.append((d, self._store.get_founder(d.founder_id)))
+            try:
+                rows.append((d, self._store.get_founder(d.founder_id)))
+            except NotFoundError:
+                log.warning("sent_draft_founder_missing",
+                            extra={"founder_id": d.founder_id, "stage": "triage"})  # fmt: skip
         return rows
 
     def _at(self, timestamp: str | None) -> datetime:

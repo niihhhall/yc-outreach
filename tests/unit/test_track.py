@@ -393,6 +393,18 @@ def test_no_inbox_or_nothing_sent(gcfg: GuardrailsConfig) -> None:
     assert empty.report() == {"company": [], "role": [], "copy_source": []}
 
 
+def test_orphaned_sent_draft_does_not_abort_sync_or_report(gcfg: GuardrailsConfig) -> None:
+    store, _ = setup()
+    store.create_draft(make_draft(id=None, founder_id="recGONE0000000001", sent_at=SENT_AT,
+                                  sent_from=SENDER, message_id="sent-gone"))  # fmt: skip
+    inbox = FakeInbox([msg("in-1", "ada0@example.com", "please unsubscribe me",
+                           in_reply_to="sent-0")])  # fmt: skip
+    t = tracker(store, gcfg, inbox)
+    assert t.sync().suppressed == 1  # the other founders' opt-outs still apply
+    assert store.is_suppressed(email="ada0@example.com", founder_id=None)
+    assert sum(r["sent"] for r in t.report()["company"]) == 2
+
+
 def test_agentmail_list_messages_pages() -> None:
     page1 = {"messages": [{"message_id": "m1", "thread_id": "t", "from": "a@example.com",
                            "subject": "Re", "preview": "hi", "in_reply_to": "s1",
