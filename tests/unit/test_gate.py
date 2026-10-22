@@ -195,6 +195,26 @@ def test_placeholder_only_is_not_rewritten() -> None:
     assert store.get_draft(did).gate_result is GateResult.HUMAN
 
 
+def test_gate_fails_when_founder_not_drafted() -> None:
+    store = InMemoryStore()
+    c = store.create_company(Company(name="Example Co", facts=FACTS, stage=Stage.PLAN,
+                                     yc_url="https://www.ycombinator.com/companies/x"))  # fmt: skip
+    assert c.id is not None
+    undrafted = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.VERIFY))
+    no_channel = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.DRAFT))
+    assert undrafted.id is not None
+    assert no_channel.id is not None
+    g = Gate(store, None, COPY)
+    res = g.gate_founder(undrafted.id)
+    assert res.ok is False
+    assert "outreach draft" in (res.error or "")
+    assert store.get_founder(undrafted.id).stage is Stage.VERIFY
+    ok = g.gate_founder(no_channel.id)
+    assert ok.ok is True
+    assert ok.data == {"drafts": []}
+    assert store.get_founder(no_channel.id).stage is Stage.GATE
+
+
 def test_no_llm_still_checks() -> None:
     g, store, fid, did = _setup("Hi Ada, nice.")
     assert g.gate_founder(fid).data["drafts"][0]["rewritten"] is False

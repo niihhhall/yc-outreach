@@ -28,6 +28,7 @@ from outreach.domain.gate import (
     describe,
 )
 from outreach.domain.models import Company, Draft, Founder, StageResult
+from outreach.domain.stages import is_done
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
@@ -132,6 +133,9 @@ class Gate:
     def gate_founder(self, founder_id: str) -> StageResult:
         def work() -> StageResult:
             founder = self._store.get_founder(founder_id)
+            if not is_done(founder.stage, Stage.DRAFT):
+                # Never mark gate on a founder whose draft failed or never ran.
+                return StageResult(ok=False, error="not drafted: run `outreach draft` first")
             company = self._store.get_company(founder.company_id)
             drafts = [d for d in self._store.list_drafts(founder_id=founder_id)
                       if d.sent_at is None]  # fmt: skip
