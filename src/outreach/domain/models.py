@@ -122,6 +122,7 @@ class Event(Record):
     type: EventType
     reply_class: str | None = None  # Airtable field `class`
     payload_ref: str | None = None
+    sent_message_id: str | None = None  # our outbound message id this event belongs to
     at: AwareDatetime
 
 

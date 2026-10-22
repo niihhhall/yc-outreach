@@ -53,8 +53,8 @@ class FakeInbox:
 
 
 def msg(mid: str, sender: str, preview: str, *, subject: str = "Re: Example Co",
-        in_reply_to: str | None = None) -> InboxMessage:  # fmt: skip
-    return InboxMessage(mid, "t1", sender, subject, preview, in_reply_to, None)
+        in_reply_to: str | None = None, timestamp: str | None = None) -> InboxMessage:  # fmt: skip
+    return InboxMessage(mid, "t1", sender, subject, preview, in_reply_to, timestamp)
 
 
 def setup() -> tuple[InMemoryStore, list[str]]:
@@ -101,6 +101,24 @@ def test_reply_recorded_by_thread_and_sender(gcfg: GuardrailsConfig) -> None:
     again = tracker(store, gcfg, inbox).sync()
     assert again.skipped_seen == 2  # idempotent
     assert len(store.list_events(ceo)) == 1
+
+
+def test_event_links_sent_message_and_uses_message_time(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, cto) = setup()
+    inbox = FakeInbox([
+        msg("in-1", "ada0@example.com", "Sounds good", in_reply_to="sent-0",
+            timestamp="2026-10-23T09:00:00Z"),
+        msg("in-2", "ada1@example.com", "Who is this?", in_reply_to="sent-1"),
+        msg("in-3", "ada1@example.com", "Hello?", timestamp="not a time"),
+    ])  # fmt: skip
+    tracker(store, gcfg, inbox).sync()
+    ev = store.list_events(ceo)[0]
+    assert ev.sent_message_id == "sent-0"
+    assert ev.at == datetime(2026, 10, 23, 9, 0, tzinfo=UTC)
+    by_ref = {e.payload_ref: e for e in store.list_events(cto)}
+    assert by_ref["in-2"].sent_message_id == "sent-1"
+    assert by_ref["in-2"].at == SENT_AT + timedelta(days=3)  # no timestamp -> now
+    assert by_ref["in-3"].at == SENT_AT + timedelta(days=3)  # unparseable -> now
 
 
 def test_opt_out_suppresses_every_channel(gcfg: GuardrailsConfig) -> None:

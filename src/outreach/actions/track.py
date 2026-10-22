@@ -65,6 +65,17 @@ class Tracker:
             rows.append((d, self._store.get_founder(d.founder_id)))
         return rows
 
+    def _at(self, timestamp: str | None) -> datetime:
+        """The inbox message time when it parses to an aware datetime, else now."""
+        if timestamp:
+            try:
+                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                return self._now()
+            if at.tzinfo is not None:
+                return at
+        return self._now()
+
     def _seen(self, founder_id: str) -> set[str]:
         return {e.payload_ref for e in self._store.list_events(founder_id) if e.payload_ref}
 
@@ -97,14 +108,17 @@ class Tracker:
                 if m.message_id in self._seen(founder.id):
                     report.skipped_seen += 1
                     continue
+                cited = m.in_reply_to if m.in_reply_to in by_msg else None
                 self._store.add_event(Event(founder_id=founder.id, type=EventType.BOUNCE,
-                                            payload_ref=m.message_id, at=self._now()))  # fmt: skip
+                                            payload_ref=m.message_id, sent_message_id=cited,
+                                            at=self._at(m.timestamp)))  # fmt: skip
                 founder.email_status = EmailStatus.INVALID
                 self._store.update_founder(founder)
                 self._stop(founder, SuppressionReason.BOUNCE)
                 report.bounces += 1
                 continue
-            founder = by_msg.get(m.in_reply_to or "") or by_email.get(sender)
+            thread = m.in_reply_to if m.in_reply_to in by_msg else None
+            founder = by_msg.get(thread or "") or by_email.get(sender)
             if founder is None or founder.id is None:
                 report.unmatched += 1
                 continue
@@ -114,7 +128,8 @@ class Tracker:
             cls = classify_reply(f"{m.subject or ''}\n{m.preview}")
             self._store.add_event(Event(founder_id=founder.id, type=EventType.REPLY,
                                         reply_class=cls, payload_ref=m.message_id,
-                                        at=self._now()))  # fmt: skip
+                                        sent_message_id=thread,
+                                        at=self._at(m.timestamp)))  # fmt: skip
             report.replies[cls] += 1
             if reply_policy(cls, self._cfg) == "stop":
                 reason = (SuppressionReason.UNSUBSCRIBE if cls == "unsubscribe"
