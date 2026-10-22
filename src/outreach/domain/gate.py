@@ -89,6 +89,7 @@ _STOP: Final = frozenset(
     }
 )
 _TOKEN = re.compile(r"[a-z0-9]+")
+_URL = re.compile(r"https?://\S+")
 _NUMBER = re.compile(r"\b\d[\d,.]*%?|\b\d+\+")
 _WORDS: Final = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
                  "seven": "7", "eight": "8", "nine": "9", "ten": "10"}  # fmt: skip
@@ -144,11 +145,13 @@ def check_draft(
     full = f"{subject or ''}\n{body}"
     if not has_fact(body, facts):
         reasons.append("no_fact")
-    questions = body.count("?")
+    # A "?" inside a link (e.g. a gift URL query) is not a call to action.
+    masked = _URL.sub(lambda m: "x" * len(m.group()), body)
+    questions = masked.count("?")
     if questions != 1:
         reasons.append("cta_count")
     else:
-        tail = body[body.index("?") + 1 :].strip()
+        tail = masked[masked.index("?") + 1 :].strip()
         if tail:
             reasons.append("cta_not_last")
     unit, cap = CAPS[channel]

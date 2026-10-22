@@ -89,6 +89,15 @@ def test_has_fact_ignores_facts_without_content_words() -> None:
     assert has_fact("connects with 200+ tools like Gmail", both)
 
 
+def test_question_mark_inside_url_is_not_a_cta() -> None:
+    body = GOOD.replace("https://example.org/gift", "https://example.org/gift?view=public")
+    assert "?view" in body
+    reasons = check(body)
+    assert "cta_count" not in reasons
+    assert "cta_not_last" not in reasons
+    assert reasons == ()
+
+
 # ---------- action ----------
 
 
