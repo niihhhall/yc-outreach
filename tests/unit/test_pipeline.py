@@ -10,6 +10,7 @@ from outreach.actions.intake import Intake
 from outreach.actions.pipeline import Pipeline
 from outreach.actions.research import Research
 from outreach.domain import Stage
+from outreach.domain.yc import YCDirectoryEntry
 from outreach.services.airtable import AirtableStore
 from outreach.services.http import RateLimiter
 from outreach.services.memory_store import InMemoryStore
@@ -59,6 +60,19 @@ def test_pasted_duplicate_left_untouched() -> None:
     assert report.duplicates == [f"{dup}: {YC}plyxl"]
     assert len(store.list_companies()) == 1
     assert store.list_pasted_companies() == [(dup, YC + "plyxl")]
+
+
+def test_pasted_renamed_slug_duplicate_left_untouched() -> None:
+    store = InMemoryStore()
+    renamed = YCDirectoryEntry(slug="plyxl-old", name="Plyxl", yc_url=YC + "plyxl")
+    directory = FakeDirectory(PLYXL, renamed)
+    Intake(store, directory, FakePages(EXAMPLE)).run([YC + "plyxl"])
+    rid = store.paste_company(YC + "plyxl-old")
+    report = Intake(store, directory, FakePages(EXAMPLE)).adopt_pasted()
+    assert report.duplicates == [f"{rid}: {YC}plyxl-old"]  # old slug resolves to a stored one
+    assert report.created == []
+    assert len(store.list_companies()) == 1
+    assert store.list_pasted_companies() == [(rid, YC + "plyxl-old")]
 
 
 def test_run_chains_stages_and_rerun_continues() -> None:
