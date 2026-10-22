@@ -224,6 +224,7 @@ class EnvSettings(BaseSettings):
     MV_WEBHOOK_URL: SecretStr | None = None
     PROSPEO_API_KEY: SecretStr | None = None
     HUNTER_API_KEY: SecretStr | None = None
+    GETPROSPECT_API_KEY: SecretStr | None = None
     AGENTMAIL_API_KEY: SecretStr | None = None
     AGENTMAIL_INBOX: str | None = None
     AIRTABLE_TOKEN: SecretStr | None = None
