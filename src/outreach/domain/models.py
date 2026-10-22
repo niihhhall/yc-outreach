@@ -103,6 +103,10 @@ class Draft(Record):
     message_id: str | None = None
     gate_notes: str | None = None  # failed gate checks, for the operator (Airtable long text)
     copy_source: str | None = None  # where offer/proof/gift came from, e.g. "offer:role:ceo"
+    # Durable claim written BEFORE the mailer is called. send_attempt_at set and sent_at None
+    # = unresolved: never sent automatically again until the operator resolves it.
+    send_key: str | None = None  # idempotency key `record_id:send`
+    send_attempt_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def _rules(self) -> Self:

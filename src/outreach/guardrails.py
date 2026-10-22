@@ -139,6 +139,9 @@ def can_send_email(
         reasons.append("not_approved")
     if draft.sent_at is not None or draft.message_id:
         reasons.append("already_sent")
+    elif draft.send_attempt_at is not None:
+        # an earlier send may have reached the mailer: the operator must resolve it first
+        reasons.append("send_attempt_unresolved")
     if draft.gate_result is None:
         reasons.append("not_gated")
     # 5-6. content

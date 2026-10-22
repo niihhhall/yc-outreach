@@ -23,6 +23,7 @@ class Mailer(Protocol):
         text: str,
         headers: Mapping[str, str],
         labels: list[str],
+        idempotency_key: str | None = None,
     ) -> SentMessage: ...
 
     @property

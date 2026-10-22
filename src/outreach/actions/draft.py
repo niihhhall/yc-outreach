@@ -157,6 +157,7 @@ class Drafter:
         ]  # fmt: skip
         if existing:
             d = existing[0]
+            # send_key / send_attempt_at are kept: an unresolved send stays blocked after a redraft
             d.subject, d.body, d.gate_result, d.approved = subject, body, None, False
             d.gate_notes, d.copy_source = None, source
             return self._store.update_draft(d)

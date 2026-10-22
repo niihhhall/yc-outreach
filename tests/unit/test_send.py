@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,19 +26,23 @@ NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
 
 
 class FakeMailer:
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, on_send: Callable[[], None] | None = None) -> None:
         self.sent: list[dict[str, Any]] = []
         self.fail = fail
+        self.on_send = on_send  # runs inside send(), before the message counts as sent
 
     @property
     def sender_address(self) -> str:
         return SENDER
 
     def send(self, *, to: str, subject: str, text: str, headers: Mapping[str, str],
-             labels: list[str]) -> SentMessage:  # fmt: skip
+             labels: list[str], idempotency_key: str | None = None) -> SentMessage:  # fmt: skip
+        if self.on_send is not None:
+            self.on_send()
         if self.fail:
             raise VendorError("agentmail", 500, "down", retryable=False)
-        self.sent.append({"to": to, "subject": subject, "text": text, "headers": dict(headers)})
+        self.sent.append({"to": to, "subject": subject, "text": text, "headers": dict(headers),
+                          "idempotency_key": idempotency_key})  # fmt: skip
         return SentMessage(message_id=f"msg-{len(self.sent)}")
 
 
@@ -65,8 +69,9 @@ class FakeVerifier:
 
 
 def setup(gcfg: GuardrailsConfig, *, n_founders: int = 1, same_company: bool = True,
+          store: InMemoryStore | None = None,
           **draft_kw: Any) -> tuple[InMemoryStore, list[str]]:  # fmt: skip
-    store = InMemoryStore()
+    store = store if store is not None else InMemoryStore()
     ids = []
     for i in range(n_founders):
         slug = "example-co" if same_company else f"example-co-{i}"
@@ -211,6 +216,53 @@ def test_mailer_error_stops_the_run(gcfg: GuardrailsConfig) -> None:
     assert store.get_draft(first).sent_at is None
 
 
+def test_send_attempt_recorded_before_mailer_call(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    seen: list[Any] = []
+    mailer = FakeMailer(on_send=lambda: seen.append(store.get_draft(did)))
+    report = sender(store, gcfg, mailer).run()
+    assert report.sent == [did]
+    (claimed,) = seen
+    assert claimed.send_attempt_at == NOW
+    assert claimed.send_key == f"{did}:send"
+    assert claimed.sent_at is None
+    assert mailer.sent[0]["idempotency_key"] == f"{did}.send"
+
+
+class FailSentUpdateStore(InMemoryStore):
+    """update_draft fails on the write that records sent_at (mail already accepted)."""
+
+    def update_draft(self, d: Any) -> Any:
+        if d.sent_at is not None:
+            raise VendorError("airtable", 503, "down", retryable=True)
+        return super().update_draft(d)
+
+
+def test_failed_update_after_send_blocks_resend(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg, store=FailSentUpdateStore())
+    mailer = FakeMailer()
+    first = sender(store, gcfg, mailer).run()
+    assert first.error is not None
+    assert len(mailer.sent) == 1
+    again = sender(store, gcfg, mailer).run()
+    assert len(mailer.sent) == 1  # never sent twice
+    assert again.blocked[did] == ["send_attempt_unresolved"]
+    assert again.unresolved == [did]
+
+
+def test_mailer_error_leaves_attempt_and_blocks_resend(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    first = sender(store, gcfg, FakeMailer(fail=True)).run()
+    assert first.error is not None
+    d = store.get_draft(did)
+    assert (d.send_attempt_at, d.sent_at) == (NOW, None)
+    mailer = FakeMailer()
+    again = sender(store, gcfg, mailer).run()
+    assert mailer.sent == []  # the failed request may have reached AgentMail
+    assert again.blocked[did] == ["send_attempt_unresolved"]
+    assert again.unresolved == [did]
+
+
 # ---------- AgentMail + DNS clients ----------
 
 
@@ -225,6 +277,21 @@ def test_agentmail_request(tmp_path: Any) -> None:
     assert req.headers["Authorization"] == "Bearer am-key"
     assert rec.body() == {"to": ["bo@example.com"], "subject": "Hi", "text": "Body",
                           "headers": {"X": "1"}, "labels": ["a"]}  # fmt: skip
+
+
+def test_agentmail_sends_idempotency_key_header() -> None:
+    rec = Recorder(httpx.Response(200, json={"message_id": "m1"}), httpx.Response(200, json={}))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    m.send(to="b@example.com", subject="s", text="t", headers={}, labels=[],
+           idempotency_key="recX.send")  # fmt: skip
+    assert rec.requests[0].headers["Idempotency-Key"] == "recX.send"
+    assert "idempotency_key" not in rec.body(0)  # a header, never a body field
+    for bad in ("recX:send", "", "x" * 257):
+        with pytest.raises(ConfigError, match="Idempotency-Key"):
+            m.send(to="b@example.com", subject="s", text="t", headers={}, labels=[],
+                   idempotency_key=bad)  # fmt: skip
+    assert len(rec.requests) == 1  # invalid keys never reach the API
 
 
 def test_agentmail_never_retries_server_errors_and_rejects_agentmail_inbox() -> None:

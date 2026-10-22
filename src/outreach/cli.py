@@ -564,12 +564,15 @@ def send(
         print(f"{'would send':<10} {did}")
     for did, reasons in report.blocked.items():
         print(f"{'blocked':<10} {did}  {', '.join(reasons)}")
+    for did in report.unresolved:
+        print(f"unresolved {did}  check the AgentMail sent folder, "
+              "then set sent_at or clear send_attempt_at")  # fmt: skip
     if report.error:
         print(f"stopped: {report.error}")
     mode = "dry run" if dry_run else "send"
     print(f"{mode}: {len(report.sent)} sent, {len(report.previewed)} would send, "
           f"{len(report.blocked)} blocked")  # fmt: skip
-    if report.error:
+    if report.error or report.unresolved:
         raise typer.Exit(1)
 
 

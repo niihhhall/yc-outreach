@@ -1,14 +1,17 @@
 """AgentMail sender (https://docs.agentmail.to/api-reference/inboxes/messages/send).
 
 POST /v0/inboxes/{inbox_id}/messages/send, Bearer auth, plain text only (no tracking pixel).
-A send is NOT retried after the request may have reached AgentMail (no idempotency key in
-the API), so a timeout never causes a duplicate email: it fails loudly instead.
+Each send carries an `Idempotency-Key` header (https://docs.agentmail.to/idempotency:
+1 to 256 chars from A-Z a-z 0-9 - . _ ~, kept 24 h; a retry with the same key returns the
+original message). That is defence in depth only: a send is still NOT retried by this client
+after the request may have reached AgentMail, so a timeout fails loudly instead.
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -25,6 +28,7 @@ log = logging.getLogger(__name__)
 
 API: Final = "https://api.agentmail.to/v0"
 VENDOR: Final = "agentmail"
+IDEMPOTENCY_KEY: Final = re.compile(r"[A-Za-z0-9._~-]{1,256}")
 
 
 class AgentMailMailer:
@@ -64,13 +68,19 @@ class AgentMailMailer:
         text: str,
         headers: Mapping[str, str],
         labels: list[str],
+        idempotency_key: str | None = None,
     ) -> SentMessage:
+        request_headers = dict(self._headers)
+        if idempotency_key is not None:
+            if not IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+                raise ConfigError("Idempotency-Key must be 1 to 256 chars of A-Z a-z 0-9 - . _ ~")
+            request_headers["Idempotency-Key"] = idempotency_key
         body: dict[str, Any] = {
             "to": [to], "subject": subject, "text": text,
             "headers": dict(headers), "labels": labels,
         }  # fmt: skip
         url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages/send"
-        request = self._client.build_request("POST", url, json=body, headers=self._headers)
+        request = self._client.build_request("POST", url, json=body, headers=request_headers)
         resp = send_with_retry(
             self._client, request, vendor=VENDOR, policy=self._policy, idempotent=False,
             sleep=self._sleep,

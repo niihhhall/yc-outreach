@@ -8,9 +8,12 @@ Per approved, unsent email draft (founders in pitch order):
   2. guardrails.can_send_email (approved, gate run, placeholders, dashes, confidence,
      suppression, per-domain cap, one founder per company per day, footer, counters fresh)
   3. re-verify the address right before sending; invalid -> blocked, founder marked invalid
-  4. send exactly compose_email_body(body + sign-off) with the List-Unsubscribe header
-  5. record sent_at, sent_from, message_id; founder stage -> send
-A mailer error stops the whole run (no retry loop, no duplicate risk).
+  4. claim: write send_key (`record_id:send`) + send_attempt_at to the store
+  5. send exactly compose_email_body(body + sign-off) with the List-Unsubscribe header and
+     an Idempotency-Key derived from send_key
+  6. record sent_at, sent_from, message_id; founder stage -> send
+A store or mailer error stops the whole run (no retry loop). A claimed draft without sent_at
+is "unresolved" and is blocked on every later run until the operator resolves it.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
 from outreach.domain.enums import Channel, EmailStatus, RecordKind, Stage
 from outreach.domain.models import Draft, Founder
+from outreach.domain.stages import idempotency_key
 from outreach.errors import OutreachError
 from outreach.guardrails import (
     EmailCounters,
@@ -72,6 +76,8 @@ class SendReport:
     sent: list[str] = field(default_factory=list)  # draft ids
     blocked: dict[str, list[str]] = field(default_factory=dict)  # draft id -> reasons
     previewed: list[str] = field(default_factory=list)  # dry run: would send
+    # claimed earlier but never recorded as sent: the operator checks the AgentMail sent folder
+    unresolved: list[str] = field(default_factory=list)
     error: str | None = None
 
 
@@ -138,6 +144,8 @@ class Sender:
                                           sender_address=sender, suppressed=suppressed)  # fmt: skip
                 if not decision.allowed:
                     report.blocked[did] = list(decision.reasons)
+                    if "send_attempt_unresolved" in decision.reasons:
+                        report.unresolved.append(did)
                     continue
                 if dry_run:
                     report.previewed.append(did)
@@ -149,13 +157,23 @@ class Sender:
                         self._store.update_founder(founder)
                         report.blocked[did] = ["reverify_invalid"]
                         continue
-                if not founder.email:  # can_send_email already blocks this (no_email)
+                if not founder.email or d.id is None:  # can_send_email blocks no_email
                     continue
+                # Durable claim BEFORE the mailer: if anything fails from here on, the draft
+                # stays unresolved (send_attempt_unresolved) and is never sent automatically.
+                d.send_key = idempotency_key(d.id, Stage.SEND)
+                d.send_attempt_at = now
+                try:
+                    self._store.update_draft(d)
+                except OutreachError as exc:
+                    report.error = f"could not claim {did} before sending: {type(exc).__name__}"
+                    log.error("send_claim_failed_stopping", extra={"error": type(exc).__name__})
+                    return report  # nothing was mailed for this draft
                 try:
                     msg = self._mailer.send(
                         to=founder.email, subject=d.subject or "", text=self.text_for(d),
                         headers=list_unsubscribe_headers(self._cfg.compliance, sender),
-                        labels=["yc-outreach"],
+                        labels=["yc-outreach"], idempotency_key=d.send_key.replace(":", "."),
                     )  # fmt: skip
                 except OutreachError as exc:
                     report.error = f"{type(exc).__name__}: {exc}"
@@ -163,7 +181,14 @@ class Sender:
                     return report  # stop everything: never risk a duplicate or a loop
                 d.sent_from, d.message_id = sender, msg.message_id  # before sent_at (validator)
                 d.sent_at = self._now()
-                self._store.update_draft(d)
+                try:
+                    self._store.update_draft(d)
+                except OutreachError as exc:
+                    report.sent.append(did)  # the mailer accepted it
+                    report.error = (f"sent {did} but could not record it "
+                                    f"({type(exc).__name__}): set sent_at by hand")  # fmt: skip
+                    log.error("send_record_failed_stopping", extra={"error": type(exc).__name__})
+                    return report  # the claim stays: the next run blocks this draft
                 if founder.id:
                     self._store.mark_stage(RecordKind.FOUNDER, founder.id, Stage.SEND)
                 report.sent.append(did)

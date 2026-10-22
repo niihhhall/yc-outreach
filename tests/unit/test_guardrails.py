@@ -88,6 +88,14 @@ def test_each_rule(gcfg: GuardrailsConfig, kwargs: dict[str, Any], reason: str) 
     assert reason in _send(gcfg, **kwargs)
 
 
+def test_unresolved_send_attempt_blocks(gcfg: GuardrailsConfig) -> None:
+    pending = make_draft(send_key="recDRAFT000000001:send", send_attempt_at=NOW)
+    assert _send(gcfg, draft=pending) == ("send_attempt_unresolved",)
+    done = make_draft(send_attempt_at=NOW, sent_at=NOW, sent_from=SENDER, message_id="m1")
+    assert "send_attempt_unresolved" not in _send(gcfg, draft=done)
+    assert "already_sent" in _send(gcfg, draft=done)
+
+
 def test_domain_cap(gcfg: GuardrailsConfig) -> None:
     full = _counters(gcfg, by_sending_domain={"send.example.com": 20})
     assert "domain_cap" in _send(gcfg, counters=full)
