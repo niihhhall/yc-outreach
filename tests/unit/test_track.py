@@ -13,6 +13,7 @@ from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes
 from outreach.domain.replies import address_of, classify_reply, is_bounce
+from outreach.errors import VendorError
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.memory_store import InMemoryStore
 from tests.conftest import SENDER, make_company, make_draft, make_founder
@@ -58,8 +59,8 @@ def msg(mid: str, sender: str, preview: str, *, subject: str = "Re: Example Co",
     return InboxMessage(mid, "t1", sender, subject, preview, in_reply_to, timestamp)
 
 
-def setup() -> tuple[InMemoryStore, list[str]]:
-    store = InMemoryStore()
+def setup(store: InMemoryStore | None = None) -> tuple[InMemoryStore, list[str]]:
+    store = store or InMemoryStore()
     c = store.create_company(make_company())
     assert c.id is not None
     ids = []
@@ -146,6 +147,33 @@ def test_stop_suppresses_every_current_identity(gcfg: GuardrailsConfig) -> None:
     assert store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
     assert store.is_suppressed(email=None, founder_id=None, x_handle=f.x_handle)
     assert store.is_suppressed(email=None, founder_id=ceo)
+
+
+class FlakySuppressionStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next = True
+
+    def add_suppression(self, s: Suppression) -> Suppression:
+        if self.fail_next:
+            self.fail_next = False
+            raise VendorError("airtable", 503, "unavailable", retryable=True)
+        return super().add_suppression(s)
+
+
+def test_failed_suppression_is_retried_next_sync(gcfg: GuardrailsConfig) -> None:
+    store = FlakySuppressionStore()
+    _, (ceo, _) = setup(store)
+    inbox = FakeInbox([msg("in-1", "ada0@example.com", "Please unsubscribe me",
+                           in_reply_to="sent-0")])  # fmt: skip
+    with pytest.raises(VendorError):
+        tracker(store, gcfg, inbox).sync()
+    assert store.list_events(ceo) == []  # not recorded, so the next sync retries it
+    report = tracker(store, gcfg, inbox).sync()
+    assert report.suppressed == 1
+    assert store.is_suppressed(email="ada0@example.com", founder_id=None)
+    assert len(store.list_events(ceo)) == 1
+    assert tracker(store, gcfg, inbox).sync().skipped_seen == 1
 
 
 def test_bounce_marks_invalid_and_suppresses(gcfg: GuardrailsConfig) -> None:

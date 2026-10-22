@@ -115,13 +115,16 @@ class Tracker:
                 if m.message_id in self._seen(founder.id):
                     report.skipped_seen += 1
                     continue
+                # effects first, event last: a failed effect leaves no event, so the next
+                # sync sees the message as new and retries. Each effect is idempotent.
+                if founder.email_status is not EmailStatus.INVALID:
+                    founder.email_status = EmailStatus.INVALID
+                    self._store.update_founder(founder)
+                self._stop(founder, SuppressionReason.BOUNCE)
                 cited = m.in_reply_to if m.in_reply_to in by_msg else None
                 self._store.add_event(Event(founder_id=founder.id, type=EventType.BOUNCE,
                                             payload_ref=m.message_id, sent_message_id=cited,
                                             at=self._at(m.timestamp)))  # fmt: skip
-                founder.email_status = EmailStatus.INVALID
-                self._store.update_founder(founder)
-                self._stop(founder, SuppressionReason.BOUNCE)
                 report.bounces += 1
                 continue
             thread = m.in_reply_to if m.in_reply_to in by_msg else None
@@ -133,16 +136,16 @@ class Tracker:
                 report.skipped_seen += 1
                 continue
             cls = classify_reply(f"{m.subject or ''}\n{m.preview}")
+            if reply_policy(cls, self._cfg) == "stop":  # effect before the event (retry-safe)
+                reason = (SuppressionReason.UNSUBSCRIBE if cls == "unsubscribe"
+                          else SuppressionReason.NOT_INTERESTED)  # fmt: skip
+                self._stop(founder, reason)
+                report.suppressed += 1
             self._store.add_event(Event(founder_id=founder.id, type=EventType.REPLY,
                                         reply_class=cls, payload_ref=m.message_id,
                                         sent_message_id=thread,
                                         at=self._at(m.timestamp)))  # fmt: skip
             report.replies[cls] += 1
-            if reply_policy(cls, self._cfg) == "stop":
-                reason = (SuppressionReason.UNSUBSCRIBE if cls == "unsubscribe"
-                          else SuppressionReason.NOT_INTERESTED)  # fmt: skip
-                self._stop(founder, reason)
-                report.suppressed += 1
             log.info("reply_recorded", extra={"reply_class": cls})
         return report
 
