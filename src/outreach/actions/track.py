@@ -4,7 +4,8 @@ sync (idempotent, keyed by the inbox message id in events.payload_ref):
   - verified bounce: a DSN (sender mailer-daemon / postmaster, or multipart/report with
     report-type=delivery-status) that cites one of our sent message ids -> event `bounce`
     for the owner of that message, email_status=invalid, suppression reason `bounce`
-  - reply (in_reply_to / references cite our message id, or From is a founder we emailed)
+  - reply (in_reply_to / references cite our message id, or From is a founder we emailed,
+    including one whose only email is an unresolved claim that may have been delivered)
     -> event `reply` with class from the P1 keyword rules (opt-outs win)
   - class in guardrails.stop_contact_on_reply (unsubscribe, not_interested) ->
     suppression for every identity of that founder: no more email, LinkedIn or X, ever.
@@ -30,7 +31,7 @@ from typing import Any
 from outreach.adapters.mailer import InboxMessage, InboxReader
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
-from outreach.domain.enums import EmailStatus, EventType, SuppressionReason
+from outreach.domain.enums import Channel, EmailStatus, EventType, SuppressionReason
 from outreach.domain.models import Draft, Event, Founder, identity_hashes, suppression_for
 from outreach.domain.pitch import role_group
 from outreach.domain.replies import (
@@ -98,6 +99,21 @@ class Tracker:
                             extra={"founder_id": d.founder_id, "stage": "triage"})  # fmt: skip
         return rows
 
+    def _claimed(self) -> list[tuple[Draft, Founder]]:
+        """Unresolved email claims (send_attempt_at set, sent_at empty) with their founder.
+        The mail may have been delivered, so the founder's own replies (opt-outs above all)
+        are matched by From; there is no message id to thread on. Not counted in the report."""
+        rows = []
+        for d in self._store.list_drafts(sent=False):
+            if d.channel is not Channel.EMAIL or d.send_attempt_at is None:
+                continue
+            try:
+                rows.append((d, self._store.get_founder(d.founder_id)))
+            except NotFoundError:
+                log.warning("sent_draft_founder_missing",
+                            extra={"founder_id": d.founder_id, "stage": "triage"})  # fmt: skip
+        return rows
+
     def _at(self, timestamp: str | None) -> datetime:
         """The inbox message time when it parses to an aware datetime, else now."""
         if timestamp:
@@ -151,14 +167,16 @@ class Tracker:
         if self._inbox is None:
             return report
         sent = self._sent()
-        if not sent:
+        contacted = sent + self._claimed()  # unresolved claims may have been delivered
+        if not contacted:
             return report
         by_msg = {d.message_id: f for d, f in sent if d.message_id and f.id}
-        by_email = {f.email.lower(): f for _, f in sent if f.email and f.id}
+        by_email = {f.email.lower(): f for _, f in contacted if f.email and f.id}
         seen: set[str] = set()
-        for fid in {f.id for _, f in sent if f.id}:
+        for fid in {f.id for _, f in contacted if f.id}:
             seen |= self._seen(fid)
-        earliest = min(d.sent_at for d, _ in sent if d.sent_at) - timedelta(minutes=5)
+        times = (d.sent_at or d.send_attempt_at for d, _ in contacted)
+        earliest = min(t for t in times if t is not None) - timedelta(minutes=5)
         scan = self._inbox.list_messages(after=earliest)
         report.incomplete = not scan.complete
         for m in scan.messages:

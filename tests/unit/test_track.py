@@ -296,6 +296,25 @@ def test_founder_unsubscribe_from_own_address_still_suppresses(gcfg: GuardrailsC
     assert (ev.type, ev.reply_class, ev.sent_message_id) == (EventType.REPLY, "unsubscribe", None)
 
 
+def test_unsubscribe_from_founder_with_only_unresolved_send(gcfg: GuardrailsConfig) -> None:
+    store = InMemoryStore()
+    c = store.create_company(make_company())
+    assert c.id is not None
+    f = store.create_founder(make_founder(id=None, company_id=c.id, email="ada0@example.com",
+                                          stage=Stage.GATE))  # fmt: skip
+    assert f.id is not None
+    # claimed before the mailer call, never recorded as sent: it may have been delivered
+    store.create_draft(make_draft(id=None, founder_id=f.id, approved=True,
+                                  send_key="recX:send", send_attempt_at=SENT_AT))  # fmt: skip
+    inbox = FakeInbox([msg("in-1", "Ada <ada0@example.com>", "please unsubscribe me")])
+    report = tracker(store, gcfg, inbox).sync()
+    assert (report.suppressed, report.unmatched) == (1, 0)
+    assert store.is_suppressed(email=f.email, founder_id=None)
+    assert store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
+    assert store.is_suppressed(email=None, founder_id=None, x_handle=f.x_handle)
+    assert tracker(store, gcfg, inbox).report()["company"] == []  # not counted as sent
+
+
 def test_unsubscribe_late_in_long_reply_suppresses(gcfg: GuardrailsConfig) -> None:
     store, (ceo, _) = setup()
     reply = msg("in-1", "ada0@example.com", "Thanks for the note, a few thoughts",
