@@ -348,17 +348,24 @@ def test_unresolved_claim_counts_for_company_pacing(gcfg: GuardrailsConfig) -> N
 
 def test_unresolved_claim_counts_for_domain_cap(gcfg: GuardrailsConfig) -> None:
     cfg = with_cap(gcfg, 1)
-    store, (_, second) = setup(cfg, n_founders=2, same_company=False,
-                               store=FailFirstSentUpdateStore())  # fmt: skip
+
+    def unclaimed(s: InMemoryStore, ids: list[str]) -> str:
+        """The draft the first run did not reach (queue order follows company ids)."""
+        (did,) = [i for i in ids if s.get_draft(i).send_attempt_at is None]
+        return did
+
+    store, ids = setup(cfg, n_founders=2, same_company=False, store=FailFirstSentUpdateStore())
     mailer = FakeMailer()
     assert sender(store, cfg, mailer).run().error is not None
     again = sender(store, cfg, mailer).run()
     assert len(mailer.sent) == 1
-    assert again.blocked[second] == ["domain_cap"]
-    timed_out, (_, other) = setup(cfg, n_founders=2, same_company=False)
+    assert again.blocked[unclaimed(store, ids)] == ["domain_cap"]
+    timed_out, ids2 = setup(cfg, n_founders=2, same_company=False)
     assert sender(timed_out, cfg, FakeMailer(fail=True)).run().error is not None
     mailer2 = FakeMailer()
-    assert sender(timed_out, cfg, mailer2).run().blocked[other] == ["domain_cap"]
+    assert sender(timed_out, cfg, mailer2).run().blocked[unclaimed(timed_out, ids2)] == [
+        "domain_cap"
+    ]
     assert mailer2.sent == []  # a failed mailer call may still have been delivered
 
 
