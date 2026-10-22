@@ -1,0 +1,327 @@
+"""Config loading: settings.yaml + guardrails.yaml validated at startup; env via pydantic-settings.
+
+Guardrail bounds equal the steering limits: YAML may tighten them, never loosen them.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import Annotated, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from outreach.domain.enums import ModelRole
+from outreach.errors import ConfigError
+
+log = logging.getLogger(__name__)
+
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+CHECKPOINT_TRIGGERS = frozenset({"captcha", "login_prompt", "unusual_activity"})
+STOP_REPLY_CLASSES = frozenset({"not_interested", "unsubscribe"})
+
+
+def _hhmm(value: str) -> str:
+    if not _HHMM.match(value):
+        raise ValueError(f"time must be HH:MM, got {value!r}")
+    return value
+
+
+HHMM = Annotated[str, AfterValidator(_hhmm)]
+NonEmpty = Annotated[str, Field(min_length=1)]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+
+# ---------- settings.yaml ----------
+
+
+class ProvidersConfig(_Strict):
+    llm: Literal["fireworks", "ai_gateway"]
+    researcher: list[NonEmpty] = Field(min_length=1)
+    email_finder: list[NonEmpty] = Field(min_length=1)
+    verifier: list[NonEmpty] = Field(min_length=1)
+    mailer: NonEmpty
+    store: Literal["airtable", "memory"]
+    notifier: NonEmpty
+    gate: NonEmpty
+    company_directory: Literal["yc_oss"] = "yc_oss"
+
+
+class YcOssConfig(_Strict):
+    cache_dir: Path = Path("data/yc-oss")
+    max_age_hours: float = Field(default=24.0, gt=0, le=24 * 7)
+
+
+class LimitsConfig(_Strict):
+    tavily_credits: int = Field(ge=0)
+    reoon_checks: int = Field(ge=0)
+    exa_usd: float = Field(ge=0.0)
+    brightdata_requests: int = Field(default=20, ge=0)
+    prospeo_credits: int = Field(default=10, ge=0)  # free plan: 100/month
+    hunter_credits: int = Field(default=5, ge=0)  # free plan: 50/month
+    getprospect_credits: int = Field(default=10, ge=0)
+    guess_checks: int = Field(default=30, ge=0)  # verifier calls spent on pattern guesses
+
+
+class CopyConfig(_Strict):
+    sender_name: str
+    offer: str
+    gift_url: str
+    proof: str
+
+
+class LLMConfig(_Strict):
+    timeout_s: float = Field(default=60.0, gt=0, le=600)
+    max_retries: int = Field(default=3, ge=0, le=10)
+    max_tokens: int = Field(default=4096, ge=1)
+    fallback_model: str | None = None  # used when a role's model is down or not found
+
+
+class SettingsConfig(_Strict):
+    providers: ProvidersConfig
+    models: dict[ModelRole, NonEmpty]
+    models_unverified: list[ModelRole] = Field(default_factory=list)
+    limits: LimitsConfig
+    copy_: CopyConfig = Field(alias="copy")
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    yc_oss: YcOssConfig = Field(default_factory=YcOssConfig)
+
+    @field_validator("models")
+    @classmethod
+    def _all_roles(cls, value: dict[ModelRole, str]) -> dict[ModelRole, str]:
+        missing = [r.value for r in ModelRole if r not in value]
+        if missing:
+            raise ValueError(f"models missing roles: {missing}")
+        return value
+
+
+# ---------- guardrails.yaml ----------
+
+
+def _is_agentmail(domain: str) -> bool:
+    return domain == "agentmail.to" or domain.endswith(".agentmail.to")
+
+
+class EmailGuardrails(_Strict):
+    max_per_domain_per_day: int = Field(ge=1, le=20)
+    send_time: HHMM
+    one_founder_per_company_per_day: bool
+    warmed_domains: list[str] = Field(default_factory=list)
+
+    @field_validator("warmed_domains")
+    @classmethod
+    def _domains(cls, value: list[str]) -> list[str]:
+        out = [d.strip().lower() for d in value]
+        bad = [d for d in out if not d or _is_agentmail(d) or "@" in d]
+        if bad:
+            raise ValueError(f"warmed_domains not allowed: {bad} (never agentmail.to)")
+        return out
+
+
+class LinkedInGuardrails(_Strict):
+    max_invites_per_day: int = Field(ge=0, le=15)
+    dm_only_after_accept: Literal[True]
+
+
+class XGuardrails(_Strict):
+    max_dms_per_day: int = Field(ge=0, le=10)
+
+
+class SocialGuardrails(_Strict):
+    enabled_env: NonEmpty
+    gap_minutes: tuple[int, int]
+    active_hours: tuple[HHMM, HHMM]
+    stop_on: list[str]
+
+    @model_validator(mode="after")
+    def _rules(self) -> Self:
+        a, b = self.gap_minutes
+        if not 3 <= a <= b <= 10:
+            raise ValueError("gap_minutes must satisfy 3 <= a <= b <= 10")
+        if not self.active_hours[0] < self.active_hours[1]:
+            raise ValueError("active_hours start must be before end")
+        missing = CHECKPOINT_TRIGGERS - set(self.stop_on)
+        if missing:
+            raise ValueError(f"stop_on must include {sorted(missing)}")
+        return self
+
+
+class ComplianceConfig(_Strict):
+    unsubscribe_text: NonEmpty
+    postal_address: NonEmpty
+    list_unsubscribe: bool = True
+
+
+class DataConfig(_Strict):
+    retention_days: int = Field(default=90, ge=1, le=365)
+
+
+class GuardrailsConfig(_Strict):
+    timezone: str
+    email: EmailGuardrails
+    linkedin: LinkedInGuardrails
+    x: XGuardrails
+    social: SocialGuardrails
+    stop_contact_on_reply: list[str]
+    pause_on_reply: list[str] = Field(default_factory=list)
+    compliance: ComplianceConfig
+    data: DataConfig = Field(default_factory=DataConfig)
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {value!r}") from exc
+        return value
+
+    @field_validator("stop_contact_on_reply")
+    @classmethod
+    def _stop(cls, value: list[str]) -> list[str]:
+        missing = STOP_REPLY_CLASSES - set(value)
+        if missing:
+            raise ValueError(f"stop_contact_on_reply must include {sorted(missing)}")
+        return value
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+
+# ---------- env ----------
+
+
+class EnvSettings(BaseSettings):
+    """Every name in .env.example. Secrets are SecretStr; values are never logged."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
+    )
+
+    LLM_BASE_URL: str = "https://api.fireworks.ai/inference/v1"
+    FIREWORKS_API_KEY: SecretStr | None = None
+    CF_AIG_TOKEN: SecretStr | None = None
+    TAVILY_API_KEY: SecretStr | None = None
+    EXA_API_KEY: SecretStr | None = None
+    CONTEXT_DEV_API_KEY: SecretStr | None = None
+    BRIGHTDATA_API_KEY: SecretStr | None = None
+    BRIGHTDATA_UNLOCKER_ZONE: str | None = None
+    BRIGHTDATA_SERP_ZONE: str | None = None
+    REOON_API_KEY: SecretStr | None = None
+    MV_WEBHOOK_URL: SecretStr | None = None
+    PROSPEO_API_KEY: SecretStr | None = None
+    HUNTER_API_KEY: SecretStr | None = None
+    GETPROSPECT_API_KEY: SecretStr | None = None
+    AGENTMAIL_API_KEY: SecretStr | None = None
+    AGENTMAIL_INBOX: str | None = None
+    AIRTABLE_TOKEN: SecretStr | None = None
+    AIRTABLE_BASE_ID: str | None = None
+    ATTIO_API_KEY: SecretStr | None = None
+    SLACK_BOT_TOKEN: SecretStr | None = None
+    SLACK_APPROVAL_CHANNEL: str | None = None
+    SLACK_ERROR_CHANNEL: str | None = None
+    TYPESAFE_API_KEY: SecretStr | None = None
+    TEMPORAL_ADDRESS: str | None = None
+    TEMPORAL_NAMESPACE: str | None = None
+    TEMPORAL_API_KEY: SecretStr | None = None
+    WEBHOOK_SECRET: SecretStr | None = None
+    SOCIAL_ENABLED: bool = False
+    OUTREACH_CONFIG_DIR: Path = Path("config")
+
+    def value(self, name: str) -> str | None:
+        """Plain value of a field, or None when unset or blank."""
+        raw = getattr(self, name)
+        if raw is None:
+            return None
+        text = raw.get_secret_value() if isinstance(raw, SecretStr) else str(raw)
+        return text if text.strip() else None
+
+    def require(self, *names: str) -> None:
+        """ConfigError naming every missing/blank variable (names only, never values)."""
+        missing = [n for n in names if self.value(n) is None]
+        if missing:
+            raise ConfigError(
+                "missing environment variables: " + ", ".join(missing) + " (see .env.example)"
+            )
+
+
+# ---------- loader ----------
+
+
+class AppConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    settings: SettingsConfig
+    guardrails: GuardrailsConfig
+    warnings: list[str] = Field(default_factory=list)
+
+
+def _read_yaml(path: Path) -> object:
+    if not path.is_file():
+        raise ConfigError(f"{path}: file not found")
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
+
+
+def _format_errors(path: Path, exc: ValidationError) -> str:
+    lines = [f"{path}: invalid config"]
+    for err in exc.errors():
+        loc = ".".join(str(p) for p in err["loc"]) or "<root>"
+        lines.append(f"  {loc}: {err['msg']}")
+    return "\n".join(lines)
+
+
+def _collect_warnings(settings: SettingsConfig, guardrails: GuardrailsConfig) -> list[str]:
+    warnings: list[str] = []
+    for role in settings.models_unverified:
+        msg = f"model for role {role.value} is unverified ({settings.models[role]})"
+        if role is ModelRole.BRAIN_VISION:
+            msg += "; must be vision-capable"
+        warnings.append(msg + "; verify in the Fireworks catalog")
+    for field, val in settings.copy_.model_dump().items():
+        if "{{" in str(val):
+            warnings.append(f"settings.copy.{field} is still a placeholder")
+    if "{{" in guardrails.compliance.postal_address:
+        warnings.append(
+            "guardrails.compliance.postal_address is a placeholder; no email can be sent"
+        )
+    if not guardrails.email.warmed_domains:
+        warnings.append("guardrails.email.warmed_domains is empty; no email can be sent")
+    return warnings
+
+
+def load_config(config_dir: Path | str = Path("config")) -> AppConfig:
+    base = Path(config_dir)
+    settings_path = base / "settings.yaml"
+    guardrails_path = base / "guardrails.yaml"
+    try:
+        settings = SettingsConfig.model_validate(_read_yaml(settings_path))
+    except ValidationError as exc:
+        raise ConfigError(_format_errors(settings_path, exc)) from None
+    try:
+        guardrails = GuardrailsConfig.model_validate(_read_yaml(guardrails_path))
+    except ValidationError as exc:
+        raise ConfigError(_format_errors(guardrails_path, exc)) from None
+    warnings = _collect_warnings(settings, guardrails)
+    for w in warnings:
+        log.warning("config_warning", extra={"warning": w})
+    return AppConfig(settings=settings, guardrails=guardrails, warnings=warnings)

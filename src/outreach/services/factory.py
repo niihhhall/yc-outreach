@@ -1,0 +1,139 @@
+"""Build adapter implementations from settings.providers + env."""
+
+from __future__ import annotations
+
+from outreach.adapters.email import EmailFinder, Verifier
+from outreach.adapters.llm import LLM
+from outreach.adapters.research import Researcher, WebSearch
+from outreach.adapters.store import Store
+from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
+from outreach.config import AppConfig, EnvSettings
+from outreach.services.airtable import AirtableStore
+from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
+from outreach.services.budget import DailyBudget
+from outreach.services.exa import ExaSearch
+from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFinder
+from outreach.services.getprospect import GetProspectCsv
+from outreach.services.memory_store import InMemoryStore
+from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.tavily import TavilyResearcher, TavilySearch
+from outreach.services.verifiers import (
+    BudgetedVerifier,
+    ChainVerifier,
+    MillionVerifierWebhook,
+    ReoonVerifier,
+)
+from outreach.services.yc_oss import YcOssDirectory
+from outreach.services.yc_page import YCPageReader
+
+
+def build_store(cfg: AppConfig, env: EnvSettings) -> Store:
+    if cfg.settings.providers.store == "memory":
+        return InMemoryStore()
+    env.require("AIRTABLE_TOKEN", "AIRTABLE_BASE_ID")
+    return AirtableStore(env.value("AIRTABLE_TOKEN") or "", env.value("AIRTABLE_BASE_ID") or "")
+
+
+def build_llm(cfg: AppConfig, env: EnvSettings) -> LLM:
+    env.require("FIREWORKS_API_KEY")
+    llm = cfg.settings.llm
+    return OpenAICompatLLM(
+        base_url=env.LLM_BASE_URL,
+        api_key=env.value("FIREWORKS_API_KEY"),
+        models=cfg.settings.models,
+        timeout_s=llm.timeout_s,
+        max_retries=llm.max_retries,
+        default_max_tokens=llm.max_tokens,
+        fallback_model=llm.fallback_model,
+    )
+
+
+def build_directory(cfg: AppConfig) -> CompanyDirectory:
+    yc = cfg.settings.yc_oss
+    return YcOssDirectory(cache_dir=yc.cache_dir, max_age_hours=yc.max_age_hours)
+
+
+def build_page_reader(cfg: AppConfig) -> CompanyPageReader:
+    return YCPageReader()
+
+
+def build_verifier(cfg: AppConfig, env: EnvSettings) -> tuple[Verifier, list[str]]:
+    """Reoon (required) + MillionVerifier webhook fallback (optional)."""
+    env.require("REOON_API_KEY")
+    budget = DailyBudget("reoon_checks", cfg.settings.limits.reoon_checks, tz=cfg.guardrails.tz)
+    reoon = ReoonVerifier(env.value("REOON_API_KEY"), budget)
+    warnings: list[str] = []
+    fallback: Verifier | None = None
+    if env.value("MV_WEBHOOK_URL"):
+        fallback = MillionVerifierWebhook(env.value("MV_WEBHOOK_URL"))
+    else:
+        warnings.append("MV_WEBHOOK_URL not set: Reoon 'unknown' results stay unknown")
+    return ChainVerifier(reoon, fallback), warnings
+
+
+def build_finders(cfg: AppConfig, env: EnvSettings) -> tuple[list[EmailFinder], list[str]]:
+    """Finder APIs in waterfall order (Prospeo -> Hunter -> GetProspect -> CSV)."""
+    tz, limits = cfg.guardrails.tz, cfg.settings.limits
+    finders: list[EmailFinder] = []
+    warnings: list[str] = []
+    specs: list[tuple[str, type[ProspeoFinder | HunterFinder | GetProspectFinder], str, int]] = [
+        ("PROSPEO_API_KEY", ProspeoFinder, "prospeo_credits", limits.prospeo_credits),
+        ("HUNTER_API_KEY", HunterFinder, "hunter_credits", limits.hunter_credits),
+        ("GETPROSPECT_API_KEY", GetProspectFinder, "getprospect_credits",
+         limits.getprospect_credits),
+    ]  # fmt: skip
+    for env_name, cls, budget_name, limit in specs:
+        if env.value(env_name):
+            finders.append(cls(env.value(env_name), DailyBudget(budget_name, limit, tz=tz)))
+        else:
+            warnings.append(f"{env_name} not set: {cls.vendor} finder off")
+    finders.append(GetProspectCsv())
+    return finders, warnings
+
+
+def build_guess_verifier(cfg: AppConfig, env: EnvSettings) -> Verifier | None:
+    """MillionVerifier for probes + guesses (keeps Reoon's 20/day for real candidates)."""
+    if not env.value("MV_WEBHOOK_URL"):
+        return None
+    return BudgetedVerifier(
+        MillionVerifierWebhook(env.value("MV_WEBHOOK_URL")),
+        DailyBudget("guess_checks", cfg.settings.limits.guess_checks, tz=cfg.guardrails.tz),
+    )
+
+
+def build_email_sources(
+    cfg: AppConfig, env: EnvSettings
+) -> tuple[list[Researcher], list[WebSearch], list[str]]:
+    """Fallback page fetchers + web searchers for the email waterfall. Missing keys only warn."""
+    tz, limits = cfg.guardrails.tz, cfg.settings.limits
+    fetchers: list[Researcher] = []
+    searchers: list[WebSearch] = []
+    warnings: list[str] = []
+    bd_budget = DailyBudget("brightdata_requests", limits.brightdata_requests, tz=tz)
+    bd_key = env.value("BRIGHTDATA_API_KEY")
+    if env.value("TAVILY_API_KEY"):
+        tavily_budget = DailyBudget("tavily_credits", limits.tavily_credits, tz=tz)
+        searchers.append(TavilySearch(env.value("TAVILY_API_KEY"), tavily_budget))
+    if env.value("EXA_API_KEY"):
+        searchers.append(
+            ExaSearch(env.value("EXA_API_KEY"), DailyBudget("exa_usd", limits.exa_usd, tz=tz))
+        )
+    else:
+        warnings.append("EXA_API_KEY not set: Exa search off")
+    if bd_key and env.value("BRIGHTDATA_UNLOCKER_ZONE"):
+        fetchers.append(
+            BrightDataUnlocker(bd_key, env.value("BRIGHTDATA_UNLOCKER_ZONE"), bd_budget)
+        )
+    else:
+        warnings.append("Bright Data Web Unlocker off (BRIGHTDATA_API_KEY / _UNLOCKER_ZONE)")
+    if bd_key and env.value("BRIGHTDATA_SERP_ZONE"):
+        searchers.append(BrightDataSerp(bd_key, env.value("BRIGHTDATA_SERP_ZONE"), bd_budget))
+    else:
+        warnings.append("Bright Data SERP off (BRIGHTDATA_SERP_ZONE)")
+    return fetchers, searchers, warnings
+
+
+def build_researcher(cfg: AppConfig, env: EnvSettings) -> Researcher:
+    env.require("TAVILY_API_KEY")
+    budget = DailyBudget("tavily_credits", cfg.settings.limits.tavily_credits, tz=cfg.guardrails.tz)
+    return TavilyResearcher(env.value("TAVILY_API_KEY"), budget)

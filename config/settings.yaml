@@ -4,20 +4,36 @@ providers:
   email_finder: [published, pattern, getprospect_csv, exa_agent]
   verifier: [reoon, millionverifier]
   mailer: agentmail
-  store: airtable
+  store: airtable         # or: memory (dry run, nothing persisted)
   notifier: slack
   gate: rules             # p2: jev
-models:                   # role -> model (fireworks paths; verify in catalog)
-  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash
-  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash   # swap to GLM 5.3 Flash path
+  company_directory: yc_oss   # https://github.com/yc-oss/api (daily snapshot of public YC companies)
+yc_oss:
+  cache_dir: data/yc-oss  # git-ignored
+  max_age_hours: 24
+models:                   # role -> model (Fireworks paths; verified 2026-10-22: JSON mode + image input)
+  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash-1017
+# Roles listed here make `outreach check-config` warn. Add a role back if you swap to an unchecked model.
+models_unverified: []
+llm:
+  timeout_s: 60
+  max_retries: 3
+  max_tokens: 4096
+  fallback_model: accounts/fireworks/models/glm-5p3-flash   # used if a role's model is down or not found
 limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20
   exa_usd: 0.35
+  brightdata_requests: 40   # Web Unlocker + SERP calls combined
+  prospeo_credits: 10       # free plan 100/month; charged only when an email is found
+  hunter_credits: 5         # free plan 50/month
+  getprospect_credits: 10   # charged only for a valid find
+  guess_checks: 30          # MillionVerifier calls for catch-all probes + pattern guesses
 copy:
-  sender_name: "{{your name}}"
+  sender_name: "Nihal Mishra"
   offer: "{{one-line offer}}"
   gift_url: "{{sheet or Loom link}}"
   proof: "{{one real result with a number}}"

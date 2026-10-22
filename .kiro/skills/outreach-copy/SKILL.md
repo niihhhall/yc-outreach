@@ -1,6 +1,6 @@
 ---
 name: outreach-copy
-description: Draft the founder email, LinkedIn note, LinkedIn DM and X DM. Use at stage 8.
+description: Draft the founder email, LinkedIn note, LinkedIn DM and X DM. Use at stage draft.
 ---
 Inputs: brief, founder, pitch_rank, earlier contacts, `settings.copy` (offer, gift_url, proof). Role `brain-writer`.
 Think first (6 Ps): people (this founder's role) · positioning (why the operator) · promise (outcome for them) · proof (one real number) · priority (why now) · process (how the trial works).

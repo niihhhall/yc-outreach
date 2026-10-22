@@ -7,7 +7,9 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 ## Adapters (src/outreach/adapters)
 | Protocol | P1 service | Fallback |
 |---|---|---|
-| LLM | Fireworks direct (P2: Cloudflare AI Gateway) | route fallback |
+| LLM | Fireworks direct (P2: Cloudflare AI Gateway) | `llm.fallback_model` (GLM) on outage / model not found |
+| CompanyDirectory | yc-oss daily JSON (cached) | YC page |
+| CompanyPageReader | public YC page `data-page` JSON | — |
 | Researcher | Tavily extract/search | Exa fetch |
 | EmailFinder | pattern + GetProspect (manual CSV) | Exa agent_run |
 | Verifier | Reoon | MillionVerifier (Activepieces webhook) |
@@ -17,14 +19,22 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 | Gate (P2) | Jev | human queue |
 
 ## Data (Airtable)
-- companies: id, name, yc_url, website, batch, summary, brief, founder_count, stage, cost_usd
-- founders: id, company→, name, title, linkedin_url, x_handle, email, email_source, email_status, confidence, pitch_rank, stage
-- drafts: id, founder→, channel(email|li_note|li_dm|x_dm), body, gate_result, approved(bool), sent_at, message_id
-- events: id, founder→, type(reply|bounce|accept|checkpoint), class, payload_ref, at
+Five tables, created by hand; field names are exact (snake_case). `id` = Airtable record id, not a field. First field listed = primary field. Single-select options must match exactly (no `typecast`, so a wrong option fails with 422). Child tables keep a link field (for the UI) **and** a text id field (for queries; formulas cannot match linked ids). Datetimes are UTC.
+- companies: **name**, yc_url, website, batch, summary, brief, founder_count, stage, cost_usd, facts (long text: JSON list of ≤8 `{id f1..f8, kind, text, source_url}`; written by research, cited by brief/draft)
+- founders: **name**, company→companies, company_id, title, linkedin_url, x_handle, email, email_source(published|pattern|finder|guess), email_status(valid|invalid|catch_all|unknown), confidence(confirmed|high|medium|low), pitch_rank, stage
+- drafts: **key** (`founder_id:channel`), founder→founders, founder_id, channel(email|li_note|li_dm|x_dm), subject, body (footer-free), gate_result(pass|human|unchecked), approved(bool), sent_at, sent_from, message_id
+- events: **key** (`founder_id:type:at`), founder→founders, founder_id, type(reply|bounce|accept|checkpoint|error), class, payload_ref, at
+- suppressions: **key** (first non-null hash, else founder_id), email_sha256, linkedin_sha256, x_sha256, founder_id, reason(unsubscribe|not_interested|bounce|manual), at
+- `stage` options (companies + founders): intake, research, email_find, verify, brief, plan, draft, gate, send, triage. Company carries intake/research/brief/plan; founder carries email_find/verify/draft/gate/send.
+
+## Compliance
+- Every email = footer-free `drafts.body` + footer from `guardrails.yaml` `compliance` (unsubscribe line + sender postal address), built by `compose_email_body`; the mailer sends exactly that and sets `List-Unsubscribe: <mailto:sender?subject=unsubscribe>` (CAN-SPAM). `can_send_email` blocks a missing or placeholder footer.
+- Suppressions apply to every channel (email, LinkedIn, X) and are checked before any contact. They store pseudonymized identifiers (unsalted sha256 of the normalized email / LinkedIn URL / X handle) — still personal data, minimized — retained indefinitely to honour opt-out. P1 writer: `outreach suppress`; P2: reply-triage.
+- `data.retention_days` (default 90): founder personal data older than this is deleted; suppressions are exempt. Enforcement job comes later.
 
 ## Phase 2 workflows (Temporal)
 - `daily_batch` (Schedule, 19:00 Asia/Kolkata): picks N companies → starts `founder_sequence` per company.
-- `founder_sequence(company_id)`: activities stages 1–9 → wait signal `approve` → for each founder by pitch_rank: send email (queue `pipeline`), enqueue social (queue `social`) → timer 1 day → next founder; signal `reply` → stop/pause per class.
+- `founder_sequence(company_id)`: activities intake … gate → wait signal `approve` → for each founder by pitch_rank: send email (queue `pipeline`), enqueue social (queue `social`) → timer 1 day → next founder; signal `reply` → stop/pause per class.
 - Queues: `pipeline` (Render worker), `social` (InstaBox, opt-in).
 - Activity defaults: start_to_close 120s, retry max 3, backoff 2.0, non-retryable: AuthError, GuardrailError, CheckpointError.
 

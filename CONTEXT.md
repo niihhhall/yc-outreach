@@ -14,3 +14,5 @@
 - **checkpoint** — LinkedIn/X security page (CAPTCHA, login, unusual activity).
 - **role** (model) — `brain-fast|brain-cheap|brain-vision|brain-writer`, mapped to a model in config.
 - **queue** — Temporal task queue: `pipeline` (Render) or `social` (InstaBox).
+- **suppression** — permanent "never contact" entry (hashed email / LinkedIn / X + founder id); outlives founder records; checked before every send or social action.
+- **sending domain** — domain of the sender inbox (`AGENTMAIL_INBOX`); the 20/day cap is per sending domain.
