@@ -34,7 +34,7 @@ class InMemoryStore:
         self._drafts: dict[str, Draft] = {}
         self._events: dict[str, Event] = {}
         self._suppressions: dict[str, Suppression] = {}
-        self._pasted: dict[str, str] = {}  # record id -> raw yc_url
+        self._pasted: dict[str, tuple[str, str | None]] = {}  # record id -> (raw yc_url, name)
         self._lock = threading.Lock()
 
     # ---- generic helpers ----
@@ -68,10 +68,17 @@ class InMemoryStore:
     def get_company(self, id: str) -> Company:
         return self._get(self._companies, "company", id)
 
-    def find_company_by_yc_url(self, yc_url: str) -> Company | None:
+    def find_company_by_yc_url(
+        self, yc_url: str, *, exclude_id: str | None = None
+    ) -> Company | None:
         for c in self._companies.values():
-            if c.yc_url == yc_url:
+            if c.yc_url == yc_url and c.id != exclude_id:
                 return c.model_copy(deep=True)
+        # Pasted rows are real records on Airtable too, so they match by their raw url.
+        for rid, (raw, name) in self._pasted.items():
+            if raw == yc_url and rid != exclude_id:
+                slug = yc_url.rsplit("/", 1)[-1]
+                return Company(id=rid, name=name or slug, yc_url=yc_url, stage=None)
         return None
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:
@@ -161,14 +168,14 @@ class InMemoryStore:
         return False
 
     # ---- pasted rows (operator typed only a URL) ----
-    def paste_company(self, raw_yc_url: str) -> str:
-        """Test/dry-run helper: simulate a row with only yc_url filled in."""
+    def paste_company(self, raw_yc_url: str, *, name: str | None = None) -> str:
+        """Test/dry-run helper: simulate a row with only yc_url (and maybe name) filled in."""
         rid = new_record_id()
-        self._pasted[rid] = raw_yc_url
+        self._pasted[rid] = (raw_yc_url, name)
         return rid
 
     def list_pasted_companies(self) -> list[tuple[str, str]]:
-        return list(self._pasted.items())
+        return [(rid, raw) for rid, (raw, _) in self._pasted.items()]
 
     def adopt_pasted_company(self, id: str, c: Company) -> Company:
         """Turn a pasted row into a full company record, keeping its record id."""

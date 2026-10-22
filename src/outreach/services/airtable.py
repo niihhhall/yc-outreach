@@ -279,11 +279,20 @@ class AirtableStore:
     def get_company(self, id: str) -> Company:
         return self._get(Company, id)
 
-    def find_company_by_yc_url(self, yc_url: str) -> Company | None:
+    def find_company_by_yc_url(
+        self, yc_url: str, *, exclude_id: str | None = None
+    ) -> Company | None:
         if not _YC_URL.match(yc_url):
             raise ValueError("yc_url must be canonical; call normalize_yc_url() first")
-        for rec in self._list("companies", f"{{yc_url}}={q(yc_url)}"):
-            return from_record(Company, rec)
+        formula = f"{{yc_url}}={q(yc_url)}"
+        if exclude_id is not None:
+            formula = f"AND({formula},RECORD_ID()!={q(check_record_id(exclude_id))})"
+        for rec in self._list("companies", formula):
+            try:
+                return from_record(Company, rec)
+            except ValidationError:
+                # A half-filled pasted row (no name yet) must not kill the run.
+                log.warning("airtable_row_skipped", extra={"record_id": rec.get("id")})
         return None
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:

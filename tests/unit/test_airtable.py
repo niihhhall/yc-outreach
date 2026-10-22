@@ -196,6 +196,27 @@ def test_find_company_formula_and_paging() -> None:
         store_with(rec2).find_company_by_yc_url("https://www.ycombinator.com/companies/a") is None
     )
     assert rec2.param("filterByFormula") == "{yc_url}='https://www.ycombinator.com/companies/a'"
+
+
+def test_find_company_excludes_id_and_skips_partial_rows() -> None:
+    url = "https://www.ycombinator.com/companies/a"
+    rec = Recorder(
+        ok(
+            {
+                "records": [
+                    {"id": "recPARTIAL0000001", "fields": {"yc_url": url}},  # no name yet
+                    {"id": "recCOMPANY0000001", "fields": {"name": "A", "yc_url": url}},
+                ]
+            }
+        )
+    )
+    found = store_with(rec).find_company_by_yc_url(url, exclude_id="recPASTED00000001")
+    assert found is not None
+    assert found.id == "recCOMPANY0000001"
+    formula = rec.param("filterByFormula")
+    assert formula is not None
+    assert "RECORD_ID()!='recPASTED00000001'" in formula
+    assert formula.startswith("AND(")
     with pytest.raises(ValueError, match="canonical"):
         store_with(Recorder()).find_company_by_yc_url("https://www.ycombinator.com/companies/a/")
 

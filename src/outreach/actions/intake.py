@@ -171,7 +171,8 @@ class Intake:
                 except ValueError:
                     report.invalid.append(f"{rid}: {raw[:120]}")
                     continue
-                if self._store.find_company_by_yc_url(yc_url) is not None:
+                match = self._store.find_company_by_yc_url(yc_url, exclude_id=rid)
+                if match is not None and match.id != rid:  # the pasted row itself is no dup
                     report.duplicates.append(f"{rid}: {yc_url}")
                     continue
                 try:

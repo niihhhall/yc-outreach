@@ -42,6 +42,15 @@ def test_pasted_rows_filled_in_place_and_reported() -> None:
     ]  # left for the operator
 
 
+def test_pasted_canonical_url_is_adopted() -> None:
+    # The pasted row is itself visible to find_company_by_yc_url (as on Airtable).
+    store = InMemoryStore()
+    rid = store.paste_company(YC + "example-co")
+    report = intake(store).adopt_pasted()
+    assert [c.id for c in report.created] == [rid]
+    assert report.duplicates == []
+
+
 def test_pasted_duplicate_left_untouched() -> None:
     store = InMemoryStore()
     intake(store).run([YC + "plyxl"])
