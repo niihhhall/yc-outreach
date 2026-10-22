@@ -7,7 +7,7 @@ https://api.slack.com/methods/chat.postMessage
 from __future__ import annotations
 
 import sys
-from typing import Final
+from typing import Any, Final
 
 import httpx
 
@@ -16,6 +16,15 @@ from outreach.services.http import RetryPolicy, send_with_retry
 
 DOH: Final = "https://dns.google/resolve"
 SLACK: Final = "https://slack.com/api/chat.postMessage"
+
+
+def _json_dict(resp: httpx.Response) -> dict[str, Any] | None:
+    """Parsed JSON object body, or None when the body is not JSON or not an object."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 class GoogleDoh:
@@ -28,12 +37,15 @@ class GoogleDoh:
                                idempotent=True)  # fmt: skip
         if resp.status_code != 200:
             raise VendorError("dns", resp.status_code, "lookup failed", retryable=True)
-        data = resp.json()
+        data = _json_dict(resp)
+        if data is None:  # caught by check_sending_domain: blocks sending, never allows it
+            raise VendorError("dns", resp.status_code, "bad dns response", retryable=True)
         if data.get("Status") not in (0, 3):  # 0 NOERROR, 3 NXDOMAIN (no record)
             raise VendorError("dns", 200, f"dns status {data.get('Status')}", retryable=True)
+        answers = data.get("Answer") or []
         out = []
-        for ans in data.get("Answer") or []:
-            if ans.get("type") == 16:
+        for ans in answers if isinstance(answers, list) else []:
+            if isinstance(ans, dict) and ans.get("type") == 16:
                 # TXT data may be split into quoted chunks: "v=spf1 " "include:..."
                 out.append("".join(part for part in str(ans.get("data", "")).split('"')[1::2])
                            or str(ans.get("data", "")))  # fmt: skip
@@ -60,7 +72,12 @@ class SlackNotifier:
         )
         resp = send_with_retry(self._client, request, vendor="slack",
                                policy=RetryPolicy(max_retries=2), idempotent=False)  # fmt: skip
-        data = resp.json() if resp.status_code == 200 else {}
+        data: dict[str, Any] = {}
+        if resp.status_code == 200:
+            parsed = _json_dict(resp)
+            if parsed is None:
+                raise VendorError("slack", 200, "bad slack response", retryable=False)
+            data = parsed
         if data.get("error") in ("invalid_auth", "not_authed", "token_revoked"):
             raise AuthError("slack rejected the bot token")
         if not data.get("ok"):

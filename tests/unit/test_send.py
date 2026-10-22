@@ -22,7 +22,7 @@ from outreach.errors import ConfigError, LockHeldError, VendorError
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
-from outreach.services.notify import GoogleDoh
+from outreach.services.notify import GoogleDoh, SlackNotifier
 from tests.conftest import SENDER, make_company, make_draft, make_founder
 from tests.unit.test_airtable import Recorder
 
@@ -524,6 +524,26 @@ def test_agentmail_never_retries_server_errors_and_rejects_agentmail_inbox() -> 
     assert len(rec.requests) == 1  # a POST that may have arrived is never re-sent
     with pytest.raises(ConfigError, match=r"agentmail\.to"):
         AgentMailMailer("k", "me@agentmail.to")
+
+
+@pytest.mark.parametrize(
+    ("client_kind", "resp"),
+    [
+        ("doh", httpx.Response(200, text="<html>")),
+        ("doh", httpx.Response(200, json=[1])),
+        ("slack", httpx.Response(200, text="<html>")),
+        ("slack", httpx.Response(200, json=["ok"])),
+    ],
+)
+def test_notify_non_json_bodies_raise_vendor_error(client_kind: str, resp: httpx.Response) -> None:
+    client = httpx.Client(transport=httpx.MockTransport(Recorder(resp)))
+    call: Callable[[], object] = (
+        (lambda: GoogleDoh(client=client).txt("example.com"))
+        if client_kind == "doh"
+        else (lambda: SlackNotifier("xoxb-test", "C123", client=client).post("hi"))
+    )
+    with pytest.raises(VendorError):
+        call()
 
 
 def test_google_doh_txt() -> None:
