@@ -9,6 +9,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
 from outreach.adapters.store import Store
@@ -181,6 +182,53 @@ def research(
                 f"  facts {d['facts']}" + (f"  [{notes}]" if notes else "")
             )
     print(f"research: {len(results) - failed} ok, {failed} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+def get_waterfall(cfg: AppConfig, env: EnvSettings) -> tuple[EmailWaterfall, list[str]]:
+    """Seam for tests."""
+    verifier, warnings = factory.build_verifier(cfg, env)
+    try:
+        researcher = factory.build_researcher(cfg, env)
+    except ConfigError as exc:
+        warnings.append(f"published-email search disabled: {exc}")
+        researcher = None
+    waterfall = EmailWaterfall(get_store(cfg, env), verifier, researcher, factory.build_finder(cfg))
+    return waterfall, warnings
+
+
+@app.command()
+def emails(
+    company_id: Annotated[
+        list[str] | None,
+        typer.Option("--company-id", help="Only founders of these companies (repeatable)."),
+    ] = None,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stages email_find + verify: find and score each founder's email (never guesses)."""
+    cfg, env = _load(config_dir)
+    try:
+        waterfall, warnings = get_waterfall(cfg, env)
+    except OutreachError as exc:
+        _fail(f"emails failed: {type(exc).__name__}: {exc}", 1)
+    for w in warnings:
+        print(f"warning: {w}")
+    results = waterfall.run(company_id or None)
+    if not results:
+        print("emails: nothing to do (no founders of researched companies)")
+        return
+    failed = 0
+    for fid, res in results.items():
+        if not res.ok:
+            failed += 1
+            print(f"{'failed':<10} {fid}  {res.error}")
+        elif res.data.get("skipped"):
+            print(f"{'skipped':<10} {fid}  already verified")
+        else:
+            tried = ", ".join(res.data.get("tried") or []) or "-"
+            print(f"{'done':<10} {fid}  {res.data['result']}  (tried: {tried})")
+    print(f"emails: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
 

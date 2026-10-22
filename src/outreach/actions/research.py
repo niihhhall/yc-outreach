@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 MAX_FACTS: Final = 8
 MAX_YC_FACTS: Final = 3
+MAX_PER_KIND: Final = 2
 PROMPT_CHARS: Final = 12_000
 
 SYSTEM: Final = (
@@ -205,9 +207,13 @@ class Research:
             if not company.website and profile.website:
                 company.website = profile.website
             facts_raw = yc_facts(profile, entry)
+            per_kind = Counter(k for k, _, _ in facts_raw)
             for wf in self._website_facts(company, notes):
                 if len(facts_raw) >= MAX_FACTS:
                     break
+                if per_kind[wf.kind] >= MAX_PER_KIND:
+                    continue  # leave room for ICP / GTM / pricing / signal facts
+                per_kind[wf.kind] += 1
                 facts_raw.append((wf.kind, wf.text, wf.source_url))
             company.facts = [
                 Fact(id=f"f{i}", kind=k, text=t, source_url=u)

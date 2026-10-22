@@ -8,7 +8,7 @@
 - [x] 5 Fixtures: real yc-oss Plyxl record (company-only) + synthetic YC page (Example Co, 4 active + 1 inactive founder); live check on real Plyxl page · skill: test-driven-development
 - [x] 6 Action intake · R1 · skill: yc-intake
 - [x] 7 Action research · R2 · skill: company-research
-- [ ] 8 Actions email_find + verify · R3 R4 · skill: email-waterfall
+- [x] 8 Actions email_find + verify · R3 R4 · skill: email-waterfall
 - [ ] 9 Actions brief + plan · R5 R6 · skill: account-brief
 - [ ] 10 Action draft · R7 · skill: outreach-copy
 - [ ] 11 Action gate (rules only, no Jev) · R8 · skill: draft-gate
