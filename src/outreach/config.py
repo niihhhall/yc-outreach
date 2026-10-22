@@ -222,6 +222,8 @@ class EnvSettings(BaseSettings):
     BRIGHTDATA_SERP_ZONE: str | None = None
     REOON_API_KEY: SecretStr | None = None
     MV_WEBHOOK_URL: SecretStr | None = None
+    PROSPEO_API_KEY: SecretStr | None = None
+    HUNTER_API_KEY: SecretStr | None = None
     AGENTMAIL_API_KEY: SecretStr | None = None
     AGENTMAIL_INBOX: str | None = None
     AIRTABLE_TOKEN: SecretStr | None = None
