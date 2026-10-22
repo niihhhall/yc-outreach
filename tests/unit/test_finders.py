@@ -235,3 +235,69 @@ def test_budgeted_verifier(tmp_path: Path) -> None:
     second = b.verify("b@example.com")
     assert second.skipped
     assert inner.calls == ["a@example.com"]
+
+
+# ---------- colleague pattern ----------
+
+
+def _with_colleague(colleague_email: str) -> tuple[InMemoryStore, str]:
+    store = InMemoryStore()
+    c = store.create_company(
+        Company(
+            name="Example Co",
+            yc_url="https://www.ycombinator.com/companies/example-co",
+            website="https://example.com/",
+            stage=Stage.RESEARCH,
+        )
+    )
+    assert c.id is not None
+    store.create_founder(
+        Founder(
+            company_id=c.id, name="Bo Example", email=colleague_email,
+            email_source=EmailSource.FINDER, email_status=EmailStatus.VALID,
+            confidence=Confidence.MEDIUM, stage=Stage.VERIFY,
+        )
+    )  # fmt: skip
+    ada = store.create_founder(Founder(company_id=c.id, name="Ada Lovelace", stage=Stage.RESEARCH))
+    assert ada.id is not None
+    return store, ada.id
+
+
+def _wf(store: InMemoryStore, guess_verifier: FakeVerifier) -> EmailWaterfall:
+    return EmailWaterfall(
+        store, FakeVerifier({}), FakeResearcher(ExtractResult()), [],
+        guess=False, guess_verifier=guess_verifier,
+    )  # fmt: skip
+
+
+def test_colleague_pattern_valid_is_medium() -> None:
+    store, ada = _with_colleague("bo@example.com")  # colleague uses first@
+    v = FakeVerifier({"ada@example.com": EmailStatus.VALID}, EmailStatus.INVALID)
+    res = _wf(store, v).process_founder(ada)
+    f = store.get_founder(ada)
+    assert (f.email, f.email_source, f.confidence) == (
+        "ada@example.com", EmailSource.GUESS, Confidence.MEDIUM,
+    )  # fmt: skip
+    assert res.data["tried"] == ["colleague:valid"]
+
+
+def test_colleague_pattern_on_catch_all_is_low_and_never_sendable() -> None:
+    store, ada = _with_colleague("bo.example@example.com")  # first.last@
+    v = FakeVerifier({}, EmailStatus.CATCH_ALL)
+    res = _wf(store, v).process_founder(ada)
+    f = store.get_founder(ada)
+    assert (f.email, f.confidence) == ("ada.lovelace@example.com", Confidence.LOW)
+    assert "not sent" in res.data["result"]
+
+
+def test_low_colleagues_are_not_learnt_from() -> None:
+    store, ada = _with_colleague("bo@example.com")
+    bo = next(
+        f for f in store.list_founders(store.get_founder(ada).company_id) if f.name == "Bo Example"
+    )
+    bo.confidence = Confidence.LOW
+    store.update_founder(bo)
+    v = FakeVerifier({}, EmailStatus.VALID)
+    _wf(store, v).process_founder(ada)
+    assert store.get_founder(ada).email is None
+    assert v.calls == []

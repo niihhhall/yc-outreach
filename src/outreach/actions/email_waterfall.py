@@ -39,13 +39,14 @@ from outreach.domain.email import (
     match_published,
     pattern_of,
 )
-from outreach.domain.enums import EmailSource, EmailStatus, RecordKind, Stage
+from outreach.domain.enums import Confidence, EmailSource, EmailStatus, RecordKind, Stage
 from outreach.domain.models import Company, Founder, StageResult
 from outreach.errors import OutreachError
 
 log = logging.getLogger(__name__)
 
 EXTRA_PAGES: Final = ("/contact", "/team")
+COLLEAGUE: Final = "colleague:"
 NEVER_USE_HOSTS: Final = (
     "linkedin.com", "x.com", "twitter.com", "facebook.com", "instagram.com", "google.com",
 )  # fmt: skip
@@ -222,12 +223,31 @@ class EmailWaterfall:
                 yield EmailSource.PUBLISHED, hit.email, hit.published_url
             else:
                 yield EmailSource.FINDER, hit.email, f"{hit.vendor}"
+        # Colleague pattern: formats used by co-founders' already-verified addresses.
+        for pattern in self._colleague_patterns(founder):
+            email = apply_pattern(pattern, founder.name, ev.domain)
+            if email and email not in seen:
+                seen.add(email)
+                yield EmailSource.GUESS, email, f"{COLLEAGUE}{pattern}"
         if self._guess and self._guessable(ev):
             for pattern in GUESS_PATTERNS:
                 guess = apply_pattern(pattern, founder.name, ev.domain)
                 if guess and guess not in seen:
                     seen.add(guess)
                     yield EmailSource.GUESS, guess, f"guess:{pattern}"
+
+    def _colleague_patterns(self, founder: Founder) -> list[str]:
+        """Patterns of co-founders' stored, verified (non-low) emails; most common first."""
+        counts: Counter[str] = Counter()
+        for other in self._store.list_founders(founder.company_id):
+            if other.id == founder.id or not other.email or other.confidence is None:
+                continue
+            if other.confidence is Confidence.LOW:
+                continue  # never learn from a guess we would not send to
+            pattern = pattern_of(other.email.split("@", 1)[0], other.name)
+            if pattern:
+                counts[pattern] += 1
+        return [p for p, _ in counts.most_common()]
 
     def _guessable(self, ev: CompanyEvidence) -> bool:
         """Probe a mailbox no one could own: rejected -> server tells the truth -> guess."""
@@ -262,6 +282,7 @@ class EmailWaterfall:
                 own = (founder.email_source or EmailSource.FINDER, founder.email, "operator")
                 todo = itertools.chain([own], (c for c in todo if c[1] != founder.email))
             tried: list[str] = []
+            low_fallback: tuple[str, str | None, EmailStatus] | None = None
             for source, email, url in todo:
                 if self._store.is_suppressed(email=email, founder_id=founder.id):
                     tried.append(f"{source.value}:suppressed")
@@ -269,8 +290,13 @@ class EmailWaterfall:
                 verifier = self._guess_verifier if source is EmailSource.GUESS else self._verifier
                 check = verifier.verify(email)
                 confidence = confidence_for(source, check.status)
-                tried.append(f"{source.value}:{check.status.value}")
+                colleague = bool(url and url.startswith(COLLEAGUE))
+                tried.append(f"{'colleague' if colleague else source.value}:{check.status.value}")
                 if source is EmailSource.GUESS and check.status is not EmailStatus.VALID:
+                    if colleague and check.status is EmailStatus.CATCH_ALL and not low_fallback:
+                        # Catch-all domain: plausible but unprovable. Keep as `low`
+                        # (never emailed) only if nothing better turns up.
+                        low_fallback = (email, url, check.status)
                     continue  # guesses count only when proven valid
                 if confidence is None:
                     continue  # invalid -> drop, try the next source
@@ -282,6 +308,18 @@ class EmailWaterfall:
                 return StageResult(
                     ok=True,
                     data={"result": f"{source.value} {check.status.value} -> {confidence.value}",
+                          "evidence_url": url, "tried": tried, "notes": ev.notes},
+                )  # fmt: skip
+            if low_fallback is not None:
+                email, url, status = low_fallback
+                founder.email = email
+                founder.email_source = EmailSource.GUESS
+                founder.email_status = status
+                founder.confidence = Confidence.LOW  # never emailed: LinkedIn first
+                self._store.update_founder(founder)
+                return StageResult(
+                    ok=True,
+                    data={"result": f"guess {status.value} -> low (colleague pattern, not sent)",
                           "evidence_url": url, "tried": tried, "notes": ev.notes},
                 )  # fmt: skip
             # Nothing usable: record the outcome so the operator sees it; LinkedIn first.
