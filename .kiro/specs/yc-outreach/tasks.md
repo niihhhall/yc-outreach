@@ -1,12 +1,12 @@
 # Tasks
 
 ## Phase 1 — demo (6 companies)
-- [ ] 1 Scaffold repo layout, MIT LICENSE, `.env.example`, `CONTEXT.md`, `config/*.yaml` · skill: code-structure
-- [ ] 2 CI: ruff, mypy, pytest (not live), gitleaks; pre-commit gitleaks · skill: security-preflight
-- [ ] 3 Domain models (pydantic) + Store adapter + Airtable service (4 tables) · R13 · skill: test-driven-development
-- [ ] 4 LLM adapter (OpenAI-compatible, role → model from settings) · skill: code-structure
-- [ ] 5 Fixtures: Plyxl YC page + homepage; expected 4 founders · skill: test-driven-development
-- [ ] 6 Action intake · R1 · skill: yc-intake
+- [x] 1 Scaffold repo layout, MIT LICENSE, `.env.example`, `CONTEXT.md`, `config/*.yaml` · skill: code-structure
+- [x] 2 CI: ruff, mypy, pytest (not live), gitleaks; pre-commit gitleaks · skill: security-preflight
+- [x] 3 Domain models (pydantic) + Store adapter + Airtable service (4 tables) · R13 · skill: test-driven-development
+- [x] 4 LLM adapter (OpenAI-compatible, role → model from settings) · skill: code-structure
+- [x] 5 Fixtures: real yc-oss Plyxl record (company-only) + synthetic YC page (Example Co, 4 active + 1 inactive founder); live check on real Plyxl page · skill: test-driven-development
+- [x] 6 Action intake · R1 · skill: yc-intake
 - [ ] 7 Action research · R2 · skill: company-research
 - [ ] 8 Actions email_find + verify · R3 R4 · skill: email-waterfall
 - [ ] 9 Actions brief + plan · R5 R6 · skill: account-brief

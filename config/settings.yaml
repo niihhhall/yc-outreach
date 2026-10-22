@@ -7,6 +7,10 @@ providers:
   store: airtable         # or: memory (dry run, nothing persisted)
   notifier: slack
   gate: rules             # p2: jev
+  company_directory: yc_oss   # https://github.com/yc-oss/api (daily snapshot of public YC companies)
+yc_oss:
+  cache_dir: data/yc-oss  # git-ignored
+  max_age_hours: 24
 models:                   # role -> model (Fireworks paths; verified 2026-10-22: JSON mode + image input)
   brain-fast: accounts/fireworks/models/deepseek-v4p1-flash-1017
   brain-vision: accounts/fireworks/models/deepseek-v4p1-flash-1017

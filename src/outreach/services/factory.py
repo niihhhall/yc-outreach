@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from outreach.adapters.llm import LLM
 from outreach.adapters.store import Store
+from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
 from outreach.services.airtable import AirtableStore
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.yc_oss import YcOssDirectory
+from outreach.services.yc_page import YCPageReader
 
 
 def build_store(cfg: AppConfig, env: EnvSettings) -> Store:
@@ -29,3 +32,12 @@ def build_llm(cfg: AppConfig, env: EnvSettings) -> LLM:
         default_max_tokens=llm.max_tokens,
         fallback_model=llm.fallback_model,
     )
+
+
+def build_directory(cfg: AppConfig) -> CompanyDirectory:
+    yc = cfg.settings.yc_oss
+    return YcOssDirectory(cache_dir=yc.cache_dir, max_age_hours=yc.max_age_hours)
+
+
+def build_page_reader(cfg: AppConfig) -> CompanyPageReader:
+    return YCPageReader()

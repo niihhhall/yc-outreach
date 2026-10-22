@@ -9,6 +9,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from outreach.actions.intake import Intake
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
 from outreach.domain.enums import SuppressionReason
@@ -73,6 +74,54 @@ def run(
     """Run the pipeline on a list of YC company URLs."""
     _load(config_dir)
     _not_implemented("run")
+
+
+def get_intake(cfg: AppConfig, env: EnvSettings, *, with_llm: bool) -> Intake:
+    """Seam for tests."""
+    llm = factory.build_llm(cfg, env) if with_llm else None
+    return Intake(
+        get_store(cfg, env), factory.build_directory(cfg), factory.build_page_reader(cfg), llm
+    )
+
+
+@app.command()
+def intake(
+    input: Annotated[
+        Path | None, typer.Option("--input", help="File with YC company URLs, one per line.")
+    ] = None,
+    image: Annotated[
+        Path | None, typer.Option("--image", help="Screenshot (png/jpg/webp) listing companies.")
+    ] = None,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage intake: create one company record per YC company (duplicates skipped)."""
+    if input is None and image is None:
+        _fail("pass --input and/or --image", 2)
+    for path in (input, image):
+        if path is not None and not path.is_file():
+            _fail(f"file not found: {path}", 2)
+    cfg, env = _load(config_dir)
+    lines = input.read_text(encoding="utf-8").splitlines() if input else []
+    try:
+        report = get_intake(cfg, env, with_llm=image is not None).run(lines, image)
+    except (OutreachError, ValueError) as exc:
+        _fail(f"intake failed: {type(exc).__name__}: {exc}", 1)
+    for c in report.created:
+        print(f"{'created':<10} {c.id}  {c.name}  {c.yc_url}")
+    for label, items in (
+        ("duplicate", report.duplicates), ("invalid", report.invalid),
+        ("not_found", report.not_found), ("unresolved", report.unresolved),
+        ("error", report.errors),
+    ):  # fmt: skip
+        for item in items:
+            print(f"{label:<10} {item}")
+    print(
+        f"intake: {len(report.created)} created, {len(report.duplicates)} duplicate, "
+        f"{len(report.invalid) + len(report.not_found) + len(report.unresolved)} skipped, "
+        f"{len(report.errors)} errors"
+    )
+    if not report.ok:
+        raise typer.Exit(1)
 
 
 @app.command()

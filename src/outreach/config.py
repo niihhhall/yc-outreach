@@ -60,6 +60,12 @@ class ProvidersConfig(_Strict):
     store: Literal["airtable", "memory"]
     notifier: NonEmpty
     gate: NonEmpty
+    company_directory: Literal["yc_oss"] = "yc_oss"
+
+
+class YcOssConfig(_Strict):
+    cache_dir: Path = Path("data/yc-oss")
+    max_age_hours: float = Field(default=24.0, gt=0, le=24 * 7)
 
 
 class LimitsConfig(_Strict):
@@ -89,6 +95,7 @@ class SettingsConfig(_Strict):
     limits: LimitsConfig
     copy_: CopyConfig = Field(alias="copy")
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    yc_oss: YcOssConfig = Field(default_factory=YcOssConfig)
 
     @field_validator("models")
     @classmethod

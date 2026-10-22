@@ -7,7 +7,9 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 ## Adapters (src/outreach/adapters)
 | Protocol | P1 service | Fallback |
 |---|---|---|
-| LLM | Fireworks direct (P2: Cloudflare AI Gateway) | route fallback |
+| LLM | Fireworks direct (P2: Cloudflare AI Gateway) | `llm.fallback_model` (GLM) on outage / model not found |
+| CompanyDirectory | yc-oss daily JSON (cached) | YC page |
+| CompanyPageReader | public YC page `data-page` JSON | — |
 | Researcher | Tavily extract/search | Exa fetch |
 | EmailFinder | pattern + GetProspect (manual CSV) | Exa agent_run |
 | Verifier | Reoon | MillionVerifier (Activepieces webhook) |

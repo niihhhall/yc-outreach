@@ -85,6 +85,32 @@ def test_suppress_by_founder_records_all_identities(mem_store: InMemoryStore) ->
     )
 
 
+def test_intake_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.intake import Intake
+    from tests.unit.test_intake import EXAMPLE, PLYXL, FakeDirectory, FakePages
+
+    store = InMemoryStore()
+
+    def fake(_cfg: AppConfig, _env: EnvSettings, *, with_llm: bool) -> Intake:
+        return Intake(store, FakeDirectory(PLYXL), FakePages(EXAMPLE))
+
+    monkeypatch.setattr(cli, "get_intake", fake)
+    urls = tmp_path / "urls.txt"
+    urls.write_text(
+        "https://www.ycombinator.com/companies/plyxl\nhttps://example.com\n", encoding="utf-8"
+    )
+    result = runner.invoke(cli.app, ["intake", "--input", str(urls), *CFG])
+    assert result.exit_code == 0, result.output
+    assert "created    rec" in result.output
+    assert "invalid    https://example.com" in result.output
+    assert "intake: 1 created, 0 duplicate, 1 skipped, 0 errors" in result.output
+    again = runner.invoke(cli.app, ["intake", "--input", str(urls), *CFG])
+    assert "0 created, 1 duplicate" in again.output
+    assert runner.invoke(cli.app, ["intake", *CFG]).exit_code == 2
+    missing = runner.invoke(cli.app, ["intake", "--input", str(tmp_path / "nope.txt"), *CFG])
+    assert missing.exit_code == 2
+
+
 def test_suppress_validation(mem_store: InMemoryStore) -> None:
     assert runner.invoke(cli.app, ["suppress", "--reason", "manual", *CFG]).exit_code == 2
     bad = runner.invoke(
