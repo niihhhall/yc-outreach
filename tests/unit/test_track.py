@@ -291,6 +291,45 @@ def test_founder_unsubscribe_from_own_address_still_suppresses(gcfg: GuardrailsC
     assert (ev.type, ev.reply_class, ev.sent_message_id) == (EventType.REPLY, "unsubscribe", None)
 
 
+def test_unsubscribe_late_in_long_reply_suppresses(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    reply = msg("in-1", "ada0@example.com", "Thanks for the note, a few thoughts",
+                in_reply_to="sent-0")  # fmt: skip
+    text = "\n".join(f"thought {i} about the product" for i in range(30)) + "\nPlease unsubscribe."
+    body = InboxMessageBody(text=text, content_type="text/plain", references=())
+    report = tracker(store, gcfg, FakeInbox([reply], {"in-1": body})).sync()
+    assert report.suppressed == 1
+    assert store.is_suppressed(email="ada0@example.com", founder_id=None)
+    [ev] = store.list_events(ceo)
+    assert ev.reply_class == "unsubscribe"
+    assert ev.model_dump(exclude={"id", "at"}) == {  # no reply text stored anywhere
+        "founder_id": ceo, "type": EventType.REPLY, "reply_class": "unsubscribe",
+        "payload_ref": "in-1", "sent_message_id": "sent-0",
+    }  # fmt: skip
+
+
+def test_quoted_footer_is_not_an_opt_out(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, cto) = setup()
+    footer = gcfg.compliance.unsubscribe_text
+    quoted_text = ("Sounds good, Thursday\n\n"
+                   "On Wed, Oct 21, 2026 at 8:00 AM Ada <ada@send.example.com> wrote:\n"
+                   f"> Hi Ada, quick idea.\n> {footer}\n")  # fmt: skip
+    unquoted_text = f"Works for me, Friday.\n{footer}\n"
+    # previews are the leading text of the body, so they carry the footer too
+    quoted = msg("in-1", "ada0@example.com", quoted_text.replace("\n", " "), in_reply_to="sent-0")
+    unquoted = msg("in-2", "ada1@example.com", unquoted_text.replace("\n", " "),
+                   in_reply_to="sent-1")  # fmt: skip
+    quoted_body = InboxMessageBody(text=quoted_text, content_type="text/plain", references=())
+    unquoted_body = InboxMessageBody(text=unquoted_text, content_type="text/plain",
+                                     references=())  # fmt: skip
+    inbox = FakeInbox([quoted, unquoted], {"in-1": quoted_body, "in-2": unquoted_body})
+    report = tracker(store, gcfg, inbox).sync()
+    assert (report.suppressed, dict(report.replies)) == (0, {"interested": 2})
+    for fid in (ceo, cto):
+        assert_untouched(store, fid)
+        assert store.list_events(fid)[0].reply_class == "interested"
+
+
 def test_report_groups(gcfg: GuardrailsConfig) -> None:
     store, _ = setup()
     inbox = FakeInbox([msg("in-1", "ada0@example.com", "Sounds good", in_reply_to="sent-0")])

@@ -68,6 +68,26 @@ def cites(text: str, message_id: str) -> bool:
     return bool(re.search(rf"(?:^|(?<={delim})){re.escape(message_id)}(?=$|{delim})", text))
 
 
+_WROTE: Final = re.compile(r"^On .+wrote:$")
+
+
+def reply_text(subject: str | None, body: str, footer: str) -> str:
+    """What the founder wrote: subject + body without quoted lines (`>`), without everything
+    from an `On ... wrote:` line on, and without our own unsubscribe footer, so quoting our
+    email never reads as an opt-out. In memory only: never store or log the result."""
+    kept: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if _WROTE.match(stripped):
+            break
+        if not stripped.startswith(">"):
+            kept.append(line)
+    text = "\n".join(kept)
+    if footer.strip():
+        text = re.sub(re.escape(footer.strip()), " ", text, flags=re.I)
+    return f"{subject or ''}\n{text}"
+
+
 def classify_reply(text: str) -> str:
     """First matching rule in priority order (opt-outs first), else `human`."""
     for name, rx in _RULES:

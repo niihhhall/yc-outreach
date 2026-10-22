@@ -40,6 +40,7 @@ from outreach.domain.replies import (
     is_bounce,
     is_dsn_content,
     is_dsn_sender,
+    reply_text,
 )
 from outreach.guardrails import reply_policy
 
@@ -160,9 +161,14 @@ class Tracker:
             # thread match (in_reply_to / references cite our message) is trusted
             thread = _cited((m.in_reply_to or "", *m.references), by_msg)
             from_founder = by_email.get(sender)  # From can be forged: never destructive
-            text = f"{m.subject or ''}\n{m.preview}"
-            if is_bounce(m.sender, m.subject):
+            looks_bounce = is_bounce(m.sender, m.subject)
+            body = None
+            if looks_bounce or thread or from_founder:  # a candidate: read the full text
                 body = self._inbox.get_message(m.message_id)
+                text = reply_text(m.subject, body.text, self._cfg.compliance.unsubscribe_text)
+            else:
+                text = f"{m.subject or ''}\n{m.preview}"
+            if looks_bounce and body is not None:
                 dsn = is_dsn_sender(m.sender) or is_dsn_content(body.content_type)
                 in_text = next((mid for mid in by_msg if cites(body.text, mid)), None)
                 cited = thread or _cited(body.references, by_msg) or in_text
@@ -174,7 +180,8 @@ class Tracker:
                 own_stop = bool(from_founder) and reply_policy(
                     classify_reply(text), self._cfg) == "stop"  # fmt: skip
                 if thread is None and not own_stop:
-                    named = from_founder or _named(f"{text}\n{body.text}", by_email)
+                    raw = f"{m.subject or ''}\n{m.preview}\n{body.text}"
+                    named = from_founder or _named(raw, by_email)
                     if named is None:
                         report.unmatched += 1
                     else:
