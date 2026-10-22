@@ -69,7 +69,8 @@ def setup() -> tuple[InMemoryStore, list[str]]:
         assert f.id is not None
         store.create_draft(make_draft(id=None, founder_id=f.id, sent_at=SENT_AT + timedelta(i),
                                       sent_from=SENDER, message_id=f"sent-{i}",
-                                      copy_source="offer:role:" + ("ceo", "cto")[i]))  # fmt: skip
+                                      copy_source="offer:role:"
+                                      + ("ceo", "cto")[i]))  # fmt: skip
         ids.append(f.id)
     return store, ids
 
@@ -117,7 +118,8 @@ def test_opt_out_suppresses_every_channel(gcfg: GuardrailsConfig) -> None:
 def test_bounce_marks_invalid_and_suppresses(gcfg: GuardrailsConfig) -> None:
     store, (ceo, _) = setup()
     bounce = msg("in-9", "Mail Delivery Subsystem <mailer-daemon@example.net>",
-                 "Address not found: ada0@example.com", subject="Delivery Status Notification")  # fmt: skip
+                 "Address not found: ada0@example.com",
+                 subject="Delivery Status Notification")  # fmt: skip
     report = tracker(store, gcfg, FakeInbox([bounce])).sync()
     assert report.bounces == 1
     assert store.get_founder(ceo).email_status is EmailStatus.INVALID
