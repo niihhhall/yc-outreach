@@ -10,7 +10,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.actions.draft import Drafter, copy_values
+from outreach.actions.draft import Drafter
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
@@ -300,7 +300,9 @@ def brief(
 
 def get_drafter(cfg: AppConfig, env: EnvSettings) -> Drafter:
     """Seam for tests."""
-    return Drafter(get_store(cfg, env), factory.build_llm(cfg, env), cfg.settings.copy_)
+    return Drafter(
+        get_store(cfg, env), factory.build_llm(cfg, env), cfg.settings.copy_, cfg.playbook
+    )
 
 
 @app.command()
@@ -340,10 +342,6 @@ def draft(
     for cid in company_id:
         path = write_review(store, cid, cfg)
         print(f"review file: {path}")
-    placeholders = [k for k, v in copy_values(cfg.settings.copy_).items() if "{{" in v]
-    if placeholders:
-        print(f"note: settings.copy {', '.join(placeholders)} not filled; drafts keep "
-              "{{placeholders}} and cannot be sent until you fill them and --redraft")  # fmt: skip
     print(f"draft: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
@@ -382,7 +380,7 @@ def get_gate(cfg: AppConfig, env: EnvSettings) -> Gate:
         llm = factory.build_llm(cfg, env)
     except ConfigError:
         llm = None
-    return Gate(get_store(cfg, env), llm, cfg.settings.copy_)
+    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook)
 
 
 @app.command()

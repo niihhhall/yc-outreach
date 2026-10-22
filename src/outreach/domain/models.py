@@ -57,6 +57,7 @@ class Company(Record):
     stage: Stage | None = None
     cost_usd: float = Field(default=0.0, ge=0.0)
     facts: list[Fact] = Field(default_factory=list, max_length=8)  # Airtable: JSON in long text
+    gift_url: str | None = None  # work done for this company (operator, optional)
 
 
 def _check_email(value: str) -> str:
@@ -79,6 +80,10 @@ class Founder(Record):
     confidence: Confidence | None = None
     pitch_rank: int | None = Field(default=None, ge=1)
     stage: Stage | None = None
+    # Operator overrides (Airtable). Empty = use the company / role playbook.
+    offer: str | None = None
+    proof: str | None = None
+    gift_url: str | None = None
 
     @field_validator("email")
     @classmethod
@@ -97,6 +102,7 @@ class Draft(Record):
     sent_from: str | None = None  # sender address that sent it
     message_id: str | None = None
     gate_notes: str | None = None  # failed gate checks, for the operator (Airtable long text)
+    copy_source: str | None = None  # where offer/proof/gift came from, e.g. "offer:role:ceo"
 
     @model_validator(mode="after")
     def _rules(self) -> Self:

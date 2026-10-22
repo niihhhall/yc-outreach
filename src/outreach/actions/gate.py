@@ -14,13 +14,14 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
+from outreach.actions.copy_select import resolve_copy
 from outreach.actions.runner import run_stage
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
-from outreach.config import CopyConfig
+from outreach.config import CopyConfig, PlaybookConfig
 from outreach.domain.enums import Channel, GateResult, ModelRole, RecordKind, Stage
 from outreach.domain.gate import CAPS, SUBJECT_MAX_WORDS, check_draft, describe
-from outreach.domain.models import Company, Draft, StageResult
+from outreach.domain.models import Company, Draft, Founder, StageResult
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
@@ -43,25 +44,30 @@ class Rewrite(BaseModel):
     body: str = Field(min_length=1, max_length=2000)
 
 
-def _copy_text(copy: CopyConfig) -> str:
-    return " ".join(v for v in (copy.offer, copy.gift_url, copy.proof) if "{{" not in v)
-
-
 class Gate:
-    def __init__(self, store: Store, llm: LLM | None, copy: CopyConfig) -> None:
+    def __init__(
+        self,
+        store: Store,
+        llm: LLM | None,
+        defaults: CopyConfig,
+        playbook: PlaybookConfig | None = None,
+    ) -> None:
         self._store = store
         self._llm = llm
-        self._copy = copy
+        self._defaults = defaults
+        self._playbook = playbook or PlaybookConfig()
 
     @property
     def store(self) -> Store:
         return self._store
 
-    def _check(self, d: Draft, company: Company) -> tuple[str, ...]:
+    def _check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
         extra = str(company.founder_count or "") + " " + (company.batch or "")
+        # Only THIS founder's offer/proof numbers are allowed (no leaking another role's proof).
+        copy = resolve_copy(founder, company, self._playbook, self._defaults)
         return check_draft(
             d.channel, d.subject, d.body, company.facts,
-            copy_text=_copy_text(self._copy), allowed_numbers_text=extra,
+            copy_text=copy.numbers_text, allowed_numbers_text=extra,
         ).reasons  # fmt: skip
 
     def _rewrite(self, d: Draft, company: Company, reasons: tuple[str, ...]) -> Rewrite | None:
@@ -85,8 +91,10 @@ class Gate:
         except LLMParseError:
             return None
 
-    def gate_draft(self, d: Draft, company: Company) -> tuple[GateResult, tuple[str, ...], bool]:
-        reasons = self._check(d, company)
+    def gate_draft(
+        self, d: Draft, company: Company, founder: Founder
+    ) -> tuple[GateResult, tuple[str, ...], bool]:
+        reasons = self._check(d, company, founder)
         rewritten = False
         if reasons and not set(reasons) <= NOT_REWRITABLE:
             fixed = self._rewrite(d, company, reasons)
@@ -95,7 +103,7 @@ class Gate:
                 if d.channel is Channel.EMAIL and fixed.subject:
                     d.subject = sanitize_dashes(fixed.subject.strip())
                 rewritten = True
-                reasons = self._check(d, company)
+                reasons = self._check(d, company, founder)
         d.gate_result = GateResult.PASS if not reasons else GateResult.HUMAN
         d.gate_notes = ", ".join(reasons) if reasons else None
         d.approved = False  # the gate never approves
@@ -112,7 +120,7 @@ class Gate:
                 return StageResult(ok=True, data={"drafts": []})
             rows = []
             for d in sorted(drafts, key=lambda x: x.channel.value):
-                result, reasons, rewritten = self.gate_draft(d, company)
+                result, reasons, rewritten = self.gate_draft(d, company, founder)
                 rows.append({"channel": d.channel.value, "result": result.value,
                              "reasons": list(reasons), "rewritten": rewritten})  # fmt: skip
             return StageResult(ok=True, data={"drafts": rows})

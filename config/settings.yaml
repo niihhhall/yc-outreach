@@ -34,6 +34,8 @@ limits:                   # free-tier budgets per day
   guess_checks: 30          # MillionVerifier calls for catch-all probes + pattern guesses
 copy:
   sender_name: "Nihal Mishra"
-  offer: "{{one-line offer}}"
-  gift_url: "{{sheet or Loom link}}"
-  proof: "{{one real result with a number}}"
+  # Global fallbacks only. Prefer config/playbook.yaml (per role) and Airtable overrides.
+  # Leave empty when you have nothing real: messages are then written without that piece.
+  offer: ""
+  gift_url: ""
+  proof: ""

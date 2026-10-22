@@ -6,8 +6,9 @@ from typing import Any
 
 import pytest
 
-from outreach.actions.draft import Drafter, DraftSet, channels_for, copy_values
-from outreach.config import CopyConfig, GuardrailsConfig
+from outreach.actions.copy_select import resolve_copy
+from outreach.actions.draft import Drafter, DraftSet, channels_for
+from outreach.config import CopyConfig, GuardrailsConfig, PlaybookConfig, RoleCopy
 from outreach.domain import Channel, Company, Confidence, Fact, FactKind, Founder, ModelRole, Stage
 from outreach.domain.text import find_dashes, sanitize_dashes, word_count
 from outreach.services.memory_store import InMemoryStore
@@ -43,14 +44,42 @@ def test_word_count() -> None:
     assert word_count("Hi Ada, 15 min Thu or Fri? It's free.") == 9
 
 
-COPY = CopyConfig(sender_name="Sam Sender", offer="{{one-line offer}}",
-                  gift_url="https://example.org/gift", proof="")  # fmt: skip
+COPY = CopyConfig(sender_name="Sam Sender", offer="{{one-line offer}}", gift_url="", proof="")
+PLAY = PlaybookConfig(
+    ceo=RoleCopy(
+        offer="We book your first 10 enterprise meetings", proof="Booked 12 calls in 3 weeks"
+    ),
+    cto=RoleCopy(offer="We handle outbound so engineering stays on product"),
+)
 
 
-def test_copy_values_keep_placeholders() -> None:
-    assert copy_values(COPY) == {
-        "offer": "{{offer}}", "gift_url": "https://example.org/gift", "proof": "{{proof}}",
-    }  # fmt: skip
+def test_resolve_copy_order() -> None:
+    company = Company(name="Example Co", yc_url="https://www.ycombinator.com/companies/example-co",
+                      gift_url="https://example.org/company-gift")  # fmt: skip
+    ceo = make_founder(title="Founder/CEO")
+    r = resolve_copy(ceo, company, PLAY, COPY)
+    assert r.offer == "We book your first 10 enterprise meetings"
+    assert r.proof == "Booked 12 calls in 3 weeks"
+    assert r.gift_url == "https://example.org/company-gift"
+    assert r.source == "offer:role:ceo proof:role:ceo gift:company"
+    cto = make_founder(
+        title="Founder/CTO", proof="Saved 20 hours a week", gift_url="https://example.org/x"
+    )
+    r2 = resolve_copy(cto, company, PLAY, COPY)
+    assert (r2.proof, r2.gift_url) == ("Saved 20 hours a week", "https://example.org/x")
+    assert r2.source == "offer:role:cto proof:founder gift:founder"
+    other = resolve_copy(make_founder(title="Founder"), company, PLAY, COPY)
+    assert other.offer is None  # placeholder default counts as missing
+    assert "12" not in r2.numbers_text  # CEO proof never leaks to the CTO
+
+
+def test_playbook_rejects_placeholders_and_dashes() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RoleCopy(offer="{{offer}}")
+    with pytest.raises(ValidationError):
+        RoleCopy(offer="We book calls \u2014 fast")
 
 
 def test_channels_for() -> None:
@@ -81,12 +110,14 @@ def _setup() -> tuple[Drafter, InMemoryStore, list[str], FakeLLM]:
     assert c.id is not None
     ids = []
     for rank, (name, x) in enumerate((("Ada Example", "@ada_x"), ("Bo Example", None)), start=1):
+        title = "Founder/CEO" if rank == 1 else "Founder/CTO"
         f = store.create_founder(make_founder(id=None, company_id=c.id, name=name, x_handle=x,
-                                              pitch_rank=rank, stage=Stage.VERIFY))  # fmt: skip
+                                              title=title, pitch_rank=rank,
+                                              stage=Stage.VERIFY))  # fmt: skip
         assert f.id is not None
         ids.append(f.id)
     llm = FakeLLM(OUT)
-    return Drafter(store, llm, COPY), store, ids, llm
+    return Drafter(store, llm, COPY, PLAY), store, ids, llm
 
 
 def test_drafts_created_sanitized_and_ranked() -> None:
@@ -102,7 +133,12 @@ def test_drafts_created_sanitized_and_ranked() -> None:
     assert role is ModelRole.BRAIN_WRITER
     prompt = str(msgs[1]["content"])
     assert "Earlier contacts at this company: none" in prompt
-    assert "Offer: {{offer}}" in prompt
+    assert "Offer: We book your first 10 enterprise meetings" in prompt
+    assert "Gift link: NONE" in prompt
+    assert "Proof: Booked 12 calls in 3 weeks" in prompt
+    cto_prompt = str(llm.calls[1][1][1]["content"])
+    assert "Proof: NONE" in cto_prompt
+    assert drafts[0].copy_source == "offer:role:ceo proof:role:ceo gift:none"
     assert "Earlier contacts at this company: Ada" in str(llm.calls[1][1][1]["content"])
     assert store.get_founder(ada).stage is Stage.DRAFT
 
@@ -117,6 +153,16 @@ def test_redraft_updates_in_place_and_skips_by_default() -> None:
     store.update_founder(f)
     d.run([cid])
     assert len(store.list_drafts(founder_id=ada)) == 4  # replaced, not duplicated
+
+
+def test_no_offer_is_not_drafted() -> None:
+    d, store, (ada, _), llm = _setup()
+    d._playbook = PlaybookConfig()
+    res = d.draft_founder(ada)
+    assert not res.ok
+    assert "no offer for role 'ceo'" in (res.error or "")
+    assert llm.calls == []
+    assert store.list_drafts(founder_id=ada) == []
 
 
 def test_no_brief_fails() -> None:
