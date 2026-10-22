@@ -81,6 +81,14 @@ def test_numbers_and_facts_helpers() -> None:
     assert not has_fact("a great product", FACTS)
 
 
+def test_has_fact_ignores_facts_without_content_words() -> None:
+    empty = [Fact(id="f9", kind=FactKind.STAGE, source_url="https://example.com/", text="YC W27")]
+    assert not has_fact("anything at all here", empty)
+    both = empty + FACTS[:1]
+    assert not has_fact("anything at all here", both)
+    assert has_fact("connects with 200+ tools like Gmail", both)
+
+
 # ---------- action ----------
 
 

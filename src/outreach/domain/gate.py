@@ -106,11 +106,14 @@ def _tokens(text: str) -> set[str]:
 
 
 def has_fact(body: str, facts: Iterable[Fact], min_overlap: int = 3) -> bool:
-    """At least `min_overlap` distinct content words of one fact appear in the draft."""
+    """At least `min_overlap` distinct content words of one fact appear in the draft.
+    Facts with no content words (e.g. "YC W27") can never satisfy this on their own."""
     words = _tokens(body)
-    return any(
-        len(_tokens(f.text) & words) >= min(min_overlap, len(_tokens(f.text))) for f in facts
-    )
+    for f in facts:
+        tokens = _tokens(f.text)
+        if tokens and len(tokens & words) >= min(min_overlap, len(tokens)):
+            return True
+    return False
 
 
 def _numbers(text: str) -> set[str]:
