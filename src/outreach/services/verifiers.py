@@ -127,8 +127,17 @@ class MillionVerifierWebhook:
                 "millionverifier", 200, "webhook did not return JSON (URL must end /sync)",
                 retryable=False,
             ) from None  # fmt: skip
-        if not isinstance(body, dict):
-            raise VendorError("millionverifier", 200, "unexpected payload", retryable=False)
+        if not isinstance(body, dict) or not body:
+            raise VendorError(
+                "millionverifier", 200, "empty response (flow must end with Return Response)",
+                retryable=False,
+            )  # fmt: skip
+        if str(body.get("result") or "").lower() == "error":
+            # MillionVerifier itself refused (bad key, no credits, email not passed through).
+            raise VendorError(
+                "millionverifier", 200, f"verifier error: {str(body.get('error'))[:80]}",
+                retryable=False,
+            )  # fmt: skip
         status = mv_status(body)
         log.info("email_verified", extra={"vendor": "millionverifier", "result": status.value})
         return Verification(status, "millionverifier")

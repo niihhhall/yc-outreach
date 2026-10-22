@@ -192,6 +192,16 @@ def test_mv_webhook(tmp_path: Path) -> None:
         not_json.verify("a@example.com")
     with pytest.raises(ConfigError):
         MillionVerifierWebhook("http://insecure.example.com")
+    for payload, msg in (
+        ({}, "Return Response"),
+        ({"result": "error", "error": "No email specified"}, "No email specified"),
+    ):
+        rec2 = Recorder(httpx.Response(200, json=payload))
+        mv2 = MillionVerifierWebhook(
+            "https://x.example.com/sync", client=httpx.Client(transport=httpx.MockTransport(rec2))
+        )
+        with pytest.raises(VendorError, match=msg):
+            mv2.verify("a@example.com")
 
 
 class FakeVerifier:
