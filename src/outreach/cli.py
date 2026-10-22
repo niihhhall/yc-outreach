@@ -194,7 +194,12 @@ def get_waterfall(cfg: AppConfig, env: EnvSettings) -> tuple[EmailWaterfall, lis
     except ConfigError as exc:
         warnings.append(f"published-email search disabled: {exc}")
         researcher = None
-    waterfall = EmailWaterfall(get_store(cfg, env), verifier, researcher, factory.build_finder(cfg))
+    fetchers, searchers, source_warnings = factory.build_email_sources(cfg, env)
+    warnings.extend(source_warnings)
+    waterfall = EmailWaterfall(
+        get_store(cfg, env), verifier, researcher, factory.build_finder(cfg),
+        fallback_fetchers=fetchers, searchers=searchers,
+    )  # fmt: skip
     return waterfall, warnings
 
 
@@ -227,7 +232,14 @@ def emails(
             print(f"{'skipped':<10} {fid}  already verified")
         else:
             tried = ", ".join(res.data.get("tried") or []) or "-"
-            print(f"{'done':<10} {fid}  {res.data['result']}  (tried: {tried})")
+            url = res.data.get("evidence_url")
+            print(
+                f"{'done':<10} {fid}  {res.data['result']}  (tried: {tried})"
+                + (f"  <{url}>" if url else "")
+            )
+    notes = sorted({n for r in results.values() for n in (r.data.get("notes") or [])})
+    for n in notes:
+        print(f"note: {n}")
     print(f"emails: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)

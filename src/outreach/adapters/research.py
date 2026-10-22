@@ -24,3 +24,18 @@ class ExtractResult:
 
 class Researcher(Protocol):
     def extract(self, urls: list[str]) -> ExtractResult: ...
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    hits: tuple[PageText, ...] = ()  # url of the page + its text/snippet
+    skipped: bool = False  # budget used up or vendor out of credits
+    note: str | None = None
+
+
+class WebSearch(Protocol):
+    """Public web search (Tavily search, Exa, Bright Data SERP)."""
+
+    name: str
+
+    def search(self, query: str) -> SearchResult: ...

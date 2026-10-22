@@ -27,6 +27,7 @@ limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20
   exa_usd: 0.35
+  brightdata_requests: 20   # Web Unlocker + SERP calls combined
 copy:
   sender_name: "Nihal Mishra"
   offer: "{{one-line offer}}"

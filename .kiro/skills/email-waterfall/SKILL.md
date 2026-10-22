@@ -2,10 +2,11 @@
 name: email-waterfall
 description: Find and verify a founder email with source and confidence. Use at stages email_find and verify.
 ---
-Order (stop at first hit): published → pattern → finder (GetProspect CSV) → Exa agent_run ($0.02).
+Evidence per company (cheapest first, stop when found): company pages via Tavily extract → Bright Data Web Unlocker (bot-blocked sites, mailto: in HTML) → web search "@domain": Tavily search → Exa → Bright Data SERP. LinkedIn/X/Facebook/Instagram/Google pages are never used.
+Order per founder (stop at first non-invalid): published (address on the company's own site) → pattern → finder (address on a third-party public page, then GetProspect CSV).
 - published = public sources only (company site, YC page, public posts); no logged-in LinkedIn.
 - pattern allowed only if ≥1 published address on the domain uses it (e.g. `firstname@`). Name from legal first name (Mitchell, not Mitch) unless a source shows otherwise.
-- Exa agent hits count as `finder`.
+- Hits on third-party pages (press, blogs, directories) count as `finder`. A failing or out-of-credit source is a note, never a failure.
 Verify: Reoon (power) → on unknown: MillionVerifier webhook. Verifier skipped (daily limit hit) = `unknown`.
 Confidence:
 | source | verifier | confidence |

@@ -72,6 +72,7 @@ class LimitsConfig(_Strict):
     tavily_credits: int = Field(ge=0)
     reoon_checks: int = Field(ge=0)
     exa_usd: float = Field(ge=0.0)
+    brightdata_requests: int = Field(default=20, ge=0)
 
 
 class CopyConfig(_Strict):

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.llm import LLM
-from outreach.adapters.research import Researcher
+from outreach.adapters.research import Researcher, WebSearch
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
 from outreach.services.airtable import AirtableStore
+from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
 from outreach.services.budget import DailyBudget
+from outreach.services.exa import ExaSearch
 from outreach.services.getprospect import GetProspectCsv
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.openai_compat import OpenAICompatLLM
-from outreach.services.tavily import TavilyResearcher
+from outreach.services.tavily import TavilyResearcher, TavilySearch
 from outreach.services.verifiers import ChainVerifier, MillionVerifierWebhook, ReoonVerifier
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
@@ -65,6 +67,38 @@ def build_verifier(cfg: AppConfig, env: EnvSettings) -> tuple[Verifier, list[str
 
 def build_finder(cfg: AppConfig) -> EmailFinder:
     return GetProspectCsv()
+
+
+def build_email_sources(
+    cfg: AppConfig, env: EnvSettings
+) -> tuple[list[Researcher], list[WebSearch], list[str]]:
+    """Fallback page fetchers + web searchers for the email waterfall. Missing keys only warn."""
+    tz, limits = cfg.guardrails.tz, cfg.settings.limits
+    fetchers: list[Researcher] = []
+    searchers: list[WebSearch] = []
+    warnings: list[str] = []
+    bd_budget = DailyBudget("brightdata_requests", limits.brightdata_requests, tz=tz)
+    bd_key = env.value("BRIGHTDATA_API_KEY")
+    if env.value("TAVILY_API_KEY"):
+        tavily_budget = DailyBudget("tavily_credits", limits.tavily_credits, tz=tz)
+        searchers.append(TavilySearch(env.value("TAVILY_API_KEY"), tavily_budget))
+    if env.value("EXA_API_KEY"):
+        searchers.append(
+            ExaSearch(env.value("EXA_API_KEY"), DailyBudget("exa_usd", limits.exa_usd, tz=tz))
+        )
+    else:
+        warnings.append("EXA_API_KEY not set: Exa search off")
+    if bd_key and env.value("BRIGHTDATA_UNLOCKER_ZONE"):
+        fetchers.append(
+            BrightDataUnlocker(bd_key, env.value("BRIGHTDATA_UNLOCKER_ZONE"), bd_budget)
+        )
+    else:
+        warnings.append("Bright Data Web Unlocker off (BRIGHTDATA_API_KEY / _UNLOCKER_ZONE)")
+    if bd_key and env.value("BRIGHTDATA_SERP_ZONE"):
+        searchers.append(BrightDataSerp(bd_key, env.value("BRIGHTDATA_SERP_ZONE"), bd_budget))
+    else:
+        warnings.append("Bright Data SERP off (BRIGHTDATA_SERP_ZONE)")
+    return fetchers, searchers, warnings
 
 
 def build_researcher(cfg: AppConfig, env: EnvSettings) -> Researcher:

@@ -1,10 +1,15 @@
 """Stages email_find + verify (R3, R4), run as one step per founder.
 
-Order per founder (stop at the first candidate that is not invalid):
-  published (public company pages only) -> pattern (only if >=1 published founder address
-  uses it) -> finder (GetProspect CSV). No guessing: no evidence = no email.
-Each candidate is verified (Reoon, then MillionVerifier on unknown) and scored with the
-email-waterfall confidence table. Invalid -> next candidate. Suppressed addresses are never stored.
+Per company (once per run), cheapest first, stopping as soon as evidence is found:
+  1. company pages (home, /about, /contact, /team): Tavily extract, then Bright Data Web
+     Unlocker if Tavily found no personal address (sites that block bots, mailto: in HTML);
+  2. public web search for "@domain": Tavily search -> Exa -> Bright Data SERP.
+     LinkedIn / X / Facebook / Instagram / Google-account pages are never used.
+Per founder (stop at the first candidate that is not invalid):
+  published (address on the company's own site) -> pattern (only if >=1 published founder
+  address uses it) -> finder (address on a third-party public page, or the GetProspect CSV).
+No evidence = no email (no guessing). Each candidate is verified (Reoon, then MillionVerifier
+on unknown) and scored with the email-waterfall table. Suppressed addresses are never stored.
 Success marks the founder's stage `verify` (which implies `email_find`).
 """
 
@@ -12,15 +17,18 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final
+from urllib.parse import urlsplit
 
 from outreach.actions.research import website_urls
 from outreach.actions.runner import run_stage
 from outreach.adapters.email import EmailFinder, Verifier
-from outreach.adapters.research import Researcher
+from outreach.adapters.research import PageText, Researcher, WebSearch
 from outreach.adapters.store import Store
 from outreach.domain.email import (
+    GENERIC_LOCALS,
     apply_pattern,
     confidence_for,
     domain_of,
@@ -35,14 +43,32 @@ from outreach.errors import OutreachError
 log = logging.getLogger(__name__)
 
 EXTRA_PAGES: Final = ("/contact", "/team")
+NEVER_USE_HOSTS: Final = (
+    "linkedin.com", "x.com", "twitter.com", "facebook.com", "instagram.com", "google.com",
+)  # fmt: skip
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def _on(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
 
 
 @dataclass
 class CompanyEvidence:
     domain: str | None
-    published: set[str] = field(default_factory=set)  # addresses on the company domain
+    published: dict[str, str] = field(default_factory=dict)  # email -> company-site URL
+    third_party: dict[str, str] = field(default_factory=dict)  # email -> other public URL
     pattern: str | None = None  # learnt from published founder addresses
     notes: list[str] = field(default_factory=list)
+
+    def personal(self) -> bool:
+        return any(e.split("@", 1)[0] not in GENERIC_LOCALS for e in self.published)
 
 
 class EmailWaterfall:
@@ -52,14 +78,62 @@ class EmailWaterfall:
         verifier: Verifier,
         researcher: Researcher | None = None,
         finder: EmailFinder | None = None,
+        *,
+        fallback_fetchers: Sequence[Researcher] = (),
+        searchers: Sequence[WebSearch] = (),
     ) -> None:
         self._store = store
         self._verifier = verifier
-        self._researcher = researcher
+        self._fetchers = [f for f in (researcher, *fallback_fetchers) if f is not None]
+        self._searchers = list(searchers)
         self._finder = finder
         self._evidence: dict[str, CompanyEvidence] = {}
 
     # ---------- company evidence (once per company per run) ----------
+    def _scan(self, ev: CompanyEvidence, hits: Sequence[PageText]) -> None:
+        if ev.domain is None:
+            return
+        for hit in hits:
+            host = _host(hit.url)
+            if not host or any(_on(host, bad) for bad in NEVER_USE_HOSTS):
+                continue
+            target = ev.published if _on(host, ev.domain) else ev.third_party
+            for email in find_emails(hit.text, ev.domain):
+                target.setdefault(email, hit.url)
+
+    def _fetch_pages(self, ev: CompanyEvidence, company: Company) -> None:
+        base = website_urls(company.website)
+        urls = base + [base[0].rstrip("/") + p for p in EXTRA_PAGES] if base else []
+        for fetcher in self._fetchers:
+            try:
+                result = fetcher.extract(urls)
+            except OutreachError as exc:
+                # One source failing (bad zone, auth, outage) must not block the others.
+                ev.notes.append(f"{type(fetcher).__name__} failed: {type(exc).__name__}: {exc}")
+                continue
+            if result.skipped_budget:
+                ev.notes.append(f"{type(fetcher).__name__}: daily budget used up")
+                continue
+            self._scan(ev, result.pages)
+            if ev.personal():
+                return
+
+    def _search_web(self, ev: CompanyEvidence, founders: list[Founder]) -> None:
+        query = f'"@{ev.domain}"'
+        for searcher in self._searchers:
+            try:
+                result = searcher.search(query)
+            except OutreachError as exc:
+                ev.notes.append(f"{searcher.name} failed: {type(exc).__name__}: {exc}")
+                continue
+            if result.skipped:
+                ev.notes.append(f"{searcher.name}: {result.note or 'skipped'}")
+                continue
+            self._scan(ev, result.hits)
+            everyone = {**ev.third_party, **ev.published}
+            if any(match_published(everyone, f.name) for f in founders):
+                return
+
     def evidence(self, company: Company, founders: list[Founder]) -> CompanyEvidence:
         key = company.id or company.yc_url
         if key in self._evidence:
@@ -67,16 +141,13 @@ class EmailWaterfall:
         ev = CompanyEvidence(domain=domain_of(company.website))
         if ev.domain is None:
             ev.notes.append("no company website/domain")
-        elif self._researcher is None:
-            ev.notes.append("published search skipped (no researcher)")
         else:
-            base = website_urls(company.website)
-            urls = base + [base[0].rstrip("/") + p for p in EXTRA_PAGES] if base else []
-            result = self._researcher.extract(urls)
-            if result.skipped_budget:
-                ev.notes.append("published search skipped (daily Tavily budget used up)")
-            for page in result.pages:
-                ev.published |= find_emails(page.text, ev.domain)
+            if self._fetchers:
+                self._fetch_pages(ev, company)
+            else:
+                ev.notes.append("published search skipped (no researcher)")
+            if self._searchers and not all(match_published(ev.published, f.name) for f in founders):
+                self._search_web(ev, founders)
         patterns = Counter(
             p
             for f in founders
@@ -92,21 +163,28 @@ class EmailWaterfall:
         return ev
 
     # ---------- per founder ----------
-    def candidates(self, founder: Founder, ev: CompanyEvidence) -> list[tuple[EmailSource, str]]:
-        out: list[tuple[EmailSource, str]] = []
+    def candidates(
+        self, founder: Founder, ev: CompanyEvidence
+    ) -> list[tuple[EmailSource, str, str | None]]:
+        """(source, email, evidence URL) in waterfall order, de-duplicated."""
+        out: list[tuple[EmailSource, str, str | None]] = []
         if ev.domain is None:
             return out
+        seen: set[str] = set()
+
+        def add(source: EmailSource, email: str | None, url: str | None) -> None:
+            if email and email not in seen:
+                seen.add(email)
+                out.append((source, email, url))
+
         published = match_published(ev.published, founder.name)
-        if published:
-            out.append((EmailSource.PUBLISHED, published))
+        add(EmailSource.PUBLISHED, published, ev.published.get(published or ""))
         if ev.pattern:
-            guess = apply_pattern(ev.pattern, founder.name, ev.domain)
-            if guess and guess not in {e for _, e in out}:
-                out.append((EmailSource.PATTERN, guess))
+            add(EmailSource.PATTERN, apply_pattern(ev.pattern, founder.name, ev.domain), None)
+        elsewhere = match_published(ev.third_party, founder.name)
+        add(EmailSource.FINDER, elsewhere, ev.third_party.get(elsewhere or ""))
         if self._finder is not None:
-            found = self._finder.find(founder.name, ev.domain)
-            if found and found not in {e for _, e in out}:
-                out.append((EmailSource.FINDER, found))
+            add(EmailSource.FINDER, self._finder.find(founder.name, ev.domain), "getprospect_csv")
         return out
 
     def process_founder(self, founder_id: str) -> StageResult:
@@ -121,10 +199,10 @@ class EmailWaterfall:
             if founder.email:
                 # Typed in by the operator without a score: verify it first (as `finder`
                 # unless a source was given), never silently replace it.
-                own = (founder.email_source or EmailSource.FINDER, founder.email)
+                own = (founder.email_source or EmailSource.FINDER, founder.email, "operator")
                 todo = [own, *[c for c in todo if c[1] != founder.email]]
             tried: list[str] = []
-            for source, email in todo:
+            for source, email, url in todo:
                 if self._store.is_suppressed(email=email, founder_id=founder.id):
                     tried.append(f"{source.value}:suppressed")
                     continue
@@ -141,7 +219,7 @@ class EmailWaterfall:
                 return StageResult(
                     ok=True,
                     data={"result": f"{source.value} {check.status.value} -> {confidence.value}",
-                          "tried": tried, "notes": ev.notes},
+                          "evidence_url": url, "tried": tried, "notes": ev.notes},
                 )  # fmt: skip
             # Nothing usable: record the outcome so the operator sees it; LinkedIn first.
             founder.email = None
