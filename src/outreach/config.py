@@ -216,6 +216,9 @@ class EnvSettings(BaseSettings):
     TAVILY_API_KEY: SecretStr | None = None
     EXA_API_KEY: SecretStr | None = None
     CONTEXT_DEV_API_KEY: SecretStr | None = None
+    BRIGHTDATA_API_KEY: SecretStr | None = None
+    BRIGHTDATA_UNLOCKER_ZONE: str | None = None
+    BRIGHTDATA_SERP_ZONE: str | None = None
     REOON_API_KEY: SecretStr | None = None
     MV_WEBHOOK_URL: SecretStr | None = None
     AGENTMAIL_API_KEY: SecretStr | None = None
