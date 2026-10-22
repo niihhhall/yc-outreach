@@ -139,8 +139,34 @@ def test_drafts_created_sanitized_and_ranked() -> None:
     cto_prompt = str(llm.calls[1][1][1]["content"])
     assert "Proof: NONE" in cto_prompt
     assert drafts[0].copy_source == "offer:role:ceo proof:role:ceo gift:none"
-    assert "Earlier contacts at this company: Ada" in str(llm.calls[1][1][1]["content"])
+    # Ada's drafts are unsent, so Bo's draft must not claim Ada was contacted.
+    assert "Earlier contacts at this company: none" in str(llm.calls[1][1][1]["content"])
     assert store.get_founder(ada).stage is Stage.DRAFT
+
+
+def test_earlier_contacts_only_founders_actually_emailed() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2027, 3, 10, 12, tzinfo=UTC)
+    d, store, (ada, bo), llm = _setup()
+    d = Drafter(store, llm, COPY, PLAY, now=lambda: now)
+    store.create_draft(make_draft(id=None, founder_id=ada, approved=False))  # unsent
+
+    def bo_prompt() -> str:
+        f = store.get_founder(bo)
+        f.stage = Stage.VERIFY
+        store.update_founder(f)
+        assert d.draft_founder(bo).ok
+        return str(llm.calls[-1][1][1]["content"])
+
+    assert "Earlier contacts at this company: none" in bo_prompt()
+    old = make_draft(id=None, founder_id=ada, channel=Channel.EMAIL, sent_from="sam@example.net",
+                     sent_at=now - timedelta(days=8))  # fmt: skip
+    store.create_draft(old)
+    assert "Earlier contacts at this company: none" in bo_prompt()
+    store.create_draft(make_draft(id=None, founder_id=ada, sent_from="sam@example.net",
+                                  sent_at=now - timedelta(days=2)))  # fmt: skip
+    assert "Earlier contacts at this company: Ada" in bo_prompt()
 
 
 def test_redraft_updates_in_place_and_skips_by_default() -> None:

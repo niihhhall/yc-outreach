@@ -13,6 +13,8 @@ Drafts are upserted per (founder, channel), so a re-draft replaces the old unsen
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from pydantic import BaseModel, Field
@@ -29,6 +31,8 @@ from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
 log = logging.getLogger(__name__)
+
+CONTACT_WINDOW: Final = timedelta(days=7)  # "this week" in the earlier-contacts line
 
 SYSTEM: Final = """You write cold outreach from one founder-operator to one startup founder.
 Write four messages: an email (subject + body), a LinkedIn connection note, a LinkedIn DM
@@ -118,12 +122,27 @@ def channels_for(founder: Founder) -> list[Channel]:
 
 class Drafter:
     def __init__(
-        self, store: Store, llm: LLM, defaults: CopyConfig, playbook: PlaybookConfig
+        self,
+        store: Store,
+        llm: LLM,
+        defaults: CopyConfig,
+        playbook: PlaybookConfig,
+        *,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
         self._llm = llm
         self._defaults = defaults
         self._playbook = playbook
+        self._now = now
+
+    def _emailed_this_week(self, founder: Founder) -> bool:
+        """True only when an email to `founder` was actually sent in the last 7 days."""
+        since = self._now() - CONTACT_WINDOW
+        return any(
+            d.channel is Channel.EMAIL and d.sent_at is not None and d.sent_at >= since
+            for d in self._store.list_drafts(founder_id=founder.id or "")
+        )
 
     @property
     def store(self) -> Store:
@@ -166,10 +185,12 @@ class Drafter:
                 )
             team = self._store.list_founders(founder.company_id)
             rank = founder.pitch_rank or 1
+            # "I also reached out to X this week" must be true: only founders really emailed.
             earlier = sorted(
-                [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank],
+                [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank
+                 and self._emailed_this_week(f)],
                 key=lambda f: f.pitch_rank or 99,
-            )
+            )  # fmt: skip
             prompt = build_prompt(company, founder, earlier, self._defaults.sender_name, copy)
             messages: list[Message] = [
                 {"role": "system", "content": SYSTEM},
