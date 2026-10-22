@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.llm import LLM
-from outreach.adapters.mailer import DnsResolver, Mailer, Notifier
+from outreach.adapters.mailer import DnsResolver, InboxReader, Mailer, Notifier
 from outreach.adapters.research import Researcher, WebSearch
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
@@ -137,6 +137,11 @@ def build_email_sources(
 
 
 def build_mailer(cfg: AppConfig, env: EnvSettings) -> Mailer:
+    env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
+    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+
+
+def build_inbox(cfg: AppConfig, env: EnvSettings) -> InboxReader:
     env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
     return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
 

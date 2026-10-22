@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 
@@ -34,3 +35,18 @@ class DnsResolver(Protocol):
 
 class Notifier(Protocol):
     def post(self, text: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class InboxMessage:
+    message_id: str
+    thread_id: str | None
+    sender: str  # raw From header
+    subject: str | None
+    preview: str  # short text preview (never stored)
+    in_reply_to: str | None
+    timestamp: str | None
+
+
+class InboxReader(Protocol):
+    def list_messages(self, *, after: datetime | None) -> list[InboxMessage]: ...

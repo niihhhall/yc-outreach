@@ -11,12 +11,13 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any, Final
 from urllib.parse import quote
 
 import httpx
 
-from outreach.adapters.mailer import SentMessage
+from outreach.adapters.mailer import InboxMessage, SentMessage
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -84,3 +85,32 @@ class AgentMailMailer:
         data = resp.json()
         log.info("email_sent", extra={"vendor": VENDOR})
         return SentMessage(message_id=str(data["message_id"]), thread_id=data.get("thread_id"))
+
+    def list_messages(self, *, after: datetime | None) -> list[InboxMessage]:
+        """Every message in the inbox (both directions), newest first, paged."""
+        url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages"
+        params: dict[str, str] = {"limit": "100"}
+        if after is not None:
+            params["after"] = after.astimezone(UTC).isoformat()
+        out: list[InboxMessage] = []
+        for _ in range(50):  # hard page cap: never loop forever
+            request = self._client.build_request("GET", url, params=params, headers=self._headers)
+            resp = send_with_retry(self._client, request, vendor=VENDOR, policy=self._policy,
+                                   idempotent=True, sleep=self._sleep)  # fmt: skip
+            if resp.status_code in (401, 403):
+                raise AuthError(f"agentmail rejected the API key ({resp.status_code})")
+            if resp.status_code != 200:
+                raise VendorError(VENDOR, resp.status_code, "list failed", retryable=False)
+            data = resp.json()
+            for m in data.get("messages") or []:
+                out.append(InboxMessage(
+                    message_id=str(m.get("message_id")), thread_id=m.get("thread_id"),
+                    sender=str(m.get("from") or ""), subject=m.get("subject"),
+                    preview=str(m.get("preview") or ""), in_reply_to=m.get("in_reply_to"),
+                    timestamp=m.get("timestamp"),
+                ))  # fmt: skip
+            token = data.get("next_page_token")
+            if not token:
+                break
+            params = {**params, "page_token": str(token)}
+        return out

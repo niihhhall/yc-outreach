@@ -16,6 +16,7 @@ from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
 from outreach.actions.send import Sender
+from outreach.actions.track import Tracker
 from outreach.adapters.email import Verifier
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
@@ -515,6 +516,47 @@ def send(
           f"{len(report.blocked)} blocked")  # fmt: skip
     if report.error:
         raise typer.Exit(1)
+
+
+def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracker:
+    """Seam for tests."""
+    inbox = factory.build_inbox(cfg, env) if with_inbox else None
+    sender = env.value("AGENTMAIL_INBOX") or ""
+    return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender)
+
+
+@app.command("sync-replies")
+def sync_replies(config_dir: ConfigDirOpt = None) -> None:
+    """Pull replies and bounces from the inbox; opt-outs are suppressed on every channel."""
+    cfg, env = _load(config_dir)
+    try:
+        report = get_tracker(cfg, env, with_inbox=True).sync()
+    except OutreachError as exc:
+        _fail(f"sync failed: {type(exc).__name__}: {exc}", 1)
+    classes = ", ".join(f"{k} {v}" for k, v in sorted(report.replies.items())) or "none"
+    print(f"replies: {classes}")
+    print(f"bounces: {report.bounces}  suppressed now: {report.suppressed}  "
+          f"already recorded: {report.skipped_seen}  not ours: {report.unmatched}")  # fmt: skip
+
+
+@app.command()
+def report(config_dir: ConfigDirOpt = None) -> None:
+    """Performance: sent, replies, bounces, opt-outs by company, role and copy source."""
+    cfg, env = _load(config_dir)
+    try:
+        groups = get_tracker(cfg, env, with_inbox=False).report()
+    except OutreachError as exc:
+        _fail(f"report failed: {type(exc).__name__}: {exc}", 1)
+    if not any(groups.values()):
+        print("report: nothing sent yet")
+        return
+    for group, rows in groups.items():
+        print(f"\nby {group}")
+        print(f"  {'key':<44}{'sent':>5}{'reply':>6}{'rate':>7}{'int':>5}{'opt':>5}{'bnc':>5}")
+        for r in rows:
+            key = str(r["key"])[:43]
+            left = f"  {key:<44}{r['sent']:>5}{r['replied']:>6}{r['reply_rate']:>7.0%}"
+            print(left + f"{r['interested']:>5}{r['opt_out']:>5}{r['bounced']:>5}")
 
 
 @app.command()
