@@ -19,7 +19,7 @@ from outreach.actions.runner import run_stage
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.config import CopyConfig
-from outreach.domain.enums import Channel, Confidence, ModelRole, RecordKind, Stage
+from outreach.domain.enums import Channel, Confidence, FactKind, ModelRole, RecordKind, Stage
 from outreach.domain.models import Company, Draft, Founder, StageResult
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
@@ -41,7 +41,13 @@ Rules:
 - Gift first: point to the work already done for them (gift_url).
 - Exactly one call to action, low effort and specific, e.g. "15 min Thu or Fri?".
 - Risk reversal: free 2-week trial; stop if no result.
-- If earlier contacts are listed, name them in one line ("I sent Nirmay a test campaign").
+- Open with the fact given as "Open with". Do not reuse another founder's opening fact.
+- If earlier contacts are listed, add exactly one line: "I also reached out to <names>
+  this week." Never claim what was sent to them or that anything was built or tested.
+- Describe the gift only as "a short piece I put together for <Company>" plus the link.
+  Never say what it contains (no "teardown", "test app", "first version", "campaign").
+- Put the offer in one sentence right before the trial line.
+- No claims about other companies, "most tools" or the market. Only the given facts.
 - Caps: email body <= 150 words, subject <= 7 words, LinkedIn note <= 200 characters,
   LinkedIn DM <= 80 words, X DM <= 60 words.
 - Plain words, short sentences, no flattery, no "I hope this finds you well", no
@@ -87,8 +93,21 @@ def build_prompt(
         f"Company: {company.name}\nSummary: {company.summary or 'unknown'}\n"
         f"Brief:\n" + "\n".join(lines) + f"\n\nFacts:\n{facts}\n\n"
         f"Founder: {first_name(founder.name)} ({founder.title or 'founder'}), "
-        f"pitch rank {founder.pitch_rank or 1}\nEarlier contacts at this company: {contacts}"
+        f"pitch rank {founder.pitch_rank or 1}\nEarlier contacts at this company: {contacts}\n"
+        f"Open with: {opening_fact(company, founder.pitch_rank or 1)}"
     )
+
+
+def opening_fact(company: Company, rank: int) -> str:
+    """Rank 1 opens with the brief's hook; later founders get the next distinct fact, so
+    four co-founders who compare notes don't get four copies of the same opener."""
+    hook_ids = parse_brief(company.brief).get("hook", ("", []))[1]
+    order = [f for f in company.facts if f.id in hook_ids]
+    order += [f for f in company.facts if f.id not in hook_ids and f.kind is not FactKind.STAGE]
+    if not order:
+        return "the brief's hook"
+    fact = order[(rank - 1) % len(order)]
+    return f"{fact.id}: {fact.text}"
 
 
 def channels_for(founder: Founder) -> list[Channel]:

@@ -157,3 +157,20 @@ def test_no_em_or_en_dash_anywhere_in_the_repo() -> None:
         if find_dashes(text):
             bad.append(name)
     assert bad == []
+
+
+def test_opening_fact_differs_per_rank() -> None:
+    from outreach.actions.draft import opening_fact
+
+    c = Company(
+        name="Example Co", yc_url="https://www.ycombinator.com/companies/example-co",
+        brief="Hook: ships weekly [f2]",
+        facts=[
+            Fact(id="f1", kind=FactKind.STAGE, text="YC W27", source_url="https://example.com/"),
+            Fact(id="f2", kind=FactKind.PRODUCT, text="ships weekly", source_url="https://example.com/"),
+            Fact(id="f3", kind=FactKind.GTM, text="founder demos", source_url="https://example.com/"),
+        ],
+    )  # fmt: skip
+    assert opening_fact(c, 1) == "f2: ships weekly"
+    assert opening_fact(c, 2) == "f3: founder demos"  # stage facts never open
+    assert opening_fact(c, 3) == "f2: ships weekly"
