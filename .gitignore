@@ -28,3 +28,4 @@ data/
 
 # agent scratch
 .agents/
+.worktrees/
