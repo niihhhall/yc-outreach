@@ -439,6 +439,33 @@ def test_agentmail_sends_idempotency_key_header() -> None:
     assert len(rec.requests) == 1  # invalid keys never reach the API
 
 
+@pytest.mark.parametrize(
+    "resp",
+    [
+        httpx.Response(200, text="ok"),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"message_id": ""}),
+        httpx.Response(200, json=["m1"]),
+    ],
+)
+def test_agentmail_bad_success_body_raises_vendor_error(resp: httpx.Response) -> None:
+    client = httpx.Client(transport=httpx.MockTransport(Recorder(resp)))
+    m = AgentMailMailer("k", "ada@send.example.com", client=client)
+    with pytest.raises(VendorError, match="bad send response") as err:
+        m.send(to="b@example.com", subject="s", text="t", headers={}, labels=[])
+    assert err.value.retryable is False
+
+
+def test_agentmail_non_dict_error_body() -> None:
+    rec = Recorder(httpx.Response(500, json=["oops"]), httpx.Response(200, json=["oops"]))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    with pytest.raises(VendorError, match="send failed"):
+        m.send(to="b@example.com", subject="s", text="t", headers={}, labels=[])
+    with pytest.raises(VendorError, match="bad list response"):
+        m.list_messages(after=None)
+
+
 def test_agentmail_never_retries_server_errors_and_rejects_agentmail_inbox() -> None:
     rec = Recorder(httpx.Response(500))
     m = AgentMailMailer("k", "ada@send.example.com",

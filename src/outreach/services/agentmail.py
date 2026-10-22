@@ -9,7 +9,6 @@ after the request may have reached AgentMail, so a timeout fails loudly instead.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import re
 import time
@@ -29,6 +28,14 @@ log = logging.getLogger(__name__)
 API: Final = "https://api.agentmail.to/v0"
 VENDOR: Final = "agentmail"
 IDEMPOTENCY_KEY: Final = re.compile(r"[A-Za-z0-9._~-]{1,256}")
+
+
+def _json(resp: httpx.Response) -> Any:
+    """Parsed body, or None when it is not JSON."""
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 class AgentMailMailer:
@@ -87,14 +94,21 @@ class AgentMailMailer:
         )  # fmt: skip
         if resp.status_code in (401, 403):
             raise AuthError(f"agentmail rejected the API key ({resp.status_code})")
+        data = _json(resp)
         if resp.status_code != 200:
             code = ""
-            with contextlib.suppress(ValueError):
-                code = str(resp.json().get("code") or resp.json().get("name") or "")
+            if isinstance(data, dict):
+                code = str(data.get("code") or data.get("name") or "")
             raise VendorError(VENDOR, resp.status_code, code or "send failed", retryable=False)
-        data = resp.json()
+        if not isinstance(data, dict):
+            data = {}
+        message_id, thread_id = data.get("message_id"), data.get("thread_id")
+        if not isinstance(message_id, str) or not message_id.strip():
+            # accepted (200) but unreadable: the mail may be out, so never retry
+            raise VendorError(VENDOR, 200, "bad send response", retryable=False)
         log.info("email_sent", extra={"vendor": VENDOR})
-        return SentMessage(message_id=str(data["message_id"]), thread_id=data.get("thread_id"))
+        return SentMessage(message_id=message_id,
+                           thread_id=thread_id if isinstance(thread_id, str) else None)  # fmt: skip
 
     def list_messages(self, *, after: datetime | None) -> list[InboxMessage]:
         """Every message in the inbox (both directions), newest first, paged."""
@@ -111,7 +125,9 @@ class AgentMailMailer:
                 raise AuthError(f"agentmail rejected the API key ({resp.status_code})")
             if resp.status_code != 200:
                 raise VendorError(VENDOR, resp.status_code, "list failed", retryable=False)
-            data = resp.json()
+            data = _json(resp)
+            if not isinstance(data, dict):
+                raise VendorError(VENDOR, 200, "bad list response", retryable=False)
             for m in data.get("messages") or []:
                 out.append(InboxMessage(
                     message_id=str(m.get("message_id")), thread_id=m.get("thread_id"),
