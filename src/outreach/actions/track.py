@@ -198,7 +198,8 @@ class Tracker:
                 text = f"{m.subject or ''}\n{m.preview}"
             if looks_bounce and body is not None:
                 dsn = is_dsn_sender(m.sender) or is_dsn_content(body.content_type)
-                in_text = next((mid for mid in by_msg if cites(body.text, mid)), None)
+                full = body.full_text or body.text  # the cited id may sit in a DSN part
+                in_text = next((mid for mid in by_msg if cites(full, mid)), None)
                 cited = thread or _cited(body.references, by_msg) or in_text
                 if dsn and cited:
                     self._bounce(by_msg[cited], m, cited, report)
@@ -208,7 +209,7 @@ class Tracker:
                 own_stop = bool(from_founder) and reply_policy(
                     classify_reply(text), self._cfg) == "stop"  # fmt: skip
                 if thread is None and not own_stop:
-                    raw = f"{m.subject or ''}\n{m.preview}\n{body.text}"
+                    raw = f"{m.subject or ''}\n{m.preview}\n{full}"
                     named = from_founder or _named(raw, by_email)
                     if named is None:
                         report.unmatched += 1

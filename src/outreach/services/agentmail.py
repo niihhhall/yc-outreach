@@ -161,14 +161,18 @@ class AgentMailMailer:
         data = _json(resp)
         if not isinstance(data, dict):
             raise VendorError(VENDOR, 200, "bad message response", retryable=False)
+        # extracted_text drops quoted parts (good for classifying), but a DSN cites our
+        # Message-ID in parts extraction may drop, so the full text is kept for that search
         text = data.get("extracted_text") or data.get("text") or ""
+        full_text = data.get("text") or text
         headers = data.get("headers")
         if not isinstance(headers, dict):
             headers = {}
         content_type = next((str(v) for k, v in headers.items()
                              if str(k).lower() == "content-type"), None)  # fmt: skip
         return InboxMessageBody(text=str(text), content_type=content_type,
-                                references=_references(data))  # fmt: skip
+                                references=_references(data),
+                                full_text=str(full_text))  # fmt: skip
 
 
 def _references(m: Mapping[str, Any]) -> tuple[str, ...]:

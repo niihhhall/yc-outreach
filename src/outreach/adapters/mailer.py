@@ -57,6 +57,9 @@ class InboxMessageBody:
     text: str  # new text of the reply when the vendor extracts it, else the plain body
     content_type: str | None
     references: tuple[str, ...]
+    # whole plain body (DSN parts included): searched for cited message ids, never
+    # classified. Empty = same as `text`.
+    full_text: str = ""
 
 
 @dataclass(frozen=True)

@@ -315,6 +315,17 @@ def test_unsubscribe_from_founder_with_only_unresolved_send(gcfg: GuardrailsConf
     assert tracker(store, gcfg, inbox).report()["company"] == []  # not counted as sent
 
 
+def test_dsn_citation_found_in_full_text_not_extracted(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    dsn = msg("in-9", "Mail Delivery Subsystem <mailer-daemon@example.net>",
+              "Address not found", subject="Delivery Status Notification")  # fmt: skip
+    body = InboxMessageBody(text="Address not found", content_type="text/plain", references=(),
+                            full_text="Address not found\nMessage-ID: <sent-0>\n")  # fmt: skip
+    report = tracker(store, gcfg, FakeInbox([dsn], {"in-9": body})).sync()
+    assert (report.bounces, report.review) == (1, 0)
+    assert store.get_founder(ceo).email_status is EmailStatus.INVALID
+
+
 def test_unsubscribe_late_in_long_reply_suppresses(gcfg: GuardrailsConfig) -> None:
     store, (ceo, _) = setup()
     reply = msg("in-1", "ada0@example.com", "Thanks for the note, a few thoughts",
@@ -478,7 +489,8 @@ def test_agentmail_get_message_reads_body_type_and_references() -> None:
     m = AgentMailMailer("k", "ada@send.example.com",
                         client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
     body = m.get_message("<m1@x>")
-    assert (body.text, body.content_type, body.references) == (
-        "new text", "multipart/report", ("<s1@x>",))  # fmt: skip
+    assert (body.text, body.full_text, body.content_type, body.references) == (
+        "new text", "full body", "multipart/report", ("<s1@x>",))  # fmt: skip
     assert rec.requests[0].url.raw_path.endswith(b"/messages/%3Cm1%40x%3E")
-    assert m.get_message("m2").text == "only"
+    only = m.get_message("m2")
+    assert (only.text, only.full_text) == ("only", "only")
