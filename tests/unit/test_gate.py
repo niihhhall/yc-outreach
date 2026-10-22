@@ -157,6 +157,24 @@ def test_fail_rewrite_once_then_pass() -> None:
     assert store.get_draft(did).body == GOOD
 
 
+def test_rewrite_prompt_includes_founder_copy_values() -> None:
+    llm = FakeLLM({"subject": "Example Co idea", "body": GOOD})
+    g, store, fid, _did = _setup(GOOD + "\n\nI also reached out to Bo.", llm)
+    f = store.get_founder(fid)
+    f.proof, f.gift_url = "Saved 20 hours a week", "https://example.org/ada-gift"
+    store.update_founder(f)
+    c = store.get_company(f.company_id)
+    c.batch = "Winter 2027"
+    store.update_company(c)
+    g.gate_founder(fid)
+    assert len(llm.calls) == 1
+    user = str(llm.calls[0][1][1]["content"])
+    assert "Offer: We run outbound for you" in user
+    assert "Proof: Saved 20 hours a week" in user
+    assert "Gift link: https://example.org/ada-gift" in user
+    assert "Allowed numbers: 15, 2, 1, 4, Winter 2027" in user
+
+
 def test_fail_after_rewrite_goes_to_human_with_notes() -> None:
     llm = FakeLLM({"body": "Hi Ada, great product!"})
     g, store, fid, did = _setup("Hi Ada, nice.", llm)
