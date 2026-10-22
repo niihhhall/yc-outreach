@@ -32,7 +32,7 @@ from outreach.config import GuardrailsConfig
 from outreach.domain.enums import Channel, EmailStatus, RecordKind, Stage
 from outreach.domain.models import Draft, Founder
 from outreach.domain.stages import idempotency_key
-from outreach.errors import OutreachError
+from outreach.errors import NotFoundError, OutreachError
 from outreach.guardrails import (
     EmailCounters,
     build_email_counters,
@@ -106,18 +106,33 @@ class Sender:
         self._lock = lock
         self._now = now
 
-    def _queue(self) -> list[tuple[Draft, Founder]]:
+    def _queue(self) -> tuple[list[tuple[Draft, Founder]], list[Draft]]:
+        """Approved unsent email drafts in pitch order, plus drafts whose founder is gone."""
         drafts = self._store.list_drafts(approved=True, sent=False)
         rows: list[tuple[Draft, Founder]] = []
+        orphans: list[Draft] = []
         for d in drafts:
             if d.channel is not Channel.EMAIL:
                 continue
-            rows.append((d, self._store.get_founder(d.founder_id)))
-        return sorted(rows, key=lambda r: (r[1].company_id, r[1].pitch_rank or 99))
+            try:
+                rows.append((d, self._store.get_founder(d.founder_id)))
+            except NotFoundError:
+                orphans.append(d)
+        rows.sort(key=lambda r: (r[1].company_id, r[1].pitch_rank or 99))
+        return rows, orphans
 
     def _counters(self, now: datetime) -> EmailCounters:
+        """Today's counts. A sent draft whose founder record is gone still counts against
+        the domain cap (company UNKNOWN_COMPANY)."""
         sent = self._store.list_drafts(sent=True, sent_since=now - timedelta(days=1))
-        founders = {d.founder_id: self._store.get_founder(d.founder_id) for d in sent}
+        founders: dict[str, Founder] = {}
+        for d in sent:
+            if d.founder_id in founders:
+                continue
+            try:
+                founders[d.founder_id] = self._store.get_founder(d.founder_id)
+            except NotFoundError:
+                continue
         return build_email_counters(sent, founders, now, self._cfg)
 
     def text_for(self, d: Draft) -> str:
@@ -141,15 +156,19 @@ class Sender:
         sender = self._mailer.sender_address
         domain = sending_domain(sender)
         report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
-        queue = self._queue()
+        queue, orphans = self._queue()
+        for d in orphans:
+            report.blocked[d.id or "?"] = ["founder_not_found"]
         if report.domain_problems and not dry_run:
             for d, _ in queue:
                 report.blocked[d.id or "?"] = ["sending_domain_not_ready"]
             return report
-        now = self._now()
-        counters = self._counters(now)
         for d, founder in queue:
             did = d.id or "?"
+            # Fresh clock and counters for every decision: a run that crosses local midnight
+            # counts against the new day, and caps include everything sent so far.
+            now = self._now()
+            counters = self._counters(now)
             with log_context(founder_id=founder.id, company_id=founder.company_id, stage="send"):
                 suppressed = self._store.is_suppressed(
                     email=founder.email, founder_id=founder.id,
@@ -215,7 +234,7 @@ class Sender:
                     log.error("send_failed_stopping", extra={"error": type(exc).__name__})
                     return report  # stop everything: never risk a duplicate or a loop
                 d.sent_from, d.message_id = sender, msg.message_id  # before sent_at (validator)
-                d.sent_at = self._now()
+                d.sent_at = now  # the decision's clock, so the counters match the caps checked
                 try:
                     self._store.update_draft(d)
                 except OutreachError as exc:
@@ -227,5 +246,4 @@ class Sender:
                 if founder.id:
                     self._store.mark_stage(RecordKind.FOUNDER, founder.id, Stage.SEND)
                 report.sent.append(did)
-                counters = self._counters(now)  # caps include what was just sent
         return report

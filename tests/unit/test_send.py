@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -107,11 +108,17 @@ class FakeLock:
 
 
 def sender(store: InMemoryStore, gcfg: GuardrailsConfig, mailer: Any = None,
-           verifier: Any = ..., dns: Any = GOOD_DNS, lock: Any = None) -> Sender:  # fmt: skip
+           verifier: Any = ..., dns: Any = GOOD_DNS, lock: Any = None,
+           now: Callable[[], datetime] = lambda: NOW) -> Sender:  # fmt: skip
     """verifier defaults to a passing FakeVerifier; pass None to test the no-verifier path."""
     return Sender(store, mailer or FakeMailer(), gcfg, sender_name="Sam Sender",
                   verifier=FakeVerifier() if verifier is ... else verifier, dns=dns,
-                  lock=lock or FakeLock(), now=lambda: NOW)  # fmt: skip
+                  lock=lock or FakeLock(), now=now)  # fmt: skip
+
+
+def with_cap(gcfg: GuardrailsConfig, cap: int) -> GuardrailsConfig:
+    email = gcfg.email.model_copy(update={"max_per_domain_per_day": cap})
+    return gcfg.model_copy(update={"email": email})
 
 
 def test_sends_approved_with_footer_header_and_records(gcfg: GuardrailsConfig) -> None:
@@ -298,6 +305,36 @@ def test_mailer_error_leaves_attempt_and_blocks_resend(gcfg: GuardrailsConfig) -
     assert mailer.sent == []  # the failed request may have reached AgentMail
     assert again.blocked[did] == ["send_attempt_unresolved"]
     assert again.unresolved == [did]
+
+
+def test_counters_recomputed_after_local_midnight(gcfg: GuardrailsConfig) -> None:
+    cfg = with_cap(gcfg, 2)
+    store, ids = setup(cfg, n_founders=4, same_company=False)
+    ticks = iter(datetime(2026, 10, 21, 18, 29, tzinfo=UTC) + timedelta(minutes=2 * i)
+                 for i in range(100))  # 23:59 Asia/Kolkata, then 2 minutes per call  # fmt: skip
+    report = sender(store, cfg, now=lambda: next(ticks)).run()
+    assert len(report.sent) == 3
+    days: Counter[Any] = Counter()
+    for did in report.sent:
+        at = store.get_draft(did).sent_at
+        assert at is not None
+        days[at.astimezone(cfg.tz).date()] += 1
+    assert len(days) == 2  # one send at 23:59, then the new day's cap
+    assert max(days.values()) <= 2
+    (capped,) = set(ids) - set(report.sent)
+    assert report.blocked[capped] == ["domain_cap"]
+
+
+def test_orphaned_sent_draft_does_not_abort(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    store.create_draft(make_draft(id=None, founder_id="recGONE0000000001", sent_at=NOW,
+                                  sent_from=SENDER, message_id="m0"))  # fmt: skip
+    orphan = store.create_draft(make_draft(id=None, founder_id="recGONE0000000002"))
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run()
+    assert report.sent == [did]
+    assert len(mailer.sent) == 1
+    assert report.blocked[orphan.id or ""] == ["founder_not_found"]
 
 
 def test_send_refuses_when_run_lock_held(gcfg: GuardrailsConfig, tmp_path: Path) -> None:
