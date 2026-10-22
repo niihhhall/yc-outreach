@@ -130,12 +130,20 @@ class AgentMailMailer:
             data = _json(resp)
             if not isinstance(data, dict):
                 raise VendorError(VENDOR, 200, "bad list response", retryable=False)
-            for m in data.get("messages") or []:
+            messages = data.get("messages") or []
+            if not isinstance(messages, list):
+                raise VendorError(VENDOR, 200, "bad list response", retryable=False)
+            for m in messages:
+                mid = m.get("message_id") if isinstance(m, dict) else None
+                if not isinstance(mid, str) or not mid.strip():
+                    # same rule as send(): no usable id, no dedupe key, so never processed
+                    log.warning("inbox_message_skipped_bad_id", extra={"vendor": VENDOR})
+                    continue
                 out.append(InboxMessage(
-                    message_id=str(m.get("message_id")), thread_id=m.get("thread_id"),
-                    sender=str(m.get("from") or ""), subject=m.get("subject"),
-                    preview=str(m.get("preview") or ""), in_reply_to=m.get("in_reply_to"),
-                    timestamp=m.get("timestamp"), references=_references(m),
+                    message_id=mid, thread_id=_str(m.get("thread_id")),
+                    sender=str(m.get("from") or ""), subject=_str(m.get("subject")),
+                    preview=str(m.get("preview") or ""), in_reply_to=_str(m.get("in_reply_to")),
+                    timestamp=_str(m.get("timestamp")), references=_references(m),
                 ))  # fmt: skip
             token = data.get("next_page_token")
             if not token:
@@ -173,6 +181,10 @@ class AgentMailMailer:
         return InboxMessageBody(text=str(text), content_type=content_type,
                                 references=_references(data),
                                 full_text=str(full_text))  # fmt: skip
+
+
+def _str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _references(m: Mapping[str, Any]) -> tuple[str, ...]:

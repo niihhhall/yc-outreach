@@ -455,6 +455,20 @@ def test_agentmail_list_messages_pages() -> None:
     assert Channel.EMAIL.value == "email"
 
 
+def test_agentmail_list_skips_messages_without_valid_id(caplog: pytest.LogCaptureFixture) -> None:
+    rows = [{"message_id": None}, {"from": "a@example.com"}, {"message_id": 7},
+            {"message_id": "  "}, "not-a-dict", {"message_id": "m1", "timestamp": 5}]  # fmt: skip
+    rec = Recorder(httpx.Response(200, json={"messages": rows}))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    with caplog.at_level("WARNING"):
+        scan = m.list_messages(after=None)
+    assert [x.message_id for x in scan.messages] == ["m1"]
+    assert scan.messages[0].timestamp is None  # a non-str timestamp is dropped
+    skipped = [r for r in caplog.records if r.getMessage() == "inbox_message_skipped_bad_id"]
+    assert len(skipped) == 5
+
+
 def test_agentmail_page_cap_marks_scan_incomplete() -> None:
     def page(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"messages": [], "next_page_token": "more"})
