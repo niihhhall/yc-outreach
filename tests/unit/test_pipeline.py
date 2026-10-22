@@ -75,6 +75,50 @@ def test_pasted_renamed_slug_duplicate_left_untouched() -> None:
     assert store.list_pasted_companies() == [(rid, YC + "plyxl-old")]
 
 
+class PartialRowsAirtable:
+    """Airtable fake: companies rows with a canonical yc_url and no name (half-filled pasted
+    rows). Answers the yc_url lookup (honouring RECORD_ID()!= exclusion) and the pasted list."""
+
+    def __init__(self, rows: dict[str, str]) -> None:
+        self.rows = rows  # record id -> yc_url
+        self.writes: list[httpx.Request] = []
+
+    def __call__(self, r: httpx.Request) -> httpx.Response:
+        if r.method != "GET":
+            self.writes.append(r)
+            return httpx.Response(500)
+        formula = r.url.params.get("filterByFormula") or ""
+        out = []
+        for rid, url in self.rows.items():
+            pasted_list = formula.startswith("AND({stage}=''")
+            lookup = f"{{yc_url}}='{url}'" in formula and f"RECORD_ID()!='{rid}'" not in formula
+            if pasted_list or lookup:
+                out.append({"id": rid, "fields": {"yc_url": url}})
+        return httpx.Response(200, json={"records": out})
+
+
+def test_partial_airtable_row_is_a_match_not_absent() -> None:
+    # A matching row that fails Company validation (no name) must never read as "absent".
+    fake = PartialRowsAirtable({"recPARTIAL0000001": YC + "plyxl"})
+    store = AirtableStore("patTEST", "appBASE0000000001",
+                          client=httpx.Client(transport=httpx.MockTransport(fake)),
+                          limiter=RateLimiter(rate=1e9), sleep=lambda _s: None)  # fmt: skip
+    found = store.find_company_by_yc_url(YC + "plyxl")
+    assert found is not None
+    assert (found.id, found.yc_url, found.stage) == ("recPARTIAL0000001", YC + "plyxl", None)
+    # file path: intake.run must report a duplicate, never create a second row
+    report = Intake(store, FakeDirectory(PLYXL), FakePages(EXAMPLE)).run([YC + "plyxl"])
+    assert report.duplicates == [YC + "plyxl"]
+    assert report.created == []
+    # pasted path: two half-filled rows of one company, each sees the other as a duplicate
+    fake.rows["recPASTED00000001"] = YC + "plyxl"
+    pasted = Intake(store, FakeDirectory(PLYXL), FakePages(EXAMPLE)).adopt_pasted()
+    assert sorted(pasted.duplicates) == [f"recPARTIAL0000001: {YC}plyxl",
+                                         f"recPASTED00000001: {YC}plyxl"]  # fmt: skip
+    assert pasted.created == []
+    assert fake.writes == []  # no POST (create) and no PATCH (adopt)
+
+
 def test_run_chains_stages_and_rerun_continues() -> None:
     store = InMemoryStore()
     store.paste_company(YC + "example-co")

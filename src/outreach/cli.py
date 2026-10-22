@@ -22,7 +22,13 @@ from outreach.adapters.email import Verifier
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
 from outreach.domain.enums import Confidence, EmailStatus, GateResult, Stage, SuppressionReason
-from outreach.domain.models import Suppression, identity_hashes, suppression_for
+from outreach.domain.models import (
+    Draft,
+    Suppression,
+    identity_hashes,
+    matches_suppression,
+    suppression_for,
+)
 from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
 from outreach.guardrails import find_placeholders
@@ -491,16 +497,21 @@ def company_status(store: Store) -> list[dict[str, Any]]:
     """One row per company: stage, founders, sendable emails, drafts by gate result, approved,
     sent, and waiting_pass / waiting_human (not approved, not sent: what notify asks about)."""
     rows = []
+    # Bounded reads: suppressions and drafts once each, founders once per company.
+    suppressions = store.list_suppressions()
+    drafts_by_founder: dict[str, list[Draft]] = {}
+    for d in store.list_drafts():
+        drafts_by_founder.setdefault(d.founder_id, []).append(d)
     for c in store.list_companies():
         if c.id is None:
             continue
         founders = store.list_founders(c.id)
-        drafts = [d for f in founders if f.id for d in store.list_drafts(founder_id=f.id)]
+        drafts = [d for f in founders if f.id for d in drafts_by_founder.get(f.id, [])]
         sendable = sum(
             1 for f in founders
             if f.email and f.confidence and f.confidence is not Confidence.LOW
             and f.email_status is not EmailStatus.INVALID
-            and not store.is_suppressed(email=f.email, founder_id=f.id,
+            and not matches_suppression(suppressions, email=f.email, founder_id=f.id,
                                         linkedin_url=f.linkedin_url, x_handle=f.x_handle)
         )  # fmt: skip
         waiting = [d for d in drafts if not d.approved and d.sent_at is None]
@@ -535,16 +546,17 @@ def status(config_dir: ConfigDirOpt = None) -> None:
 
 def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
     """Seam for tests. A real send needs the verifier; a dry run only warns without it."""
+    verifier: Verifier | None
     try:
-        verifier: Verifier | None = factory.build_verifier(cfg, env)[0]
+        verifier, warnings = factory.build_verifier(cfg, env)
     except ConfigError:
         if not dry_run:
             raise
-        verifier = None
+        verifier, warnings = None, []
     return Sender(
         get_store(cfg, env), factory.build_mailer(env), cfg.guardrails,
         sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
-        lock=factory.build_run_lock(),
+        lock=factory.build_run_lock(), warnings=warnings,
     )  # fmt: skip
 
 

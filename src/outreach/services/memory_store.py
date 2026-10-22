@@ -15,7 +15,7 @@ from outreach.domain.models import (
     Founder,
     Record,
     Suppression,
-    identity_hashes,
+    matches_suppression,
 )
 from outreach.domain.stages import check_stage_kind, is_done
 from outreach.errors import NotFoundError
@@ -87,7 +87,8 @@ class InMemoryStore:
         for c in self._companies.values():
             if c.yc_url == yc_url and c.id != exclude_id:
                 return c.model_copy(deep=True)
-        # Pasted rows are real records on Airtable too, so they match by their raw url.
+        # Pasted rows are real records on Airtable too, so they match by their raw url. Like
+        # AirtableStore, a half-filled row (no name) is a partial match, never "absent".
         for rid, (raw, name) in self._pasted.items():
             if raw == yc_url and rid != exclude_id:
                 slug = yc_url.rsplit("/", 1)[-1]
@@ -171,14 +172,13 @@ class InMemoryStore:
         linkedin_url: str | None = None,
         x_handle: str | None = None,
     ) -> bool:
-        hashes = identity_hashes(email=email, linkedin_url=linkedin_url, x_handle=x_handle)
-        for s in self._suppressions.values():
-            if founder_id and s.founder_id == founder_id:
-                return True
-            for key, value in hashes.items():
-                if getattr(s, key) == value:
-                    return True
-        return False
+        return matches_suppression(
+            self._suppressions.values(), email=email, founder_id=founder_id,
+            linkedin_url=linkedin_url, x_handle=x_handle,
+        )  # fmt: skip
+
+    def list_suppressions(self) -> list[Suppression]:
+        return [s.model_copy(deep=True) for s in self._suppressions.values()]
 
     # ---- pasted rows (operator typed only a URL) ----
     def paste_company(self, raw_yc_url: str, *, name: str | None = None) -> str:

@@ -9,6 +9,7 @@ import logging
 import random
 import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -238,6 +239,40 @@ def test_file_state_store_roundtrip(tmp_path: Path) -> None:
     for bad in ("../x", "Inbox", "", "a" * 65):
         with pytest.raises(ValueError, match="bad state key"):
             state.put(bad, "x")
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+
+def test_file_state_store_concurrent_writers_do_not_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from outreach.errors import StateError
+    from outreach.services import statefile
+
+    state = statefile.FileStateStore(tmp_path / "state")
+    real_replace = os.replace
+    nested: list[str] = []
+
+    def interleaved(src: Any, dst: Any) -> None:
+        # Writer B runs its whole put() between writer A's temp write and A's replace.
+        if not nested:
+            nested.append("b")
+            state.put("inbox_cursor", '{"writer": "b"}')
+        real_replace(src, dst)
+
+    monkeypatch.setattr(statefile.os, "replace", interleaved)
+    state.put("inbox_cursor", '{"writer": "a"}')  # must not raise or write B's bytes as A's
+    assert state.get("inbox_cursor") == '{"writer": "a"}'  # last replace wins, whole file
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+    def broken(src: Any, dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(statefile.os, "replace", broken)
+    with pytest.raises(StateError):
+        state.put("inbox_cursor", '{"writer": "c"}')
+    assert state.get("inbox_cursor") == '{"writer": "a"}'
     assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
 
 

@@ -33,7 +33,7 @@ before the claim, and the lock is non-blocking, so sharing it would make sync-re
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
@@ -118,7 +118,9 @@ class Sender:
         dns: DnsResolver | None,
         lock: RunLock,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        warnings: Sequence[str] = (),
     ) -> None:
+        self._setup_warnings = list(warnings)  # e.g. verifier setup notes, shown in each report
         self._store = store
         self._mailer = mailer
         self._cfg = cfg
@@ -180,7 +182,7 @@ class Sender:
             return self._run(dry_run=False)
 
     def _run(self, *, dry_run: bool) -> SendReport:
-        report = SendReport()
+        report = SendReport(warnings=list(self._setup_warnings))
         if dry_run and self._verifier is None:
             report.warnings.append("no_verifier: a real send will block")
         sender = self._mailer.sender_address
@@ -208,7 +210,11 @@ class Sender:
             now = self._now()
             if day is None or local_day(now, self._cfg) != day.day:
                 day = self._load_day(now, founders)
-                day.rows.extend(previewed)  # previews are never stored: re-add them
+                # previews are never stored: re-add only those of this new local day
+                today = day.day
+                day.rows.extend(
+                    p for p in previewed if p.sent_at and local_day(p.sent_at, self._cfg) == today
+                )
             counters = build_email_counters(day.rows, founders, now, self._cfg)
             with log_context(founder_id=founder.id, company_id=founder.company_id, stage="send"):
                 suppressed = self._store.is_suppressed(

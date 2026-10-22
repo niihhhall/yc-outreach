@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterable
 from typing import Any, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -173,6 +174,24 @@ def identity_hashes(
             with contextlib.suppress(ValueError):
                 out[key] = identity_sha256(normalize(value))
     return out
+
+
+def matches_suppression(
+    suppressions: Iterable[Suppression],
+    *,
+    email: str | None,
+    founder_id: str | None,
+    linkedin_url: str | None = None,
+    x_handle: str | None = None,
+) -> bool:
+    """Same rule as Store.is_suppressed, over suppressions already read (batch checks)."""
+    hashes = identity_hashes(email=email, linkedin_url=linkedin_url, x_handle=x_handle)
+    for s in suppressions:
+        if founder_id and s.founder_id == founder_id:
+            return True
+        if any(getattr(s, key) == value for key, value in hashes.items()):
+            return True
+    return False
 
 
 def suppression_for(founder: Founder, reason: SuppressionReason, at: AwareDatetime) -> Suppression:

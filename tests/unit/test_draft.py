@@ -169,6 +169,44 @@ def test_earlier_contacts_only_founders_actually_emailed() -> None:
     assert "Earlier contacts at this company: Ada" in bo_prompt()
 
 
+class CountingDraftsStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.list_drafts_calls = 0
+
+    def list_drafts(self, **kw: Any) -> Any:
+        self.list_drafts_calls += 1
+        return super().list_drafts(**kw)
+
+
+def test_draft_reads_drafts_once_not_per_teammate() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2027, 3, 10, 12, tzinfo=UTC)
+    _, base, (ada, _bo), llm = _setup()
+    store = CountingDraftsStore()
+    company = store.create_company(base.get_company(base.get_founder(ada).company_id))
+    assert company.id is not None
+    names = ["Ada Example", "Bo Example", "Cy Example", "Di Example", "Ed Example"]
+    ids = []
+    for rank, name in enumerate(names, start=1):
+        f = store.create_founder(make_founder(id=None, company_id=company.id, name=name,
+                                              title="Founder/CEO", pitch_rank=rank,
+                                              stage=Stage.VERIFY))  # fmt: skip
+        assert f.id is not None
+        ids.append(f.id)
+    for fid in ids[:3]:  # Ada, Bo, Cy were emailed this week, Di was not
+        store.create_draft(make_draft(id=None, founder_id=fid, sent_from="sam@example.net",
+                                      sent_at=now - timedelta(days=1)))  # fmt: skip
+    d = Drafter(store, llm, COPY, PLAY, now=lambda: now)
+    store.list_drafts_calls = 0
+    assert d.draft_founder(ids[4]).ok
+    prompt = str(llm.calls[-1][1][1]["content"])
+    assert "Earlier contacts at this company: Ada, Bo, Cy" in prompt
+    assert len(store.list_drafts(founder_id=ids[4])) == 4  # every channel drafted once
+    assert store.list_drafts_calls <= 3  # 1 teammates' sends + 1 own drafts (+ the check)
+
+
 def test_redraft_updates_in_place_and_skips_by_default() -> None:
     d, store, (ada, _), _llm = _setup()
     cid = store.get_founder(ada).company_id

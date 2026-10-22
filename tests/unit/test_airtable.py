@@ -247,6 +247,21 @@ def test_suppression_query() -> None:
     assert store_with(Recorder()).is_suppressed(email="bad", founder_id="nope") is False
 
 
+def test_list_suppressions_reads_every_page() -> None:
+    at = "2026-10-21T08:00:00.000Z"
+    e = identity_sha256("ada@example.com")
+    first = {"email_sha256": e, "reason": "unsubscribe", "at": at}
+    second = {"founder_id": "recFOUNDER0000001", "reason": "manual", "at": at}
+    page1 = ok({"records": [{"id": "recSUPP0000000001", "fields": first}], "offset": "itrNEXT"})
+    page2 = ok({"records": [{"id": "recSUPP0000000002", "fields": second}]})
+    rec = Recorder(page1, page2)
+    out = store_with(rec).list_suppressions()
+    assert [s.id for s in out] == ["recSUPP0000000001", "recSUPP0000000002"]
+    assert rec.param("filterByFormula", 0) is None
+    assert rec.param("offset", 1) == "itrNEXT"
+    assert str(rec.requests[0].url).startswith(f"{ROOT}/suppressions")
+
+
 def test_add_suppression_key() -> None:
     s = suppression_for(make_founder(), SuppressionReason.UNSUBSCRIBE, AT)
     fields = to_fields(s, for_update=False)

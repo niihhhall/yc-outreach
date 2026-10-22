@@ -1,4 +1,5 @@
-"""File state store: `.state/<key>.json` (git-ignored), written via a temp file + os.replace.
+"""File state store: `.state/<key>.json` (git-ignored), written via a unique temp file per
+write + os.replace.
 
 A crash leaves the old file or the new one, never a torn one. Read or write failures raise
 StateError.
@@ -6,8 +7,10 @@ StateError.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Final
 
@@ -35,11 +38,20 @@ class FileStateStore:
             raise StateError(f"could not read {path}: {type(exc).__name__}") from exc
 
     def put(self, key: str, value: str) -> None:
+        """Each write gets its own temp file in the same directory, so concurrent writers
+        never share (and clobber) one temp name; the last os.replace wins, whole file."""
         path = self._path(key)
-        tmp = path.with_name(f"{path.name}.tmp")
+        tmp: str | None = None
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(value, encoding="utf-8")
+            fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{key}.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(value)
             os.replace(tmp, path)
+            tmp = None
         except OSError as exc:
             raise StateError(f"could not write {path}: {type(exc).__name__}") from exc
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)

@@ -517,6 +517,33 @@ def test_counters_built_once_per_local_day(gcfg: GuardrailsConfig) -> None:
     assert store.calls["get_founder"] <= 12
 
 
+def test_dry_run_carries_only_current_day_previews(
+    gcfg: GuardrailsConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import outreach.actions.send as send_mod
+
+    cfg = with_cap(gcfg, 2)
+    store, ids = setup(cfg, n_founders=6, same_company=False)
+    seen: list[tuple[Any, list[Any]]] = []
+    real = send_mod.build_email_counters
+
+    def spy(rows: Any, founders: Any, now: datetime, c: GuardrailsConfig) -> Any:
+        rows = list(rows)
+        seen.append((now.astimezone(c.tz).date(), rows))
+        return real(rows, founders, now, c)
+
+    monkeypatch.setattr(send_mod, "build_email_counters", spy)
+    ticks = iter(datetime(2026, 10, 21, 18, 25, tzinfo=UTC) + timedelta(minutes=2 * i)
+                 for i in range(100))  # 23:55 Asia/Kolkata, then 2 minutes per call  # fmt: skip
+    report = sender(store, cfg, now=lambda: next(ticks)).run(dry_run=True)
+    assert len(report.previewed) == 4  # 2 on each local day: caps hold across midnight
+    days = {day for day, _ in seen}
+    assert len(days) == 2
+    for day, rows in seen:  # only previews of the decision's own local day are carried
+        assert all(r.sent_at.astimezone(cfg.tz).date() == day for r in rows), day
+    assert all(store.get_draft(i).sent_at is None for i in ids)  # a dry run writes nothing
+
+
 # ---------- AgentMail + DNS clients ----------
 
 

@@ -144,6 +144,16 @@ def from_record[M: Record](model: type[M], rec: dict[str, Any]) -> M:
     return model.model_validate(data)
 
 
+def _partial_company(rec: dict[str, Any], yc_url: str) -> Company:
+    """A matching row that fails validation, as a minimal Company (stage None, like a pasted
+    row): enough for duplicate checks. Only its record id, name (or the slug) and url."""
+    fields = rec.get("fields")
+    name = fields.get("name") if isinstance(fields, dict) else None
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 200:
+        name = yc_url.rsplit("/", 1)[-1]
+    return Company(id=str(rec.get("id")), name=name.strip(), yc_url=yc_url, stage=None)
+
+
 class AirtableStore:
     def __init__(
         self,
@@ -287,13 +297,17 @@ class AirtableStore:
         formula = f"{{yc_url}}={q(yc_url)}"
         if exclude_id is not None:
             formula = f"AND({formula},RECORD_ID()!={q(check_record_id(exclude_id))})"
+        partial: Company | None = None
         for rec in self._list("companies", formula):
             try:
                 return from_record(Company, rec)
             except ValidationError:
-                # A half-filled pasted row (no name yet) must not kill the run.
-                log.warning("airtable_row_skipped", extra={"record_id": rec.get("id")})
-        return None
+                # A half-filled row (e.g. pasted with no name yet) still matches: it must never
+                # read as absent, or intake would create a duplicate company.
+                log.warning("airtable_row_partial_match", extra={"record_id": rec.get("id")})
+                if partial is None:
+                    partial = _partial_company(rec, yc_url)
+        return partial
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:
         formula = f"{{stage}}={q(stage.value)}" if stage else None
@@ -422,6 +436,10 @@ class AirtableStore:
             params={"filterByFormula": formula, "maxRecords": "1", "pageSize": "1"},
         )
         return bool(body.get("records"))
+
+    def list_suppressions(self) -> list[Suppression]:
+        """Every suppression, all pages (100 per request). Hashes and founder ids only."""
+        return self._parse_rows(Suppression, self._list("suppressions", None))
 
     # ---------- pasted rows ----------
     def list_pasted_companies(self) -> list[tuple[str, str]]:

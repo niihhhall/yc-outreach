@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -214,6 +216,23 @@ def test_get_sender_requires_verifier_for_real_send(
     assert isinstance(cli.get_sender(cfg, env, dry_run=True), Sender)
 
 
+def test_send_prints_verifier_warnings(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.services import factory
+    from tests.unit.test_send import GOOD_DNS, FakeLock, FakeMailer, FakeVerifier
+
+    warn = "MV_WEBHOOK_URL not set: Reoon 'unknown' results stay unknown"
+    monkeypatch.setattr(factory, "build_verifier", lambda *_: (FakeVerifier(), [warn]))
+    monkeypatch.setattr(factory, "build_mailer", lambda *_: FakeMailer())
+    monkeypatch.setattr(factory, "build_dns", lambda: GOOD_DNS)
+    monkeypatch.setattr(factory, "build_run_lock", FakeLock)
+    for args in (["--dry-run"], []):
+        result = runner.invoke(cli.app, ["send", "--approved", *args, *CFG])
+        assert result.exit_code == 0, result.output
+        assert f"warning: {warn}" in result.output
+
+
 def test_status_excludes_invalid_and_suppressed(mem_store: InMemoryStore) -> None:
     from outreach.domain import EmailStatus, suppression_for
 
@@ -229,6 +248,49 @@ def test_status_excludes_invalid_and_suppressed(mem_store: InMemoryStore) -> Non
     mem_store.add_suppression(suppression_for(cy, SuppressionReason.UNSUBSCRIBE, NOW))
     (row,) = cli.company_status(mem_store)
     assert (row["founders"], row["emails"]) == (3, 1)
+
+
+class CountingStore(InMemoryStore):
+    """Counts every store call, so status / notify stay bounded (no per-founder reads)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: Counter[str] = Counter()
+
+    def __getattribute__(self, name: str) -> Any:
+        attr = super().__getattribute__(name)
+        if callable(attr) and not name.startswith("_") and name != "calls":
+            super().__getattribute__("calls")[name] += 1
+        return attr
+
+
+def test_status_store_calls_are_bounded() -> None:
+    from outreach.domain import GateResult, suppression_for
+    from tests.conftest import make_draft
+
+    store = CountingStore()
+    for i in range(3):
+        url = f"https://www.ycombinator.com/companies/c{i}"
+        c = store.create_company(make_company(name=f"Co {i}", yc_url=url))
+        assert c.id is not None
+        for j in range(3):
+            f = store.create_founder(make_founder(id=None, company_id=c.id,
+                                                  email=f"f{i}{j}@example.com",
+                                                  linkedin_url=None, x_handle=None))  # fmt: skip
+            assert f.id is not None
+            store.create_draft(make_draft(id=None, founder_id=f.id, gate_result=GateResult.PASS,
+                                          approved=False))  # fmt: skip
+            if (i, j) == (0, 0):
+                store.add_suppression(suppression_for(f, SuppressionReason.UNSUBSCRIBE, NOW))
+    store.calls.clear()
+    rows = cli.company_status(store)
+    assert [r["emails"] for r in rows] == [2, 3, 3]  # the suppressed founder is not sendable
+    assert [r["waiting_pass"] for r in rows] == [3, 3, 3]
+    assert store.calls["is_suppressed"] == 0  # one batch read, checked in memory
+    assert store.calls["list_suppressions"] == 1
+    assert store.calls["list_drafts"] == 1
+    assert store.calls["list_founders"] <= 3  # one per company, never one per founder
+    assert sum(store.calls.values()) <= 6
 
 
 def test_notify_counts_only_waiting_drafts(
