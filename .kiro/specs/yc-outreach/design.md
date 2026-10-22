@@ -9,11 +9,11 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 |---|---|---|
 | LLM | Fireworks direct (P2: Cloudflare AI Gateway) | `llm.fallback_model` (GLM) on outage / model not found |
 | CompanyDirectory | yc-oss daily JSON (cached) | YC page |
-| CompanyPageReader | public YC page `data-page` JSON | — |
+| CompanyPageReader | public YC page `data-page` JSON |: |
 | Researcher | Tavily extract/search | Exa fetch |
 | EmailFinder | pattern + GetProspect (manual CSV) | Exa agent_run |
 | Verifier | Reoon | MillionVerifier (Activepieces webhook) |
-| Mailer | AgentMail | — |
+| Mailer | AgentMail |: |
 | Store | Airtable | Postgres (later) |
 | Notifier | Slack | stdout |
 | Gate (P2) | Jev | human queue |
@@ -29,7 +29,7 @@ Five tables, created by hand; field names are exact (snake_case). `id` = Airtabl
 
 ## Compliance
 - Every email = footer-free `drafts.body` + footer from `guardrails.yaml` `compliance` (unsubscribe line + sender postal address), built by `compose_email_body`; the mailer sends exactly that and sets `List-Unsubscribe: <mailto:sender?subject=unsubscribe>` (CAN-SPAM). `can_send_email` blocks a missing or placeholder footer.
-- Suppressions apply to every channel (email, LinkedIn, X) and are checked before any contact. They store pseudonymized identifiers (unsalted sha256 of the normalized email / LinkedIn URL / X handle) — still personal data, minimized — retained indefinitely to honour opt-out. P1 writer: `outreach suppress`; P2: reply-triage.
+- Suppressions apply to every channel (email, LinkedIn, X) and are checked before any contact. They store pseudonymized identifiers (unsalted sha256 of the normalized email / LinkedIn URL / X handle): still personal data, minimized: retained indefinitely to honour opt-out. P1 writer: `outreach suppress`; P2: reply-triage.
 - `data.retention_days` (default 90): founder personal data older than this is deleted; suppressions are exempt. Enforcement job comes later.
 
 ## Phase 2 workflows (Temporal)

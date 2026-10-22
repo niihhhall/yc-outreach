@@ -21,6 +21,7 @@ from outreach.adapters.store import Store
 from outreach.domain.enums import FactKind, ModelRole, RecordKind, Stage
 from outreach.domain.models import Company, Fact, StageResult
 from outreach.domain.pitch import pitch_order
+from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
 log = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ def _facts_block(facts: list[Fact]) -> str:
 
 
 def _clean(line: BriefLine, ids: set[str], *, allow_none_found: bool = False) -> BriefLine:
-    text = " ".join(line.text.split())
+    text = sanitize_dashes(" ".join(line.text.split()))
     if text.lower() in (UNKNOWN, NONE_FOUND):
         return BriefLine(text=text.lower(), fact_ids=[])
     cited = [i for i in dict.fromkeys(line.fact_ids) if i in ids]
@@ -88,7 +89,7 @@ def finalize(draft: BriefDraft, company: Company) -> tuple[str, dict[str, BriefL
         product = next((f for f in company.facts if f.kind is FactKind.PRODUCT), None)
         if product is not None:
             lines["hook"] = BriefLine(text=product.text, fact_ids=[product.id])
-    summary = " ".join(draft.summary.text.split())
+    summary = sanitize_dashes(" ".join(draft.summary.text.split()))
     if not _clean(draft.summary, ids).fact_ids or not summary.startswith(company.name):
         summary = ""
     words = summary.split()

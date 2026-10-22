@@ -10,14 +10,17 @@ from typing import Annotated, NoReturn
 import typer
 
 from outreach.actions.brief import BriefAndPlan
+from outreach.actions.draft import Drafter, copy_values
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.domain.enums import SuppressionReason
+from outreach.domain.enums import Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes, suppression_for
+from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
+from outreach.guardrails import find_placeholders
 from outreach.log import setup_logging
 from outreach.services import factory
 
@@ -292,6 +295,82 @@ def brief(
     print(f"brief: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
+
+
+def get_drafter(cfg: AppConfig, env: EnvSettings) -> Drafter:
+    """Seam for tests."""
+    return Drafter(get_store(cfg, env), factory.build_llm(cfg, env), cfg.settings.copy_)
+
+
+@app.command()
+def draft(
+    company_id: Annotated[
+        list[str],
+        typer.Option("--company-id", help="Company record id(s) to draft for (required)."),
+    ],
+    redraft: Annotated[
+        bool, typer.Option("--redraft", help="Re-write drafts for founders already drafted.")
+    ] = False,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage draft: email, LinkedIn note/DM and X DM per founder (nothing is sent)."""
+    cfg, env = _load(config_dir)
+    try:
+        drafter = get_drafter(cfg, env)
+    except OutreachError as exc:
+        _fail(f"draft failed: {type(exc).__name__}: {exc}", 1)
+    store = drafter.store
+    if redraft:
+        for cid in company_id:
+            for f in store.list_founders(cid):
+                if f.stage in (Stage.DRAFT, Stage.GATE):
+                    f.stage = Stage.VERIFY
+                    store.update_founder(f)
+    results = drafter.run(company_id)
+    failed = 0
+    for fid, res in results.items():
+        if not res.ok:
+            failed += 1
+            print(f"{'failed':<10} {fid}  {res.error}")
+        elif res.data.get("skipped"):
+            print(f"{'skipped':<10} {fid}  already drafted (use --redraft)")
+        else:
+            print(f"{'done':<10} {fid}  {', '.join(res.data['channels']) or 'no channels'}")
+    for cid in company_id:
+        path = write_review(store, cid, cfg)
+        print(f"review file: {path}")
+    placeholders = [k for k, v in copy_values(cfg.settings.copy_).items() if "{{" in v]
+    if placeholders:
+        print(f"note: settings.copy {', '.join(placeholders)} not filled; drafts keep "
+              "{{placeholders}} and cannot be sent until you fill them and --redraft")  # fmt: skip
+    print(f"draft: {len(results) - failed} ok, {failed} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+def write_review(store: Store, company_id: str, cfg: AppConfig) -> Path:
+    """Local review file (exports/ is git-ignored: it holds founder names)."""
+    company = store.get_company(company_id)
+    founders = sorted(store.list_founders(company_id), key=lambda f: f.pitch_rank or 99)
+    slug = company.yc_url.rsplit("/", 1)[-1]
+    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary}", "", "## Brief", "",
+             company.brief or "(none)", ""]  # fmt: skip
+    for f in founders:
+        lines += [f"## {f.pitch_rank}. {f.name} ({f.title}), email confidence: "
+                  f"{f.confidence.value if f.confidence else 'none'}", ""]  # fmt: skip
+        for d in sorted(store.list_drafts(founder_id=f.id or ""), key=lambda d: d.channel.value):
+            words = word_count(d.body)
+            flags = ", ".join(find_placeholders(d.body + (d.subject or ""))) or "none"
+            lines += [f"### {d.channel.value} ({words} words, {len(d.body)} chars, "
+                      f"placeholders: {flags})", ""]  # fmt: skip
+            if d.subject:
+                lines.append(f"Subject: {d.subject}")
+                lines.append("")
+            lines += [d.body, ""]
+    out = Path("exports") / f"{slug}-drafts.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
 
 
 @app.command()

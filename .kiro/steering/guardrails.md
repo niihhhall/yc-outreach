@@ -6,7 +6,7 @@ inclusion: always
 - No send without `approved = true` on the draft AND a passing guardrail check.
 - Email: max 20 per sending domain per day; warmed custom domain only; never `@agentmail.to`.
 - LinkedIn: max 15 invites/day; DM only after accept. X: max 10 DMs/day.
-- Social actions: random 3–10 min gaps; operator's daytime only (Asia/Kolkata).
+- Social actions: random 3-10 min gaps; operator's daytime only (Asia/Kolkata).
 - Checkpoint (CAPTCHA, login prompt, unusual-activity page) → stop ALL social tasks, alert Slack, never retry.
 - Reply "not interested" or "unsubscribe" → stop all contact with that founder forever.
 - Social plugin: `SOCIAL_ENABLED=false` by default. Operator logs in by hand; code never handles passwords.
