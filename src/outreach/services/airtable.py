@@ -10,6 +10,7 @@ Notes on Airtable behaviour this code relies on:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -20,6 +21,7 @@ from typing import Any, Final, TypeVar
 from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel
 
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import (
@@ -86,7 +88,13 @@ def _to_airtable(value: Any) -> Any:
         return value.value
     if isinstance(value, datetime):
         return _iso(value)
+    if isinstance(value, list) and all(isinstance(v, BaseModel) for v in value):
+        # Structured lists (e.g. Company.facts) live as JSON in a long-text field.
+        return json.dumps([v.model_dump(mode="json") for v in value], ensure_ascii=False)
     return value
+
+
+_JSON_FIELDS: Final[dict[type[Record], frozenset[str]]] = {Company: frozenset({"facts"})}
 
 
 def _primary_key(rec: Record) -> str | None:
@@ -108,7 +116,7 @@ def to_fields(rec: Record, *, for_update: bool) -> dict[str, Any]:
         if name == "id":
             continue
         value = getattr(rec, name)
-        if value is None and not for_update:
+        if (value is None or value == []) and not for_update:
             continue
         fields[renames.get(name, name)] = _to_airtable(value)
     link = _LINKS.get(model)
@@ -130,6 +138,8 @@ def from_record[M: Record](model: type[M], rec: dict[str, Any]) -> M:
     for at_name, value in raw.items():
         name = renames.get(at_name, at_name)
         if name in model.model_fields and name != "id":
+            if name in _JSON_FIELDS.get(model, frozenset()) and isinstance(value, str):
+                value = json.loads(value) if value.strip() else []
             data[name] = value
     return model.model_validate(data)
 

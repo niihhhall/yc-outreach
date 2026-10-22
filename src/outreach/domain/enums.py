@@ -81,6 +81,16 @@ class RecordKind(StrEnum):
     FOUNDER = "founder"
 
 
+class FactKind(StrEnum):
+    PRODUCT = "product"
+    ICP = "icp"
+    GTM = "gtm"
+    PRICING = "pricing"
+    STAGE = "stage"  # batch, team size, founding year
+    SIGNAL = "signal"  # hiring, launch, funding, news
+    OTHER = "other"
+
+
 class SocialAction(StrEnum):
     LI_INVITE = "li_invite"
     LI_DM = "li_dm"

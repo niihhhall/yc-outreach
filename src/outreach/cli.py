@@ -10,6 +10,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from outreach.actions.intake import Intake
+from outreach.actions.research import Research
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
 from outreach.domain.enums import SuppressionReason
@@ -121,6 +122,66 @@ def intake(
         f"{len(report.errors)} errors"
     )
     if not report.ok:
+        raise typer.Exit(1)
+
+
+def get_research(cfg: AppConfig, env: EnvSettings) -> tuple[Research, list[str]]:
+    """Seam for tests. Website facts are optional: missing keys only skip them."""
+    warnings: list[str] = []
+    researcher = llm = None
+    try:
+        researcher = factory.build_researcher(cfg, env)
+        llm = factory.build_llm(cfg, env)
+    except ConfigError as exc:
+        warnings.append(f"website facts disabled: {exc}")
+        researcher = llm = None
+    research = Research(
+        get_store(cfg, env),
+        factory.build_directory(cfg),
+        factory.build_page_reader(cfg),
+        researcher,
+        llm,
+    )
+    return research, warnings
+
+
+@app.command()
+def research(
+    company_id: Annotated[
+        list[str] | None,
+        typer.Option("--company-id", help="Only these company record ids (repeatable)."),
+    ] = None,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage research: founders from the YC page + up to 8 sourced facts per company."""
+    cfg, env = _load(config_dir)
+    try:
+        runner, warnings = get_research(cfg, env)
+    except OutreachError as exc:
+        _fail(f"research failed: {type(exc).__name__}: {exc}", 1)
+    for w in warnings:
+        print(f"warning: {w}")
+    results = runner.run(company_id or None)
+    if not results:
+        print("research: nothing to do (no companies at stage intake)")
+        return
+    failed = 0
+    for cid, res in results.items():
+        if not res.ok:
+            failed += 1
+            print(f"{'failed':<10} {cid}  {res.error}")
+        elif res.data.get("skipped"):
+            print(f"{'skipped':<10} {cid}  already researched")
+        else:
+            d = res.data
+            notes = "; ".join(d.get("notes") or [])
+            print(
+                f"{'done':<10} {cid}  founders +{d['founders_created']} "
+                f"(existing {d['founders_existing']}, suppressed {d['founders_suppressed']})"
+                f"  facts {d['facts']}" + (f"  [{notes}]" if notes else "")
+            )
+    print(f"research: {len(results) - failed} ok, {failed} failed")
+    if failed:
         raise typer.Exit(1)
 
 

@@ -111,6 +111,29 @@ def test_intake_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert missing.exit_code == 2
 
 
+def test_research_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.research import Research
+    from outreach.domain import Company, Stage
+    from tests.unit.test_intake import EXAMPLE, FakeDirectory, FakePages
+
+    store = InMemoryStore()
+    c = store.create_company(Company(name="Example Co", yc_url=EXAMPLE.yc_url, stage=Stage.INTAKE))
+
+    def fake(_cfg: AppConfig, _env: EnvSettings) -> tuple[Research, list[str]]:
+        r = Research(store, FakeDirectory(), FakePages(EXAMPLE), None, None)
+        return r, ["website facts disabled: TAVILY_API_KEY missing"]
+
+    monkeypatch.setattr(cli, "get_research", fake)
+    result = runner.invoke(cli.app, ["research", *CFG])
+    assert result.exit_code == 0, result.output
+    assert f"done       {c.id}  founders +4" in result.output
+    assert "warning: website facts disabled" in result.output
+    again = runner.invoke(cli.app, ["research", "--company-id", str(c.id), *CFG])
+    assert "already researched" in again.output
+    empty = runner.invoke(cli.app, ["research", *CFG])
+    assert "nothing to do" in empty.output
+
+
 def test_suppress_validation(mem_store: InMemoryStore) -> None:
     assert runner.invoke(cli.app, ["suppress", "--reason", "manual", *CFG]).exit_code == 2
     bad = runner.invoke(

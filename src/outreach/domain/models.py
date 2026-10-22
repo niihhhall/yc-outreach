@@ -13,6 +13,7 @@ from outreach.domain.enums import (
     EmailSource,
     EmailStatus,
     EventType,
+    FactKind,
     GateResult,
     Stage,
     SuppressionReason,
@@ -34,6 +35,17 @@ class Record(BaseModel):
     id: str | None = None  # Airtable record id (rec...), None before create
 
 
+class Fact(BaseModel):
+    """One sourced fact about a company. Briefs and drafts may only use these."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(pattern=r"^f[0-9]{1,2}$")  # f1..f8, cited by brief/draft
+    kind: FactKind
+    text: str = Field(min_length=1, max_length=400)
+    source_url: str = Field(pattern=r"^https://")
+
+
 class Company(Record):
     name: str = Field(min_length=1, max_length=200)
     yc_url: str = Field(pattern=YC_URL_PATTERN)
@@ -44,6 +56,7 @@ class Company(Record):
     founder_count: int | None = Field(default=None, ge=0)
     stage: Stage | None = None
     cost_usd: float = Field(default=0.0, ge=0.0)
+    facts: list[Fact] = Field(default_factory=list, max_length=8)  # Airtable: JSON in long text
 
 
 def _check_email(value: str) -> str:

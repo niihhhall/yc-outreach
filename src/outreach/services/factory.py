@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from outreach.adapters.llm import LLM
+from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
 from outreach.services.airtable import AirtableStore
+from outreach.services.budget import DailyBudget
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.tavily import TavilyResearcher
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
 
@@ -41,3 +44,9 @@ def build_directory(cfg: AppConfig) -> CompanyDirectory:
 
 def build_page_reader(cfg: AppConfig) -> CompanyPageReader:
     return YCPageReader()
+
+
+def build_researcher(cfg: AppConfig, env: EnvSettings) -> Researcher:
+    env.require("TAVILY_API_KEY")
+    budget = DailyBudget("tavily_credits", cfg.settings.limits.tavily_credits, tz=cfg.guardrails.tz)
+    return TavilyResearcher(env.value("TAVILY_API_KEY"), budget)

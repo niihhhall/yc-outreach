@@ -20,7 +20,7 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 
 ## Data (Airtable)
 Five tables, created by hand; field names are exact (snake_case). `id` = Airtable record id, not a field. First field listed = primary field. Single-select options must match exactly (no `typecast`, so a wrong option fails with 422). Child tables keep a link field (for the UI) **and** a text id field (for queries; formulas cannot match linked ids). Datetimes are UTC.
-- companies: **name**, yc_url, website, batch, summary, brief, founder_count, stage, cost_usd
+- companies: **name**, yc_url, website, batch, summary, brief, founder_count, stage, cost_usd, facts (long text: JSON list of ≤8 `{id f1..f8, kind, text, source_url}`; written by research, cited by brief/draft)
 - founders: **name**, company→companies, company_id, title, linkedin_url, x_handle, email, email_source(published|pattern|finder|guess), email_status(valid|invalid|catch_all|unknown), confidence(confirmed|high|medium|low), pitch_rank, stage
 - drafts: **key** (`founder_id:channel`), founder→founders, founder_id, channel(email|li_note|li_dm|x_dm), subject, body (footer-free), gate_result(pass|human|unchecked), approved(bool), sent_at, sent_from, message_id
 - events: **key** (`founder_id:type:at`), founder→founders, founder_id, type(reply|bounce|accept|checkpoint|error), class, payload_ref, at
