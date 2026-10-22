@@ -47,7 +47,19 @@ class InboxMessage:
     preview: str  # short text preview (never stored)
     in_reply_to: str | None
     timestamp: str | None
+    references: tuple[str, ...] = ()  # ids of earlier messages in the thread
+
+
+@dataclass(frozen=True)
+class InboxMessageBody:
+    """Full message, held in memory only: never stored or logged."""
+
+    text: str  # new text of the reply when the vendor extracts it, else the plain body
+    content_type: str | None
+    references: tuple[str, ...]
 
 
 class InboxReader(Protocol):
     def list_messages(self, *, after: datetime | None) -> list[InboxMessage]: ...
+
+    def get_message(self, message_id: str) -> InboxMessageBody: ...

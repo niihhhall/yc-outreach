@@ -1,13 +1,18 @@
 """Tracking: pull replies + bounces from the inbox into `events`, act on opt-outs, report.
 
 sync (idempotent, keyed by the inbox message id in events.payload_ref):
-  - bounce (mailer-daemon / "undeliverable") that names a founder we emailed ->
-    event `bounce`, founder email_status=invalid, suppression reason `bounce`
-  - reply (in_reply_to one of our message ids, or from a founder we emailed) ->
-    event `reply` with class from the P1 keyword rules (opt-outs win)
+  - verified bounce: a DSN (sender mailer-daemon / postmaster, or multipart/report with
+    report-type=delivery-status) that cites one of our sent message ids -> event `bounce`
+    for the owner of that message, email_status=invalid, suppression reason `bounce`
+  - reply (in_reply_to / references cite our message id, or From is a founder we emailed)
+    -> event `reply` with class from the P1 keyword rules (opt-outs win)
   - class in guardrails.stop_contact_on_reply (unsubscribe, not_interested) ->
-    suppression for every identity of that founder: no more email, LinkedIn or X, ever
-Reply text is classified in memory and never stored.
+    suppression for every identity of that founder: no more email, LinkedIn or X, ever.
+    This holds for a From-only match too: suppression is the fail-safe direction.
+  - unverified bounce-looking mail, or an opt-out from a stranger, that names a founder
+    we emailed -> event `error` class `human` for operator review; never marks invalid
+Effects run before the event is recorded, so a failed effect is retried next sync.
+Reply text is classified in memory and never stored or logged.
 
 report: sent / replies / bounces / opt-outs / reply rate, grouped by company, by founder
 role, and by copy_source (which offer + proof), so the playbook can be tuned on evidence.
@@ -17,18 +22,25 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from outreach.adapters.mailer import InboxReader
+from outreach.adapters.mailer import InboxMessage, InboxReader
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
 from outreach.domain.enums import EmailStatus, EventType, SuppressionReason
 from outreach.domain.models import Draft, Event, Founder, identity_hashes, suppression_for
 from outreach.domain.pitch import role_group
-from outreach.domain.replies import address_of, classify_reply, is_bounce
+from outreach.domain.replies import (
+    address_of,
+    cites,
+    classify_reply,
+    is_bounce,
+    is_dsn_content,
+    is_dsn_sender,
+)
 from outreach.guardrails import reply_policy
 
 log = logging.getLogger(__name__)
@@ -41,6 +53,18 @@ class SyncReport:
     suppressed: int = 0
     skipped_seen: int = 0
     unmatched: int = 0
+    review: int = 0  # unverified bounce / opt-out naming a founder: error event, no effect
+
+
+def _cited(ids: Iterable[str], by_msg: Mapping[str, Founder]) -> str | None:
+    """First id that is one of our sent message ids."""
+    return next((i for i in ids if i and i in by_msg), None)
+
+
+def _named(text: str, by_email: Mapping[str, Founder]) -> Founder | None:
+    """A founder we emailed whose address appears in `text` (review only, never an effect)."""
+    low = text.lower()
+    return next((f for e, f in by_email.items() if e in low), None)
 
 
 class Tracker:
@@ -92,6 +116,27 @@ class Tracker:
         if not all(checks):
             self._store.add_suppression(suppression_for(founder, reason, self._now()))
 
+    def _review(self, founder: Founder, m: InboxMessage, report: SyncReport) -> None:
+        """Unverified bounce or opt-out naming a founder: an error event for the operator,
+        no effect on the founder (never marked invalid on unverified mail)."""
+        self._store.add_event(Event(founder_id=founder.id, type=EventType.ERROR,
+                                    reply_class="human", payload_ref=m.message_id,
+                                    at=self._at(m.timestamp)))  # fmt: skip
+        report.review += 1
+        log.warning("reply_needs_review", extra={"founder_id": founder.id, "stage": "triage"})
+
+    def _bounce(self, founder: Founder, m: InboxMessage, cited: str, report: SyncReport) -> None:
+        # effects first, event last: a failed effect leaves no event, so the next
+        # sync sees the message as new and retries. Each effect is idempotent.
+        if founder.email_status is not EmailStatus.INVALID:
+            founder.email_status = EmailStatus.INVALID
+            self._store.update_founder(founder)
+        self._stop(founder, SuppressionReason.BOUNCE)
+        self._store.add_event(Event(founder_id=founder.id, type=EventType.BOUNCE,
+                                    payload_ref=m.message_id, sent_message_id=cited,
+                                    at=self._at(m.timestamp)))  # fmt: skip
+        report.bounces += 1
+
     def sync(self) -> SyncReport:
         report = SyncReport()
         if self._inbox is None:
@@ -99,44 +144,53 @@ class Tracker:
         sent = self._sent()
         if not sent:
             return report
-        by_msg = {d.message_id: f for d, f in sent if d.message_id}
-        by_email = {f.email: f for _, f in sent if f.email}
+        by_msg = {d.message_id: f for d, f in sent if d.message_id and f.id}
+        by_email = {f.email.lower(): f for _, f in sent if f.email and f.id}
+        seen: set[str] = set()
+        for fid in {f.id for _, f in sent if f.id}:
+            seen |= self._seen(fid)
         earliest = min(d.sent_at for d, _ in sent if d.sent_at) - timedelta(minutes=5)
         for m in self._inbox.list_messages(after=earliest):
             sender = address_of(m.sender)
             if sender == self._sender:
                 continue  # our own outgoing message
-            if is_bounce(m.sender, m.subject):
-                founder = next((f for e, f in by_email.items() if e in m.preview.lower()), None)
-                founder = founder or by_msg.get(m.in_reply_to or "")
-                if founder is None or founder.id is None:
-                    report.unmatched += 1
-                    continue
-                if m.message_id in self._seen(founder.id):
-                    report.skipped_seen += 1
-                    continue
-                # effects first, event last: a failed effect leaves no event, so the next
-                # sync sees the message as new and retries. Each effect is idempotent.
-                if founder.email_status is not EmailStatus.INVALID:
-                    founder.email_status = EmailStatus.INVALID
-                    self._store.update_founder(founder)
-                self._stop(founder, SuppressionReason.BOUNCE)
-                cited = m.in_reply_to if m.in_reply_to in by_msg else None
-                self._store.add_event(Event(founder_id=founder.id, type=EventType.BOUNCE,
-                                            payload_ref=m.message_id, sent_message_id=cited,
-                                            at=self._at(m.timestamp)))  # fmt: skip
-                report.bounces += 1
-                continue
-            thread = m.in_reply_to if m.in_reply_to in by_msg else None
-            founder = by_msg.get(thread or "") or by_email.get(sender)
-            if founder is None or founder.id is None:
-                report.unmatched += 1
-                continue
-            if m.message_id in self._seen(founder.id):
+            if m.message_id in seen:
                 report.skipped_seen += 1
                 continue
-            cls = classify_reply(f"{m.subject or ''}\n{m.preview}")
-            if reply_policy(cls, self._cfg) == "stop":  # effect before the event (retry-safe)
+            # thread match (in_reply_to / references cite our message) is trusted
+            thread = _cited((m.in_reply_to or "", *m.references), by_msg)
+            from_founder = by_email.get(sender)  # From can be forged: never destructive
+            text = f"{m.subject or ''}\n{m.preview}"
+            if is_bounce(m.sender, m.subject):
+                body = self._inbox.get_message(m.message_id)
+                dsn = is_dsn_sender(m.sender) or is_dsn_content(body.content_type)
+                in_text = next((mid for mid in by_msg if cites(body.text, mid)), None)
+                cited = thread or _cited(body.references, by_msg) or in_text
+                if dsn and cited:
+                    self._bounce(by_msg[cited], m, cited, report)
+                    continue
+                # unverified bounce-looking mail outside our thread. A stop class from the
+                # founder's own address still suppresses (fail-safe); else review only.
+                own_stop = bool(from_founder) and reply_policy(
+                    classify_reply(text), self._cfg) == "stop"  # fmt: skip
+                if thread is None and not own_stop:
+                    named = from_founder or _named(f"{text}\n{body.text}", by_email)
+                    if named is None:
+                        report.unmatched += 1
+                    else:
+                        self._review(named, m, report)
+                    continue
+            founder = by_msg[thread] if thread else from_founder
+            cls = classify_reply(text)
+            stop = reply_policy(cls, self._cfg) == "stop"
+            if founder is None:
+                named = _named(text, by_email) if stop else None
+                if named is None:
+                    report.unmatched += 1
+                else:
+                    self._review(named, m, report)  # opt-out from a stranger naming a founder
+                continue
+            if stop:  # effect before the event (retry-safe)
                 reason = (SuppressionReason.UNSUBSCRIBE if cls == "unsubscribe"
                           else SuppressionReason.NOT_INTERESTED)  # fmt: skip
                 self._stop(founder, reason)
@@ -146,7 +200,8 @@ class Tracker:
                                         sent_message_id=thread,
                                         at=self._at(m.timestamp)))  # fmt: skip
             report.replies[cls] += 1
-            log.info("reply_recorded", extra={"reply_class": cls})
+            log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
+                                              "stage": "triage"})  # fmt: skip
         return report
 
     def report(self) -> dict[str, list[dict[str, Any]]]:

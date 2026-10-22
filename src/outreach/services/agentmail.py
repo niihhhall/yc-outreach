@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from outreach.adapters.mailer import InboxMessage, SentMessage
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody, SentMessage
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -133,10 +133,41 @@ class AgentMailMailer:
                     message_id=str(m.get("message_id")), thread_id=m.get("thread_id"),
                     sender=str(m.get("from") or ""), subject=m.get("subject"),
                     preview=str(m.get("preview") or ""), in_reply_to=m.get("in_reply_to"),
-                    timestamp=m.get("timestamp"),
+                    timestamp=m.get("timestamp"), references=_references(m),
                 ))  # fmt: skip
             token = data.get("next_page_token")
             if not token:
                 break
             params = {**params, "page_token": str(token)}
         return out
+
+    def get_message(self, message_id: str) -> InboxMessageBody:
+        """GET /v0/inboxes/{inbox_id}/messages/{message_id}
+        (https://docs.agentmail.to/api-reference/inboxes/messages/get). Never logged."""
+        url = (f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages/"
+               f"{quote(message_id, safe='')}")  # fmt: skip
+        request = self._client.build_request("GET", url, headers=self._headers)
+        resp = send_with_retry(self._client, request, vendor=VENDOR, policy=self._policy,
+                               idempotent=True, sleep=self._sleep)  # fmt: skip
+        if resp.status_code in (401, 403):
+            raise AuthError(f"agentmail rejected the API key ({resp.status_code})")
+        if resp.status_code != 200:
+            raise VendorError(VENDOR, resp.status_code, "get message failed", retryable=False)
+        data = _json(resp)
+        if not isinstance(data, dict):
+            raise VendorError(VENDOR, 200, "bad message response", retryable=False)
+        text = data.get("extracted_text") or data.get("text") or ""
+        headers = data.get("headers")
+        if not isinstance(headers, dict):
+            headers = {}
+        content_type = next((str(v) for k, v in headers.items()
+                             if str(k).lower() == "content-type"), None)  # fmt: skip
+        return InboxMessageBody(text=str(text), content_type=content_type,
+                                references=_references(data))  # fmt: skip
+
+
+def _references(m: Mapping[str, Any]) -> tuple[str, ...]:
+    refs = m.get("references")
+    if not isinstance(refs, list):
+        return ()
+    return tuple(r for r in refs if isinstance(r, str) and r)

@@ -34,8 +34,38 @@ _RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 )  # fmt: skip
 
 
+_DSN_LOCAL_PARTS: Final = frozenset({"mailer-daemon", "postmaster"})
+
+
 def is_bounce(sender: str, subject: str | None) -> bool:
+    """Looks like a bounce. Anyone can send this, so it is never proof on its own."""
     return bool(_BOUNCE_FROM.search(sender) or _BOUNCE_SUBJECT.search(subject or ""))
+
+
+def is_dsn_sender(sender: str) -> bool:
+    """The address (not the display name) has local part mailer-daemon or postmaster."""
+    local = address_of(sender).rsplit("@", 1)[0]
+    return local in _DSN_LOCAL_PARTS
+
+
+def is_dsn_content(content_type: str | None) -> bool:
+    """multipart/report with report-type=delivery-status (RFC 3464)."""
+    if not content_type:
+        return False
+    kind, *params = (p.strip() for p in content_type.split(";"))
+    if kind.lower() != "multipart/report":
+        return False
+    for p in params:
+        name, _, value = p.partition("=")
+        if name.strip().lower() == "report-type":
+            return value.strip().strip('"').lower() == "delivery-status"
+    return False
+
+
+def cites(text: str, message_id: str) -> bool:
+    """`message_id` appears in `text` as a whole token (not inside a longer id)."""
+    delim = r"""[\s<>"'(),;:\[\]]"""
+    return bool(re.search(rf"(?:^|(?<={delim})){re.escape(message_id)}(?=$|{delim})", text))
 
 
 def classify_reply(text: str) -> str:

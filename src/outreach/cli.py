@@ -607,7 +607,8 @@ def sync_replies(config_dir: ConfigDirOpt = None) -> None:
     classes = ", ".join(f"{k} {v}" for k, v in sorted(report.replies.items())) or "none"
     print(f"replies: {classes}")
     print(f"bounces: {report.bounces}  suppressed now: {report.suppressed}  "
-          f"already recorded: {report.skipped_seen}  not ours: {report.unmatched}")  # fmt: skip
+          f"already recorded: {report.skipped_seen}  not ours: {report.unmatched}  "
+          f"needs review: {report.review}")  # fmt: skip
 
 
 @app.command()

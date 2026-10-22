@@ -8,11 +8,17 @@ import httpx
 import pytest
 
 from outreach.actions.track import Tracker
-from outreach.adapters.mailer import InboxMessage
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes
-from outreach.domain.replies import address_of, classify_reply, is_bounce
+from outreach.domain.replies import (
+    address_of,
+    classify_reply,
+    is_bounce,
+    is_dsn_content,
+    is_dsn_sender,
+)
 from outreach.errors import VendorError
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.memory_store import InMemoryStore
@@ -46,17 +52,39 @@ def test_bounce_and_address() -> None:
     assert address_of("Ada Example <Ada@Example.com>") == "ada@example.com"
 
 
+def test_dsn_helpers() -> None:
+    assert is_dsn_sender("Mail Delivery Subsystem <MAILER-DAEMON@example.net>")
+    assert is_dsn_sender("postmaster@example.net")
+    assert not is_dsn_sender("attacker@example.org")
+    assert not is_dsn_sender("Mailer-Daemon <attacker@example.org>")  # display name is not trusted
+    assert is_dsn_content('multipart/report; report-type="delivery-status"; boundary=x')
+    assert is_dsn_content("Multipart/Report; Report-Type=delivery-status")
+    assert not is_dsn_content("multipart/report; report-type=disposition-notification")
+    assert not is_dsn_content("text/plain")
+    assert not is_dsn_content(None)
+
+
 class FakeInbox:
-    def __init__(self, messages: list[InboxMessage]) -> None:
+    def __init__(
+        self, messages: list[InboxMessage], bodies: dict[str, InboxMessageBody] | None = None
+    ) -> None:
         self.messages = messages
+        self.bodies = bodies or {}
 
     def list_messages(self, *, after: datetime | None) -> list[InboxMessage]:
         return self.messages
 
+    def get_message(self, message_id: str) -> InboxMessageBody:
+        if message_id in self.bodies:
+            return self.bodies[message_id]
+        m = next(x for x in self.messages if x.message_id == message_id)
+        return InboxMessageBody(text=m.preview, content_type="text/plain", references=())
+
 
 def msg(mid: str, sender: str, preview: str, *, subject: str = "Re: Example Co",
-        in_reply_to: str | None = None, timestamp: str | None = None) -> InboxMessage:  # fmt: skip
-    return InboxMessage(mid, "t1", sender, subject, preview, in_reply_to, timestamp)
+        in_reply_to: str | None = None, timestamp: str | None = None,
+        references: tuple[str, ...] = ()) -> InboxMessage:  # fmt: skip
+    return InboxMessage(mid, "t1", sender, subject, preview, in_reply_to, timestamp, references)
 
 
 def setup(store: InMemoryStore | None = None) -> tuple[InMemoryStore, list[str]]:
@@ -180,12 +208,87 @@ def test_bounce_marks_invalid_and_suppresses(gcfg: GuardrailsConfig) -> None:
     store, (ceo, _) = setup()
     bounce = msg("in-9", "Mail Delivery Subsystem <mailer-daemon@example.net>",
                  "Address not found: ada0@example.com",
-                 subject="Delivery Status Notification")  # fmt: skip
+                 subject="Delivery Status Notification", in_reply_to="sent-0")  # fmt: skip
     report = tracker(store, gcfg, FakeInbox([bounce])).sync()
     assert report.bounces == 1
     assert store.get_founder(ceo).email_status is EmailStatus.INVALID
     assert store.list_events(ceo)[0].type is EventType.BOUNCE
     assert store.is_suppressed(email="ada0@example.com", founder_id=None)
+
+
+def assert_untouched(store: InMemoryStore, founder_id: str) -> None:
+    f = store.get_founder(founder_id)
+    assert f.email_status is EmailStatus.VALID
+    assert not store.is_suppressed(email=f.email, founder_id=f.id,
+                                   linkedin_url=f.linkedin_url, x_handle=f.x_handle)  # fmt: skip
+
+
+def test_spoofed_bounce_is_review_only(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, cto) = setup()
+    spoof = msg("in-9", "attacker@example.org", "Undeliverable: ada0@example.com",
+                subject="Undeliverable")  # fmt: skip
+    inbox = FakeInbox([spoof])
+    report = tracker(store, gcfg, inbox).sync()
+    assert (report.bounces, report.review, report.suppressed) == (0, 1, 0)
+    assert_untouched(store, ceo)
+    ev = store.list_events(ceo)
+    assert [(e.type, e.reply_class, e.payload_ref) for e in ev] == [
+        (EventType.ERROR, "human", "in-9")
+    ]
+    assert store.list_events(cto) == []
+    again = tracker(store, gcfg, inbox).sync()  # once per payload_ref
+    assert again.review == 0
+    assert len(store.list_events(ceo)) == 1
+
+
+def test_real_dsn_citing_our_message_bounces(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, cto) = setup()
+    by_header = msg("in-8", "Mail Delivery Subsystem <mailer-daemon@example.net>",
+                    "Address not found: ada1@example.com",  # preview never picks the founder
+                    subject="Delivery Status Notification", in_reply_to="sent-0")  # fmt: skip
+    by_text = msg("in-9", "notifications@example.net", "Your message could not be delivered",
+                  subject="Returned mail")  # fmt: skip
+    dsn = InboxMessageBody(
+        text="Final-Recipient: rfc822; someone\nOriginal-Message-ID: <sent-1>\n",
+        content_type='multipart/report; report-type="delivery-status"; boundary=b1',
+        references=(),
+    )
+    report = tracker(store, gcfg, FakeInbox([by_header, by_text], {"in-9": dsn})).sync()
+    assert (report.bounces, report.review) == (2, 0)
+    for fid, sent in ((ceo, "sent-0"), (cto, "sent-1")):
+        f = store.get_founder(fid)
+        assert f.email_status is EmailStatus.INVALID
+        assert store.is_suppressed(email=f.email, founder_id=None)
+        [ev] = store.list_events(fid)
+        assert (ev.type, ev.sent_message_id) == (EventType.BOUNCE, sent)
+
+
+def test_dsn_without_our_message_id_is_review_only(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    dsn = msg("in-9", "Mail Delivery Subsystem <mailer-daemon@example.net>",
+              "Address not found: ada0@example.com",
+              subject="Delivery Status Notification")  # fmt: skip
+    body = InboxMessageBody(text="Address not found: ada0@example.com\nMessage-ID: <other-1>",
+                            content_type="multipart/report; report-type=delivery-status",
+                            references=("other-0",))  # fmt: skip
+    report = tracker(store, gcfg, FakeInbox([dsn], {"in-9": body})).sync()
+    assert (report.bounces, report.review) == (0, 1)
+    assert_untouched(store, ceo)
+    [ev] = store.list_events(ceo)
+    assert (ev.type, ev.reply_class) == (EventType.ERROR, "human")
+
+
+def test_founder_unsubscribe_from_own_address_still_suppresses(gcfg: GuardrailsConfig) -> None:
+    store, (_, cto) = setup()
+    inbox = FakeInbox([msg("in-1", "Ada1 <ada1@example.com>", "please unsubscribe me")])
+    report = tracker(store, gcfg, inbox).sync()
+    assert report.suppressed == 1
+    f = store.get_founder(cto)
+    assert store.is_suppressed(email=f.email, founder_id=None)
+    assert store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
+    assert store.is_suppressed(email=None, founder_id=None, x_handle=f.x_handle)
+    [ev] = store.list_events(cto)
+    assert (ev.type, ev.reply_class, ev.sent_message_id) == (EventType.REPLY, "unsubscribe", None)
 
 
 def test_report_groups(gcfg: GuardrailsConfig) -> None:
@@ -210,7 +313,8 @@ def test_no_inbox_or_nothing_sent(gcfg: GuardrailsConfig) -> None:
 
 def test_agentmail_list_messages_pages() -> None:
     page1 = {"messages": [{"message_id": "m1", "thread_id": "t", "from": "a@example.com",
-                           "subject": "Re", "preview": "hi", "in_reply_to": "s1"}],
+                           "subject": "Re", "preview": "hi", "in_reply_to": "s1",
+                           "references": ["s0", "s1"]}],
              "next_page_token": "p2"}  # fmt: skip
     page2 = {"messages": [{"message_id": "m2", "thread_id": "t", "from": "b@example.com"}]}
     rec = Recorder(httpx.Response(200, json=page1), httpx.Response(200, json=page2))
@@ -219,6 +323,21 @@ def test_agentmail_list_messages_pages() -> None:
     out = m.list_messages(after=SENT_AT)
     assert [x.message_id for x in out] == ["m1", "m2"]
     assert out[0].in_reply_to == "s1"
+    assert (out[0].references, out[1].references) == (("s0", "s1"), ())
     assert rec.requests[1].url.params["page_token"] == "p2"
     assert rec.requests[0].url.params["after"].startswith("2026-10-21T08:00:00")
     assert Channel.EMAIL.value == "email"
+
+
+def test_agentmail_get_message_reads_body_type_and_references() -> None:
+    data = {"message_id": "<m1@x>", "text": "full body", "extracted_text": "new text",
+            "references": ["<s1@x>", 7],
+            "headers": {"Content-Type": "multipart/report"}}  # fmt: skip
+    rec = Recorder(httpx.Response(200, json=data), httpx.Response(200, json={"text": "only"}))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    body = m.get_message("<m1@x>")
+    assert (body.text, body.content_type, body.references) == (
+        "new text", "multipart/report", ("<s1@x>",))  # fmt: skip
+    assert rec.requests[0].url.raw_path.endswith(b"/messages/%3Cm1%40x%3E")
+    assert m.get_message("m2").text == "only"
