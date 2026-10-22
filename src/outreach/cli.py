@@ -10,14 +10,18 @@ from typing import Annotated, NoReturn
 import typer
 
 from outreach.actions.brief import BriefAndPlan
+from outreach.actions.draft import Drafter
 from outreach.actions.email_waterfall import EmailWaterfall
+from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.domain.enums import SuppressionReason
+from outreach.domain.enums import Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes, suppression_for
+from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
+from outreach.guardrails import find_placeholders
 from outreach.log import setup_logging
 from outreach.services import factory
 
@@ -290,6 +294,137 @@ def brief(
         print(f"{'done':<10} {cid}  {b['summary']}")
         print(f"{'':<10} unknown lines: {unknown} | pitch: {order}")
     print(f"brief: {len(results) - failed} ok, {failed} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+def get_drafter(cfg: AppConfig, env: EnvSettings) -> Drafter:
+    """Seam for tests."""
+    return Drafter(
+        get_store(cfg, env), factory.build_llm(cfg, env), cfg.settings.copy_, cfg.playbook
+    )
+
+
+@app.command()
+def draft(
+    company_id: Annotated[
+        list[str],
+        typer.Option("--company-id", help="Company record id(s) to draft for (required)."),
+    ],
+    redraft: Annotated[
+        bool, typer.Option("--redraft", help="Re-write drafts for founders already drafted.")
+    ] = False,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage draft: email, LinkedIn note/DM and X DM per founder (nothing is sent)."""
+    cfg, env = _load(config_dir)
+    try:
+        drafter = get_drafter(cfg, env)
+    except OutreachError as exc:
+        _fail(f"draft failed: {type(exc).__name__}: {exc}", 1)
+    store = drafter.store
+    if redraft:
+        for cid in company_id:
+            for f in store.list_founders(cid):
+                if f.stage in (Stage.DRAFT, Stage.GATE):
+                    f.stage = Stage.VERIFY
+                    store.update_founder(f)
+    results = drafter.run(company_id)
+    failed = 0
+    for fid, res in results.items():
+        if not res.ok:
+            failed += 1
+            print(f"{'failed':<10} {fid}  {res.error}")
+        elif res.data.get("skipped"):
+            print(f"{'skipped':<10} {fid}  already drafted (use --redraft)")
+        else:
+            print(f"{'done':<10} {fid}  {', '.join(res.data['channels']) or 'no channels'}")
+    for cid in company_id:
+        path = write_review(store, cid, cfg)
+        print(f"review file: {path}")
+    print(f"draft: {len(results) - failed} ok, {failed} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+def write_review(store: Store, company_id: str, cfg: AppConfig) -> Path:
+    """Local review file (exports/ is git-ignored: it holds founder names)."""
+    company = store.get_company(company_id)
+    founders = sorted(store.list_founders(company_id), key=lambda f: f.pitch_rank or 99)
+    slug = company.yc_url.rsplit("/", 1)[-1]
+    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary}", "", "## Brief", "",
+             company.brief or "(none)", ""]  # fmt: skip
+    for f in founders:
+        lines += [f"## {f.pitch_rank}. {f.name} ({f.title}), email confidence: "
+                  f"{f.confidence.value if f.confidence else 'none'}", ""]  # fmt: skip
+        for d in sorted(store.list_drafts(founder_id=f.id or ""), key=lambda d: d.channel.value):
+            words = word_count(d.body)
+            flags = ", ".join(find_placeholders(d.body + (d.subject or ""))) or "none"
+            gate = d.gate_result.value if d.gate_result else "not gated"
+            notes = f": {d.gate_notes}" if d.gate_notes else ""
+            lines += [f"### {d.channel.value} ({words} words, {len(d.body)} chars, "
+                      f"placeholders: {flags}) gate: {gate}{notes}", ""]  # fmt: skip
+            if d.subject:
+                lines.append(f"Subject: {d.subject}")
+                lines.append("")
+            lines += [d.body, ""]
+    out = Path("exports") / f"{slug}-drafts.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+def get_gate(cfg: AppConfig, env: EnvSettings) -> Gate:
+    """Seam for tests. Without an LLM key the gate still checks, it just cannot rewrite."""
+    try:
+        llm = factory.build_llm(cfg, env)
+    except ConfigError:
+        llm = None
+    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook)
+
+
+@app.command()
+def gate(
+    company_id: Annotated[
+        list[str], typer.Option("--company-id", help="Company record id(s) to gate (required).")
+    ],
+    regate: Annotated[
+        bool, typer.Option("--regate", help="Re-check founders already gated.")
+    ] = False,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage gate: check every draft, rewrite once, else queue for the operator. Never approves."""
+    cfg, env = _load(config_dir)
+    try:
+        g = get_gate(cfg, env)
+    except OutreachError as exc:
+        _fail(f"gate failed: {type(exc).__name__}: {exc}", 1)
+    store = g.store
+    if regate:
+        for cid in company_id:
+            for f in store.list_founders(cid):
+                if f.stage is Stage.GATE:
+                    f.stage = Stage.DRAFT
+                    store.update_founder(f)
+    results = g.run(company_id)
+    counts = {"pass": 0, "human": 0}
+    failed = 0
+    for fid, res in results.items():
+        if not res.ok:
+            failed += 1
+            print(f"{'failed':<10} {fid}  {res.error}")
+            continue
+        if res.data.get("skipped"):
+            print(f"{'skipped':<10} {fid}  already gated (use --regate)")
+            continue
+        for row in res.data["drafts"]:
+            counts[row["result"]] = counts.get(row["result"], 0) + 1
+            why = ", ".join(row["reasons"]) or "-"
+            re_ = " (rewritten)" if row["rewritten"] else ""
+            print(f"{row['result']:<10} {fid}  {row['channel']:<8} {why}{re_}")
+    for cid in company_id:
+        print(f"review file: {write_review(store, cid, cfg)}")
+    print(f"gate: {counts.get('pass', 0)} pass, {counts.get('human', 0)} human, {failed} failed")
     if failed:
         raise typer.Exit(1)
 

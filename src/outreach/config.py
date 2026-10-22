@@ -265,11 +265,41 @@ class EnvSettings(BaseSettings):
 # ---------- loader ----------
 
 
+class RoleCopy(_Strict):
+    offer: str = ""
+    proof: str = ""
+
+    @field_validator("offer", "proof")
+    @classmethod
+    def _plain(cls, value: str) -> str:
+        text = (value or "").strip()
+        if "{{" in text:
+            raise ValueError("no {{placeholders}}: leave it empty instead")
+        if "\u2014" in text or "\u2013" in text:
+            raise ValueError("no em dash or en dash")
+        return text
+
+
+class PlaybookConfig(_Strict):
+    """Default offer + proof per role group (see outreach.domain.pitch.ROLE_GROUPS)."""
+
+    gtm: RoleCopy = Field(default_factory=RoleCopy)
+    ceo: RoleCopy = Field(default_factory=RoleCopy)
+    president_coo: RoleCopy = Field(default_factory=RoleCopy)
+    cto: RoleCopy = Field(default_factory=RoleCopy)
+    other: RoleCopy = Field(default_factory=RoleCopy)
+
+    def for_role(self, role: str) -> RoleCopy:
+        value = getattr(self, role, None)
+        return value if isinstance(value, RoleCopy) else self.other
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     settings: SettingsConfig
     guardrails: GuardrailsConfig
+    playbook: PlaybookConfig = Field(default_factory=PlaybookConfig)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -321,7 +351,22 @@ def load_config(config_dir: Path | str = Path("config")) -> AppConfig:
         guardrails = GuardrailsConfig.model_validate(_read_yaml(guardrails_path))
     except ValidationError as exc:
         raise ConfigError(_format_errors(guardrails_path, exc)) from None
+    playbook_path = base / "playbook.yaml"
+    playbook = PlaybookConfig()
+    if playbook_path.is_file():
+        try:
+            playbook = PlaybookConfig.model_validate(_read_yaml(playbook_path) or {})
+        except ValidationError as exc:
+            raise ConfigError(_format_errors(playbook_path, exc)) from None
     warnings = _collect_warnings(settings, guardrails)
+    empty = [r for r in ("gtm", "ceo", "president_coo", "cto", "other")
+             if not playbook.for_role(r).offer]  # fmt: skip
+    if empty:
+        warnings.append(
+            f"playbook.yaml: no offer for {', '.join(empty)}; those founders are not drafted "
+            "unless founders.offer is set in Airtable"
+        )
     for w in warnings:
         log.warning("config_warning", extra={"warning": w})
-    return AppConfig(settings=settings, guardrails=guardrails, warnings=warnings)
+    return AppConfig(settings=settings, guardrails=guardrails, playbook=playbook,
+                     warnings=warnings)  # fmt: skip

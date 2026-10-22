@@ -1,0 +1,222 @@
+"""Strict no em/en dash rule + stage draft with a fake LLM. Synthetic data only."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from outreach.actions.copy_select import resolve_copy
+from outreach.actions.draft import Drafter, DraftSet, channels_for
+from outreach.config import CopyConfig, GuardrailsConfig, PlaybookConfig, RoleCopy
+from outreach.domain import Channel, Company, Confidence, Fact, FactKind, Founder, ModelRole, Stage
+from outreach.domain.text import find_dashes, sanitize_dashes, word_count
+from outreach.services.memory_store import InMemoryStore
+from tests.conftest import make_draft, make_founder
+from tests.unit.test_guardrails import _send
+from tests.unit.test_intake import FakeLLM
+
+EM, EN = "\u2014", "\u2013"
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        (f"fast {EM} and cheap", "fast, and cheap"),
+        (f"fast{EM}cheap", "fast-cheap"),
+        (f"2024{EN}2026", "2024-2026"),
+        (f"one {EN} two", "one, two"),
+        ("no dashes - fine", "no dashes - fine"),
+    ],
+)
+def test_sanitize_never_leaves_a_dash(raw: str, clean: str) -> None:
+    assert sanitize_dashes(raw) == clean
+    assert find_dashes(sanitize_dashes(raw)) == []
+
+
+def test_send_check_blocks_dashes(gcfg: GuardrailsConfig) -> None:
+    assert "dash" in _send(gcfg, draft=make_draft(body=f"Hi Ada {EM} quick idea. 15 min Thu?"))
+    assert "dash" in _send(gcfg, draft=make_draft(subject=f"Idea {EN} Example Co"))
+    assert "dash" not in _send(gcfg)
+
+
+def test_word_count() -> None:
+    assert word_count("Hi Ada, 15 min Thu or Fri? It's free.") == 9
+
+
+COPY = CopyConfig(sender_name="Sam Sender", offer="{{one-line offer}}", gift_url="", proof="")
+PLAY = PlaybookConfig(
+    ceo=RoleCopy(
+        offer="We book your first 10 enterprise meetings", proof="Booked 12 calls in 3 weeks"
+    ),
+    cto=RoleCopy(offer="We handle outbound so engineering stays on product"),
+)
+
+
+def test_resolve_copy_order() -> None:
+    company = Company(name="Example Co", yc_url="https://www.ycombinator.com/companies/example-co",
+                      gift_url="https://example.org/company-gift")  # fmt: skip
+    ceo = make_founder(title="Founder/CEO")
+    r = resolve_copy(ceo, company, PLAY, COPY)
+    assert r.offer == "We book your first 10 enterprise meetings"
+    assert r.proof == "Booked 12 calls in 3 weeks"
+    assert r.gift_url == "https://example.org/company-gift"
+    assert r.source == "offer:role:ceo proof:role:ceo gift:company"
+    cto = make_founder(
+        title="Founder/CTO", proof="Saved 20 hours a week", gift_url="https://example.org/x"
+    )
+    r2 = resolve_copy(cto, company, PLAY, COPY)
+    assert (r2.proof, r2.gift_url) == ("Saved 20 hours a week", "https://example.org/x")
+    assert r2.source == "offer:role:cto proof:founder gift:founder"
+    other = resolve_copy(make_founder(title="Founder"), company, PLAY, COPY)
+    assert other.offer is None  # placeholder default counts as missing
+    assert "12" not in r2.numbers_text  # CEO proof never leaks to the CTO
+
+
+def test_playbook_rejects_placeholders_and_dashes() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RoleCopy(offer="{{offer}}")
+    with pytest.raises(ValidationError):
+        RoleCopy(offer="We book calls \u2014 fast")
+
+
+def test_channels_for() -> None:
+    assert channels_for(make_founder()) == [Channel.EMAIL, Channel.LI_NOTE, Channel.LI_DM,
+                                            Channel.X_DM]  # fmt: skip
+    low = make_founder(confidence=Confidence.LOW, x_handle=None, linkedin_url=None)
+    assert channels_for(low) == []
+
+
+OUT = {
+    "email_subject": f"Example Co {EM} quick test",
+    "email_body": f"Hi Ada,\n\nSaw Example Co ships weekly {EM} nice.\n\n15 min Thu or Fri?",
+    "li_note": "Hi Ada, saw Example Co ships weekly. Open to connect?",
+    "li_dm": "Thanks for connecting. 15 min Thu?",
+    "x_dm": "Hi Ada, quick one. 15 min Thu?",
+}
+
+
+def _setup() -> tuple[Drafter, InMemoryStore, list[str], FakeLLM]:
+    store = InMemoryStore()
+    c = store.create_company(Company(
+        name="Example Co", yc_url="https://www.ycombinator.com/companies/example-co",
+        summary="Example Co builds automations for ops teams.",
+        brief="ICP: ops teams [f1]\nHook: ships weekly [f1]", stage=Stage.PLAN,
+        facts=[Fact(id="f1", kind=FactKind.PRODUCT, text="ships weekly",
+                    source_url="https://example.com/")],
+    ))  # fmt: skip
+    assert c.id is not None
+    ids = []
+    for rank, (name, x) in enumerate((("Ada Example", "@ada_x"), ("Bo Example", None)), start=1):
+        title = "Founder/CEO" if rank == 1 else "Founder/CTO"
+        f = store.create_founder(make_founder(id=None, company_id=c.id, name=name, x_handle=x,
+                                              title=title, pitch_rank=rank,
+                                              stage=Stage.VERIFY))  # fmt: skip
+        assert f.id is not None
+        ids.append(f.id)
+    llm = FakeLLM(OUT)
+    return Drafter(store, llm, COPY, PLAY), store, ids, llm
+
+
+def test_drafts_created_sanitized_and_ranked() -> None:
+    d, store, (ada, bo), llm = _setup()
+    results = d.run([store.get_founder(ada).company_id])
+    assert results[ada].data["channels"] == ["email", "li_note", "li_dm", "x_dm"]
+    assert results[bo].data["channels"] == ["email", "li_note", "li_dm"]  # no X handle
+    drafts = store.list_drafts(founder_id=ada)
+    assert len(drafts) == 4
+    assert all(not find_dashes(x.body + (x.subject or "")) for x in drafts)
+    assert all(not x.approved and x.gate_result is None for x in drafts)
+    role, msgs = llm.calls[0]
+    assert role is ModelRole.BRAIN_WRITER
+    prompt = str(msgs[1]["content"])
+    assert "Earlier contacts at this company: none" in prompt
+    assert "Offer: We book your first 10 enterprise meetings" in prompt
+    assert "Gift link: NONE" in prompt
+    assert "Proof: Booked 12 calls in 3 weeks" in prompt
+    cto_prompt = str(llm.calls[1][1][1]["content"])
+    assert "Proof: NONE" in cto_prompt
+    assert drafts[0].copy_source == "offer:role:ceo proof:role:ceo gift:none"
+    assert "Earlier contacts at this company: Ada" in str(llm.calls[1][1][1]["content"])
+    assert store.get_founder(ada).stage is Stage.DRAFT
+
+
+def test_redraft_updates_in_place_and_skips_by_default() -> None:
+    d, store, (ada, _), _llm = _setup()
+    cid = store.get_founder(ada).company_id
+    d.run([cid])
+    assert d.run([cid])[ada].data == {"skipped": True}
+    f = store.get_founder(ada)
+    f.stage = Stage.VERIFY
+    store.update_founder(f)
+    d.run([cid])
+    assert len(store.list_drafts(founder_id=ada)) == 4  # replaced, not duplicated
+
+
+def test_no_offer_is_not_drafted() -> None:
+    d, store, (ada, _), llm = _setup()
+    d._playbook = PlaybookConfig()
+    res = d.draft_founder(ada)
+    assert not res.ok
+    assert "no offer for role 'ceo'" in (res.error or "")
+    assert llm.calls == []
+    assert store.list_drafts(founder_id=ada) == []
+
+
+def test_no_brief_fails() -> None:
+    d, store, (ada, _), _ = _setup()
+    c = store.get_company(store.get_founder(ada).company_id)
+    c.brief = None
+    store.update_company(c)
+    assert "outreach brief" in (d.draft_founder(ada).error or "")
+
+
+def test_schema_has_all_channels() -> None:
+    assert set(DraftSet.model_fields) == {"email_subject", "email_body", "li_note", "li_dm", "x_dm"}
+
+
+def _unused(_: Any) -> None:
+    _ = Founder
+
+
+def test_no_em_or_en_dash_anywhere_in_the_repo() -> None:
+    """Strict operator rule: docs, code, config and skills stay dash-free."""
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    files = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.split()  # fmt: skip
+    bad = []
+    for name in files:
+        if name == "uv.lock":
+            continue
+        path = root / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, FileNotFoundError):
+            continue
+        if find_dashes(text):
+            bad.append(name)
+    assert bad == []
+
+
+def test_opening_fact_differs_per_rank() -> None:
+    from outreach.actions.draft import opening_fact
+
+    c = Company(
+        name="Example Co", yc_url="https://www.ycombinator.com/companies/example-co",
+        brief="Hook: ships weekly [f2]",
+        facts=[
+            Fact(id="f1", kind=FactKind.STAGE, text="YC W27", source_url="https://example.com/"),
+            Fact(id="f2", kind=FactKind.PRODUCT, text="ships weekly", source_url="https://example.com/"),
+            Fact(id="f3", kind=FactKind.GTM, text="founder demos", source_url="https://example.com/"),
+        ],
+    )  # fmt: skip
+    assert opening_fact(c, 1) == "f2: ships weekly"
+    assert opening_fact(c, 2) == "f3: founder demos"  # stage facts never open
+    assert opening_fact(c, 3) == "f2: ships weekly"

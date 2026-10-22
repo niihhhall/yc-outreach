@@ -1,0 +1,25 @@
+# Role playbook: default offer + proof per founder role (the pitch-order role groups).
+# Per company / per founder overrides live in Airtable:
+#   companies.gift_url, founders.offer, founders.proof, founders.gift_url
+# First found wins: founder field > company field (gift only) > this file > nothing.
+#
+# offer: REQUIRED for a founder to be drafted. One line: what you do for this role.
+# proof: OPTIONAL. One REAL result with a number that matters to this role.
+#        Leave it empty when you have none: the message is then written without a result
+#        line and without numbers. Never put an invented result here.
+# Plain text only. No em dash or en dash.
+gtm:            # Head of GTM / growth / sales / marketing
+  offer: ""
+  proof: ""
+ceo:
+  offer: ""
+  proof: ""
+president_coo:
+  offer: ""
+  proof: ""
+cto:
+  offer: ""
+  proof: ""
+other:          # titles that match none of the above (e.g. "Founder")
+  offer: ""
+  proof: ""

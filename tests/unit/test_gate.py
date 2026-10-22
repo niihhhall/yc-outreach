@@ -1,0 +1,146 @@
+"""Gate rules (pure) and the gate action with a fake LLM. Synthetic data only."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from outreach.actions.gate import Gate
+from outreach.config import CopyConfig
+from outreach.domain import Channel, Company, Draft, Fact, FactKind, GateResult, Stage
+from outreach.domain.gate import check_draft, has_fact, invented_numbers
+from outreach.services.memory_store import InMemoryStore
+from tests.conftest import make_founder
+from tests.unit.test_intake import FakeLLM
+
+FACTS = [
+    Fact(id="f1", kind=FactKind.PRODUCT, source_url="https://example.com/",
+         text="Example Co connects with 200+ tools including Gmail and Slack"),
+    Fact(id="f2", kind=FactKind.STAGE, source_url="https://example.com/",
+         text="YC Winter 2027, team of 4"),
+]  # fmt: skip
+GOOD = ("Hi Ada,\n\nExample Co connects with 200+ tools like Gmail and Slack.\n\n"
+        "A short piece for Example Co: https://example.org/gift\n\n15 min Thu or Fri?")  # fmt: skip
+COPY = CopyConfig(
+    sender_name="Sam",
+    offer="We run outbound for you",
+    gift_url="https://example.org/gift",
+    proof="Booked 12 calls in 3 weeks",
+)
+
+
+def check(
+    body: str, channel: Channel = Channel.EMAIL, subject: str | None = "Example Co idea"
+) -> tuple[str, ...]:
+    return check_draft(
+        channel, subject, body, FACTS, copy_text="Booked 12 calls in 3 weeks"
+    ).reasons
+
+
+def test_good_draft_passes() -> None:
+    assert check(GOOD) == ()
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("Hi Ada,\n\nQuick idea for you.\n\n15 min Thu or Fri?", "no_fact"),
+        (GOOD.replace("Fri?", "Fri."), "cta_count"),
+        (GOOD + " Or next week?", "cta_count"),
+        (GOOD + "\n\nI also reached out to Bo.", "cta_not_last"),
+        (GOOD + " {{proof}}", "placeholder"),
+        (GOOD.replace("Gmail and", "Gmail \u2014"), "dash"),
+        (GOOD.replace("200+", "500+"), "invented_number"),
+        (GOOD.replace("Hi Ada,", "Hi Ada! Huge fan."), "banned_phrase"),
+        (GOOD.replace("like", "like " + "word " * 140), "over_cap"),
+    ],
+)
+def test_each_rule(body: str, reason: str) -> None:
+    assert reason in check(body)
+
+
+def test_subject_rules() -> None:
+    assert "over_cap" in check(GOOD, subject="one two three four five six seven eight")
+    assert "no_subject" in check(GOOD, subject=None)
+
+
+def test_li_note_char_cap() -> None:
+    note = "Ada, Example Co connects with 200+ tools like Gmail and Slack. Open to connect?"
+    assert check(note, Channel.LI_NOTE, None) == ()
+    assert "over_cap" in check(note + " x" * 70, Channel.LI_NOTE, None)
+
+
+def test_numbers_and_facts_helpers() -> None:
+    assert invented_numbers("team of four, 200+ tools", FACTS, "") == set()  # four == 4
+    assert invented_numbers("we booked 40 calls", FACTS, "") == {"40"}
+    assert (
+        invented_numbers("booked 12 calls in 3 weeks", FACTS, "Booked 12 calls in 3 weeks") == set()
+    )
+    assert has_fact("connects with 200+ tools like Gmail", FACTS)
+    assert not has_fact("a great product", FACTS)
+
+
+# ---------- action ----------
+
+
+def _setup(body: str, llm: Any = None) -> tuple[Gate, InMemoryStore, str, str]:
+    store = InMemoryStore()
+    c = store.create_company(Company(name="Example Co", founder_count=4,
+                                     yc_url="https://www.ycombinator.com/companies/example-co",
+                                     facts=FACTS, stage=Stage.PLAN))  # fmt: skip
+    assert c.id is not None
+    f = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.DRAFT))
+    assert f.id is not None
+    d = store.create_draft(Draft(founder_id=f.id, channel=Channel.EMAIL,
+                                 subject="Example Co idea", body=body))  # fmt: skip
+    assert d.id is not None
+    return Gate(store, llm, COPY), store, f.id, d.id
+
+
+def test_pass_marks_gate_and_never_approves() -> None:
+    g, store, fid, did = _setup(GOOD)
+    res = g.gate_founder(fid)
+    assert res.data["drafts"][0] == {"channel": "email", "result": "pass", "reasons": [],
+                                     "rewritten": False}  # fmt: skip
+    d = store.get_draft(did)
+    assert d.gate_result is GateResult.PASS
+    assert d.approved is False
+    assert store.get_founder(fid).stage is Stage.GATE
+
+
+def test_fail_rewrite_once_then_pass() -> None:
+    llm = FakeLLM({"subject": "Example Co idea", "body": GOOD})
+    g, store, fid, did = _setup(GOOD + "\n\nI also reached out to Bo.", llm)
+    row = g.gate_founder(fid).data["drafts"][0]
+    assert row["result"] == "pass"
+    assert row["rewritten"] is True
+    assert len(llm.calls) == 1
+    assert "End with the call to action" in str(llm.calls[0][1][1]["content"])
+    assert store.get_draft(did).body == GOOD
+
+
+def test_fail_after_rewrite_goes_to_human_with_notes() -> None:
+    llm = FakeLLM({"body": "Hi Ada, great product!"})
+    g, store, fid, did = _setup("Hi Ada, nice.", llm)
+    row = g.gate_founder(fid).data["drafts"][0]
+    assert row["result"] == "human"
+    d = store.get_draft(did)
+    assert d.gate_result is GateResult.HUMAN
+    assert d.gate_notes is not None
+    assert "no_fact" in d.gate_notes
+
+
+def test_placeholder_only_is_not_rewritten() -> None:
+    llm = FakeLLM({"body": GOOD})
+    g, store, fid, did = _setup(GOOD.replace("https://example.org/gift", "{{gift_url}}"), llm)
+    row = g.gate_founder(fid).data["drafts"][0]
+    assert row["reasons"] == ["placeholder"]
+    assert llm.calls == []
+    assert store.get_draft(did).gate_result is GateResult.HUMAN
+
+
+def test_no_llm_still_checks() -> None:
+    g, store, fid, did = _setup("Hi Ada, nice.")
+    assert g.gate_founder(fid).data["drafts"][0]["rewritten"] is False
+    assert store.get_draft(did).gate_result is GateResult.HUMAN
