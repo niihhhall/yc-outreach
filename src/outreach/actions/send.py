@@ -7,7 +7,8 @@ Order of checks per run:
      nothing is sent (a dry run blocks the same way and counts its previews against caps).
 Per approved, unsent email draft (founders in pitch order):
   2. guardrails.can_send_email (approved, gate run, placeholders, dashes, confidence,
-     suppression, per-domain cap, one founder per company per day, footer, counters fresh)
+     suppression, per-domain cap, one founder per company per day, footer, counters fresh;
+     the counters treat unresolved claims as sent)
   3. re-verify the address right before sending; invalid -> blocked, founder marked invalid;
      no verifier or a skipped check -> blocked (no_verifier / reverify_skipped)
   4. claim: write send_key (`record_id:send`) + send_attempt_at to the store
@@ -126,8 +127,16 @@ class Sender:
         self, now: datetime, extra: list[tuple[Draft, Founder]] | None = None
     ) -> EmailCounters:
         """Today's counts. A sent draft whose founder record is gone still counts against
-        the domain cap (company UNKNOWN_COMPANY). `extra` = dry-run previews, counted as sent."""
-        sent = self._store.list_drafts(sent=True, sent_since=now - timedelta(days=1))
+        the domain cap (company UNKNOWN_COMPANY). `extra` = dry-run previews, counted as sent.
+        An unresolved claim (send_attempt_at set, sent_at empty) may have been delivered, so
+        it counts as sent at send_attempt_at from the current sender address."""
+        since = now - timedelta(days=1)
+        sent = self._store.list_drafts(sent=True, sent_since=since)
+        sender = self._mailer.sender_address
+        for d in self._store.list_drafts(sent=False):
+            if d.channel is Channel.EMAIL and d.send_attempt_at and d.send_attempt_at > since:
+                sent.append(d.model_copy(update={"sent_at": d.send_attempt_at,
+                                                 "sent_from": d.sent_from or sender}))  # fmt: skip
         founders: dict[str, Founder] = {}
         for d, f in extra or []:
             sent.append(d)

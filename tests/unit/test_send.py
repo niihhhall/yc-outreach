@@ -316,8 +316,50 @@ def test_failed_update_after_send_blocks_resend(gcfg: GuardrailsConfig) -> None:
     assert len(mailer.sent) == 1
     again = sender(store, gcfg, mailer).run()
     assert len(mailer.sent) == 1  # never sent twice
-    assert again.blocked[did] == ["send_attempt_unresolved"]
+    # the unresolved claim also counts as today's email to its company
+    assert again.blocked[did] == ["send_attempt_unresolved", "company_already_emailed_today"]
     assert again.unresolved == [did]
+
+
+class FailFirstSentUpdateStore(InMemoryStore):
+    """Only the first write that records sent_at fails (that mail was already accepted)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    def update_draft(self, d: Any) -> Any:
+        if d.sent_at is not None and not self.failed:
+            self.failed = True
+            raise VendorError("airtable", 503, "down", retryable=True)
+        return super().update_draft(d)
+
+
+def test_unresolved_claim_counts_for_company_pacing(gcfg: GuardrailsConfig) -> None:
+    store, (first, second) = setup(gcfg, n_founders=2, store=FailFirstSentUpdateStore())
+    mailer = FakeMailer()
+    assert sender(store, gcfg, mailer).run().error is not None
+    assert len(mailer.sent) == 1  # founder 1 was mailed, the record write failed
+    again = sender(store, gcfg, mailer).run()
+    assert len(mailer.sent) == 1  # founder 2 of the same company is not mailed today
+    assert again.blocked[first] == ["send_attempt_unresolved", "company_already_emailed_today"]
+    assert again.blocked[second] == ["company_already_emailed_today"]
+
+
+def test_unresolved_claim_counts_for_domain_cap(gcfg: GuardrailsConfig) -> None:
+    cfg = with_cap(gcfg, 1)
+    store, (_, second) = setup(cfg, n_founders=2, same_company=False,
+                               store=FailFirstSentUpdateStore())  # fmt: skip
+    mailer = FakeMailer()
+    assert sender(store, cfg, mailer).run().error is not None
+    again = sender(store, cfg, mailer).run()
+    assert len(mailer.sent) == 1
+    assert again.blocked[second] == ["domain_cap"]
+    timed_out, (_, other) = setup(cfg, n_founders=2, same_company=False)
+    assert sender(timed_out, cfg, FakeMailer(fail=True)).run().error is not None
+    mailer2 = FakeMailer()
+    assert sender(timed_out, cfg, mailer2).run().blocked[other] == ["domain_cap"]
+    assert mailer2.sent == []  # a failed mailer call may still have been delivered
 
 
 def test_mailer_error_leaves_attempt_and_blocks_resend(gcfg: GuardrailsConfig) -> None:
@@ -329,7 +371,7 @@ def test_mailer_error_leaves_attempt_and_blocks_resend(gcfg: GuardrailsConfig) -
     mailer = FakeMailer()
     again = sender(store, gcfg, mailer).run()
     assert mailer.sent == []  # the failed request may have reached AgentMail
-    assert again.blocked[did] == ["send_attempt_unresolved"]
+    assert again.blocked[did] == ["send_attempt_unresolved", "company_already_emailed_today"]
     assert again.unresolved == [did]
 
 
