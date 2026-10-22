@@ -11,12 +11,23 @@ Per approved, unsent email draft (founders in pitch order):
      the counters treat unresolved claims as sent)
   3. re-verify the address right before sending; invalid -> blocked, founder marked invalid;
      no verifier or a skipped check -> blocked (no_verifier / reverify_skipped)
+  3b. re-read the draft and the founder, re-check suppression and can_send_email: an
+     opt-out saved by sync-replies during the verifier call blocks the send. A changed
+     address blocks too (email_changed_since_verify): it was never verified.
   4. claim: write send_key (`record_id:send`) + send_attempt_at to the store
   5. send exactly compose_email_body(body + sign-off) with the List-Unsubscribe header and
      an Idempotency-Key derived from send_key
   6. record sent_at, sent_from, message_id; founder stage -> send
 A store or mailer error stops the whole run (no retry loop). A claimed draft without sent_at
 is "unresolved" and is blocked on every later run until the operator resolves it.
+
+Counters: the day's rows are read once per local day (Asia/Kolkata) and updated in memory
+after each claim. Every row of one local day is at or after local midnight, which is inside
+`build_now - 24h`, so one build per day sees all an every-draft rebuild would.
+
+sync-replies does not take the `send` lock: suppressions are add-only and are re-read right
+before the claim, and the lock is non-blocking, so sharing it would make sync-replies fail
+(and opt-outs wait) whenever a send run is in progress. Phase 2 serializes via Temporal.
 """
 
 from __future__ import annotations
@@ -24,7 +35,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from outreach.adapters.email import Verifier
 from outreach.adapters.lock import RunLock
@@ -36,12 +47,12 @@ from outreach.domain.models import Draft, Founder
 from outreach.domain.stages import idempotency_key
 from outreach.errors import NotFoundError, OutreachError
 from outreach.guardrails import (
-    EmailCounters,
     build_email_counters,
     can_send_email,
     compose_email_body,
     is_agentmail,
     list_unsubscribe_headers,
+    local_day,
     sending_domain,
 )
 from outreach.log import log_context
@@ -72,6 +83,15 @@ def check_sending_domain(domain: str, cfg: GuardrailsConfig, dns: DnsResolver | 
     except OutreachError as exc:
         reasons.append(f"dns_error:{type(exc).__name__}")
     return reasons
+
+
+@dataclass
+class _Day:
+    """Rows counted toward one local day: sent drafts, unresolved claims (as sent at
+    send_attempt_at), this run's claims and dry-run previews."""
+
+    day: date
+    rows: list[Draft]
 
 
 @dataclass
@@ -123,32 +143,27 @@ class Sender:
         rows.sort(key=lambda r: (r[1].company_id, r[1].pitch_rank or 99))
         return rows, orphans
 
-    def _counters(
-        self, now: datetime, extra: list[tuple[Draft, Founder]] | None = None
-    ) -> EmailCounters:
-        """Today's counts. A sent draft whose founder record is gone still counts against
-        the domain cap (company UNKNOWN_COMPANY). `extra` = dry-run previews, counted as sent.
-        An unresolved claim (send_attempt_at set, sent_at empty) may have been delivered, so
-        it counts as sent at send_attempt_at from the current sender address."""
+    def _load_day(self, now: datetime, founders: dict[str, Founder]) -> _Day:
+        """The rows that count toward the local day of `now`, read once per day.
+        A sent draft whose founder record is gone still counts against the domain cap
+        (company UNKNOWN_COMPANY). An unresolved claim (send_attempt_at set, sent_at empty)
+        may have been delivered, so it counts as sent at send_attempt_at from the current
+        sender address. Founders come from the shared cache first; missing ones are fetched."""
         since = now - timedelta(days=1)
-        sent = self._store.list_drafts(sent=True, sent_since=since)
+        rows = self._store.list_drafts(sent=True, sent_since=since)
         sender = self._mailer.sender_address
         for d in self._store.list_drafts(sent=False):
             if d.channel is Channel.EMAIL and d.send_attempt_at and d.send_attempt_at > since:
-                sent.append(d.model_copy(update={"sent_at": d.send_attempt_at,
+                rows.append(d.model_copy(update={"sent_at": d.send_attempt_at,
                                                  "sent_from": d.sent_from or sender}))  # fmt: skip
-        founders: dict[str, Founder] = {}
-        for d, f in extra or []:
-            sent.append(d)
-            founders[d.founder_id] = f
-        for d in sent:
+        for d in rows:
             if d.founder_id in founders:
                 continue
             try:
                 founders[d.founder_id] = self._store.get_founder(d.founder_id)
             except NotFoundError:
                 continue
-        return build_email_counters(sent, founders, now, self._cfg)
+        return _Day(day=local_day(now, self._cfg), rows=rows)
 
     def text_for(self, d: Draft) -> str:
         body = d.body.rstrip()
@@ -182,13 +197,19 @@ class Sender:
             for d, _ in queue:
                 report.blocked[d.id or "?"] = ["sending_domain_not_ready"]
             return report
-        previewed: list[tuple[Draft, Founder]] = []  # dry run: counted as if sent
+        previewed: list[Draft] = []  # dry run: counted as if sent, in memory only
+        founders: dict[str, Founder] = {f.id: f for _, f in queue if f.id}
+        day: _Day | None = None
         for d, founder in queue:
             did = d.id or "?"
-            # Fresh clock and counters for every decision: a run that crosses local midnight
-            # counts against the new day, and caps include everything sent so far.
+            # Fresh clock for every decision: a run that crosses local midnight counts
+            # against the new day. The day's rows are read once per local day and updated
+            # in memory after each claim / preview, so caps include everything so far.
             now = self._now()
-            counters = self._counters(now, extra=previewed)
+            if day is None or local_day(now, self._cfg) != day.day:
+                day = self._load_day(now, founders)
+                day.rows.extend(previewed)  # previews are never stored: re-add them
+            counters = build_email_counters(day.rows, founders, now, self._cfg)
             with log_context(founder_id=founder.id, company_id=founder.company_id, stage="send"):
                 suppressed = self._store.is_suppressed(
                     email=founder.email, founder_id=founder.id,
@@ -204,7 +225,8 @@ class Sender:
                 if dry_run:
                     report.previewed.append(did)
                     shown = d.model_copy(update={"sent_at": now, "sent_from": sender})
-                    previewed.append((shown, founder))  # in memory only, never stored
+                    previewed.append(shown)  # in memory only, never stored
+                    day.rows.append(shown)
                     continue
                 if not founder.email or d.id is None:  # can_send_email blocks no_email
                     continue
@@ -220,17 +242,36 @@ class Sender:
                 if check.skipped:  # not checked (budget used up / not configured)
                     report.blocked[did] = ["reverify_skipped"]
                     continue
-                # Re-read right before the claim: another run (or the operator) may have
-                # claimed, sent or un-approved it since the queue was built.
+                # Re-read draft and founder right before the claim: the verifier call can take
+                # minutes, and meanwhile another run (or the operator) may have claimed, sent
+                # or un-approved the draft, or sync-replies may have saved an opt-out.
+                verified = founder.email
                 try:
                     d = self._store.get_draft(d.id)
                 except OutreachError as exc:
                     report.error = f"could not re-read {did} before sending: {type(exc).__name__}"
                     log.error("send_reread_failed_stopping", extra={"error": type(exc).__name__})
                     return report
+                try:
+                    founder = self._store.get_founder(d.founder_id)
+                except NotFoundError:
+                    report.blocked[did] = ["founder_not_found"]
+                    continue
+                except OutreachError as exc:
+                    report.error = (f"could not re-read founder for {did} before sending: "
+                                    f"{type(exc).__name__}")  # fmt: skip
+                    log.error("send_reread_failed_stopping", extra={"error": type(exc).__name__})
+                    return report
+                if (founder.email or "").lower() != verified.lower():
+                    report.blocked[did] = ["email_changed_since_verify"]  # never re-verified
+                    continue
+                suppressed = self._store.is_suppressed(
+                    email=founder.email, founder_id=founder.id,
+                    linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+                )  # fmt: skip
                 decision = can_send_email(d, founder, counters, now, cfg=self._cfg,
                                           sender_address=sender, suppressed=suppressed)  # fmt: skip
-                if not decision.allowed or d.id is None:
+                if not decision.allowed or d.id is None or not founder.email:
                     report.blocked[did] = list(decision.reasons)
                     if "send_attempt_unresolved" in decision.reasons:
                         report.unresolved.append(did)
@@ -245,6 +286,10 @@ class Sender:
                     report.error = f"could not claim {did} before sending: {type(exc).__name__}"
                     log.error("send_claim_failed_stopping", extra={"error": type(exc).__name__})
                     return report  # nothing was mailed for this draft
+                # the claim counts as sent from now on (an unresolved claim counts the same)
+                day.rows.append(d.model_copy(update={"sent_at": now, "sent_from": sender}))
+                if founder.id:
+                    founders[founder.id] = founder
                 try:
                     msg = self._mailer.send(
                         to=founder.email, subject=d.subject or "", text=self.text_for(d),

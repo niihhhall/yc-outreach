@@ -457,6 +457,66 @@ def test_draft_claimed_by_other_run_is_skipped(gcfg: GuardrailsConfig) -> None:
     assert report.blocked[did] == ["send_attempt_unresolved"]
 
 
+class OptOutDuringVerify(FakeVerifier):
+    """sync-replies records an opt-out while the (slow) verifier call is in flight."""
+
+    def __init__(self, store: InMemoryStore, founder_id: str) -> None:
+        super().__init__()
+        self.store = store
+        self.founder_id = founder_id
+
+    def verify(self, email: str) -> Verification:
+        f = self.store.get_founder(self.founder_id)
+        self.store.add_suppression(suppression_for(f, SuppressionReason.UNSUBSCRIBE, NOW))
+        return super().verify(email)
+
+
+def test_opt_out_during_reverify_blocks_send(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    fid = store.get_draft(did).founder_id
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer, OptOutDuringVerify(store, fid)).run()
+    assert mailer.sent == []
+    assert report.sent == []
+    assert "suppressed" in report.blocked[did]
+    assert store.get_draft(did).send_attempt_at is None  # never claimed
+
+
+class CountingStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: Counter[str] = Counter()
+
+    def list_drafts(self, **kw: Any) -> Any:
+        self.calls["list_drafts"] += 1
+        return super().list_drafts(**kw)
+
+    def get_founder(self, id: str) -> Any:
+        self.calls["get_founder"] += 1
+        return super().get_founder(id)
+
+
+def test_counters_built_once_per_local_day(gcfg: GuardrailsConfig) -> None:
+    cfg = with_cap(gcfg, 2)
+    store, ids = setup(cfg, n_founders=6, same_company=False, store=CountingStore())
+    assert isinstance(store, CountingStore)
+    store.calls.clear()
+    ticks = iter(datetime(2026, 10, 21, 18, 29, tzinfo=UTC) + timedelta(minutes=2 * i)
+                 for i in range(100))  # 23:59 Asia/Kolkata, then 2 minutes per call  # fmt: skip
+    report = sender(store, cfg, now=lambda: next(ticks)).run()
+    assert len(report.sent) == 3
+    days: Counter[Any] = Counter()
+    for did in report.sent:
+        at = store.get_draft(did).sent_at
+        assert at is not None
+        days[at.astimezone(cfg.tz).date()] += 1
+    assert sorted(days.values()) == [1, 2]  # caps hold across local midnight
+    for did in set(ids) - set(report.sent):
+        assert report.blocked[did] == ["domain_cap"]
+    assert store.calls["list_drafts"] <= 5  # 1 queue + 2 reads per day build x 2 days
+    assert store.calls["get_founder"] <= 12
+
+
 # ---------- AgentMail + DNS clients ----------
 
 
