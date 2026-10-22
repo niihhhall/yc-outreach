@@ -41,6 +41,7 @@ from outreach.domain.email import (
 )
 from outreach.domain.enums import Confidence, EmailSource, EmailStatus, RecordKind, Stage
 from outreach.domain.models import Company, Founder, StageResult
+from outreach.domain.stages import is_done
 from outreach.errors import OutreachError
 
 log = logging.getLogger(__name__)
@@ -343,15 +344,23 @@ class EmailWaterfall:
         return run_stage(self._store, RecordKind.FOUNDER, founder_id, Stage.VERIFY, work)
 
     def run(self, company_ids: list[str] | None = None) -> dict[str, StageResult]:
-        """Founders not yet verified, of the given companies or of all researched companies."""
+        """Founders of the given companies, or by default every founder still missing the
+        lookup (stage before verify) of any researched company, whatever the company's own
+        stage: a run that failed or had no verifier key is picked up next time. Founders
+        already verified are skipped (no credits spent twice)."""
+        only_pending = company_ids is None
         if company_ids is None:
             company_ids = [
-                c.id for c in self._store.list_companies(Stage.RESEARCH) if c.id is not None
+                c.id
+                for c in self._store.list_companies()
+                if c.id is not None and is_done(c.stage, Stage.RESEARCH)
             ]
         results: dict[str, StageResult] = {}
         for cid in company_ids:
             for founder in self._store.list_founders(cid):
                 if founder.id is None:
+                    continue
+                if only_pending and is_done(founder.stage, Stage.VERIFY):
                     continue
                 try:
                     results[founder.id] = self.process_founder(founder.id)

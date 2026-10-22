@@ -2,8 +2,12 @@
 
 intake (file URLs + rows pasted in Airtable) -> research -> emails -> brief + plan
 -> (only with draft=True) draft + gate for companies at stage plan.
-Each stage only picks up records the previous stage finished, so a re-run continues where
-it stopped and never repeats finished work. One company failing never stops the others.
+Each stage picks up what is still missing, not just records at the previous stage:
+founders without a finished email lookup (whatever their company's stage) and researched
+companies not yet planned. A failed run or a missing key is retried on the next run, and a
+finished stage is skipped (key record_id:stage), so no work or credit is spent twice.
+Brief does not wait for emails (it reads facts only); plan does (see BriefAndPlan).
+One company failing never stops the others.
 Nothing is ever sent: sending stays `outreach send --approved`.
 """
 

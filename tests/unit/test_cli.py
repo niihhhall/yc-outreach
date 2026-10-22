@@ -58,6 +58,37 @@ def test_run_command_uses_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert missing.exit_code == 2
 
 
+def test_memory_store_pipeline_shares_one_store(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+) -> None:
+    # G5: with providers.store = memory every stage must see what intake created.
+    from outreach.config import load_config
+    from outreach.errors import ConfigError
+    from outreach.services import factory
+    from tests.unit.test_email_waterfall import FakeVerifier
+    from tests.unit.test_intake import EXAMPLE, FakeDirectory, FakePages
+
+    def off(*_a: Any, **_kw: Any) -> Any:
+        raise ConfigError("off in this test")
+
+    edit_yaml(config_dir / "settings.yaml", **{"providers.store": "memory"})
+    monkeypatch.setattr(factory, "build_directory", lambda _cfg: FakeDirectory())
+    monkeypatch.setattr(factory, "build_page_reader", lambda _cfg: FakePages(EXAMPLE))
+    monkeypatch.setattr(factory, "build_llm", off)
+    monkeypatch.setattr(factory, "build_researcher", off)
+    monkeypatch.setattr(factory, "build_verifier", lambda _c, _e: (FakeVerifier({}), []))
+    monkeypatch.setattr(factory, "build_email_sources", lambda _c, _e: ([], [], []))
+    monkeypatch.setattr(factory, "build_finders", lambda _c, _e: ([], []))
+    monkeypatch.setattr(factory, "build_guess_verifier", lambda _c, _e: None)
+    cfg = load_config(config_dir)
+    assert cfg.settings.providers.store == "memory"
+    pipeline, _warnings = cli.get_pipeline(cfg, EnvSettings())
+    result = pipeline.run(["https://www.ycombinator.com/companies/example-co"])
+    assert len(result.intake.created) == 1
+    assert result.stages["research"] == {"ok": 1, "skipped": 0, "failed": 0}
+    assert result.stages["emails"] == {"ok": 4, "skipped": 0, "failed": 0}
+
+
 def test_send_requires_approved_flag() -> None:
     result = runner.invoke(cli.app, ["send", *CFG])
     assert result.exit_code == 2
