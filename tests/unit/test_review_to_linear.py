@@ -727,3 +727,12 @@ def test_missing_linear_key_fails(
 @pytest.mark.usefixtures("env")
 def test_main_without_pr_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
     assert rtl.main([], opener=Opener({})) == 0
+
+
+@pytest.mark.parametrize("label", [None, {}, {"id": None}, {"id": ""}])
+def test_label_create_without_id_raises_linear_error(label: Any) -> None:
+    no_labels = {"data": {"issueLabels": {"nodes": []}}}
+    created = {"data": {"issueLabelCreate": {"success": True, "issueLabel": label}}}
+    client = rtl.LinearClient(KEY, opener=Opener([no_labels, created]))
+    with pytest.raises(rtl.LinearError, match="no label id"):
+        client.find_or_create_label()

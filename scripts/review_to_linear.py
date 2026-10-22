@@ -425,7 +425,10 @@ class LinearClient:
         created = self._mutate(
             M_LABEL_CREATE, {"name": LABEL_NAME, "color": LABEL_COLOR}, "issueLabelCreate"
         )
-        return str((created.get("issueLabel") or {})["id"])
+        label_id = (created.get("issueLabel") or {}).get("id")
+        if not isinstance(label_id, str) or not label_id:
+            raise self._fail("issueLabelCreate returned no label id")
+        return label_id
 
     def add_label(self, issue_id: str, label_id: str) -> None:
         self._mutate(M_ADD_LABEL, {"id": issue_id, "labelId": label_id}, "issueAddLabel")
