@@ -1,0 +1,86 @@
+"""AgentMail sender (https://docs.agentmail.to/api-reference/inboxes/messages/send).
+
+POST /v0/inboxes/{inbox_id}/messages/send, Bearer auth, plain text only (no tracking pixel).
+A send is NOT retried after the request may have reached AgentMail (no idempotency key in
+the API), so a timeout never causes a duplicate email: it fails loudly instead.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Final
+from urllib.parse import quote
+
+import httpx
+
+from outreach.adapters.mailer import SentMessage
+from outreach.errors import AuthError, ConfigError, VendorError
+from outreach.services.http import RetryPolicy, send_with_retry
+
+log = logging.getLogger(__name__)
+
+API: Final = "https://api.agentmail.to/v0"
+VENDOR: Final = "agentmail"
+
+
+class AgentMailMailer:
+    def __init__(
+        self,
+        api_key: str | None,
+        inbox: str | None,
+        *,
+        client: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise ConfigError("AGENTMAIL_API_KEY is missing")
+        if not inbox or "@" not in inbox:
+            raise ConfigError("AGENTMAIL_INBOX is missing (the sending inbox address)")
+        domain = inbox.strip().lower().rsplit("@", 1)[1]
+        if domain == "agentmail.to" or domain.endswith(".agentmail.to"):
+            raise ConfigError(
+                "AGENTMAIL_INBOX must be on your warmed custom domain, not agentmail.to"
+            )
+        self._inbox = inbox.strip().lower()
+        self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
+        self._client = client or httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
+        # POST: only retried when the connection was never made (idempotent=False).
+        self._policy = RetryPolicy(max_retries=2)
+        self._sleep = sleep
+
+    @property
+    def sender_address(self) -> str:
+        return self._inbox
+
+    def send(
+        self,
+        *,
+        to: str,
+        subject: str,
+        text: str,
+        headers: Mapping[str, str],
+        labels: list[str],
+    ) -> SentMessage:
+        body: dict[str, Any] = {
+            "to": [to], "subject": subject, "text": text,
+            "headers": dict(headers), "labels": labels,
+        }  # fmt: skip
+        url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages/send"
+        request = self._client.build_request("POST", url, json=body, headers=self._headers)
+        resp = send_with_retry(
+            self._client, request, vendor=VENDOR, policy=self._policy, idempotent=False,
+            sleep=self._sleep,
+        )  # fmt: skip
+        if resp.status_code in (401, 403):
+            raise AuthError(f"agentmail rejected the API key ({resp.status_code})")
+        if resp.status_code != 200:
+            code = ""
+            with contextlib.suppress(ValueError):
+                code = str(resp.json().get("code") or resp.json().get("name") or "")
+            raise VendorError(VENDOR, resp.status_code, code or "send failed", retryable=False)
+        data = resp.json()
+        log.info("email_sent", extra={"vendor": VENDOR})
+        return SentMessage(message_id=str(data["message_id"]), thread_id=data.get("thread_id"))

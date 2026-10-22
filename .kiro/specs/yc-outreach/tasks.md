@@ -12,7 +12,7 @@
 - [x] 9 Actions brief + plan · R5 R6 · skill: account-brief
 - [x] 10 Action draft · R7 · skill: outreach-copy
 - [x] 11 Action gate (rules only, no Jev) · R8 · skill: draft-gate
-- [ ] 12 CLI `run | status | send --approved`; Slack approval message · R9 R10 · skill: code-review-and-quality
+- [x] 12 CLI `run | status | send --approved`; Slack approval message · R9 R10 · skill: code-review-and-quality
 - [ ] 13 Run on 6 companies; review; send approved emails; log results · skill: crystallize
 
 ## Phase 2: production (20/day)

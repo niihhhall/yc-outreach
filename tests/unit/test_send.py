@@ -1,0 +1,248 @@
+"""Send stage with fakes: no real email is ever sent. Synthetic data only."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+
+from outreach.actions.send import Sender, check_sending_domain
+from outreach.adapters.email import Verification
+from outreach.adapters.mailer import SentMessage
+from outreach.config import GuardrailsConfig
+from outreach.domain import Channel, Confidence, EmailStatus, GateResult, Stage, SuppressionReason
+from outreach.domain.models import suppression_for
+from outreach.errors import ConfigError, VendorError
+from outreach.services.agentmail import AgentMailMailer
+from outreach.services.memory_store import InMemoryStore
+from outreach.services.notify import GoogleDoh
+from tests.conftest import SENDER, make_company, make_draft, make_founder
+from tests.unit.test_airtable import Recorder
+
+NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
+
+
+class FakeMailer:
+    def __init__(self, fail: bool = False) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.fail = fail
+
+    @property
+    def sender_address(self) -> str:
+        return SENDER
+
+    def send(self, *, to: str, subject: str, text: str, headers: Mapping[str, str],
+             labels: list[str]) -> SentMessage:  # fmt: skip
+        if self.fail:
+            raise VendorError("agentmail", 500, "down", retryable=False)
+        self.sent.append({"to": to, "subject": subject, "text": text, "headers": dict(headers)})
+        return SentMessage(message_id=f"msg-{len(self.sent)}")
+
+
+class FakeDns:
+    def __init__(self, records: dict[str, list[str]]) -> None:
+        self.records = records
+
+    def txt(self, name: str) -> list[str]:
+        return self.records.get(name, [])
+
+
+GOOD_DNS = FakeDns({"send.example.com": ["v=spf1 include:mail.example.net ~all"],
+                    "_dmarc.send.example.com": ["v=DMARC1; p=none"]})  # fmt: skip
+
+
+class FakeVerifier:
+    def __init__(self, status: EmailStatus = EmailStatus.VALID) -> None:
+        self.status = status
+        self.calls: list[str] = []
+
+    def verify(self, email: str) -> Verification:
+        self.calls.append(email)
+        return Verification(self.status, "fake")
+
+
+def setup(gcfg: GuardrailsConfig, *, n_founders: int = 1, same_company: bool = True,
+          **draft_kw: Any) -> tuple[InMemoryStore, list[str]]:  # fmt: skip
+    store = InMemoryStore()
+    ids = []
+    for i in range(n_founders):
+        slug = "example-co" if same_company else f"example-co-{i}"
+        c = store.find_company_by_yc_url(f"https://www.ycombinator.com/companies/{slug}")
+        if c is None:
+            c = store.create_company(
+                make_company(yc_url=f"https://www.ycombinator.com/companies/{slug}")
+            )
+        assert c.id is not None
+        f = store.create_founder(make_founder(
+            id=None, company_id=c.id, name=f"Ada{i} Example", email=f"ada{i}@example.com",
+            pitch_rank=i + 1, stage=Stage.GATE))  # fmt: skip
+        assert f.id is not None
+        kw = {"gate_result": GateResult.PASS, "approved": True, **draft_kw}
+        d = store.create_draft(make_draft(id=None, founder_id=f.id, **kw))
+        assert d.id is not None
+        ids.append(d.id)
+    return store, ids
+
+
+def sender(store: InMemoryStore, gcfg: GuardrailsConfig, mailer: Any = None,
+           verifier: Any = None, dns: Any = GOOD_DNS) -> Sender:  # fmt: skip
+    return Sender(store, mailer or FakeMailer(), gcfg, sender_name="Sam Sender",
+                  verifier=verifier, dns=dns, now=lambda: NOW)  # fmt: skip
+
+
+def test_sends_approved_with_footer_header_and_records(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    v = FakeVerifier()
+    report = sender(store, gcfg, mailer, v).run()
+    assert report.sent == [did]
+    msg = mailer.sent[0]
+    assert msg["to"] == "ada0@example.com"
+    assert "Sam Sender" in msg["text"]
+    assert gcfg.compliance.unsubscribe_text in msg["text"]
+    assert gcfg.compliance.postal_address in msg["text"]
+    assert msg["headers"]["List-Unsubscribe"].startswith("<mailto:")
+    assert v.calls == ["ada0@example.com"]  # re-verified right before sending
+    d = store.get_draft(did)
+    assert (d.message_id, d.sent_from, d.sent_at) == ("msg-1", SENDER, NOW)
+    assert store.get_founder(d.founder_id).stage is Stage.SEND
+    again = sender(store, gcfg, mailer).run()
+    assert again.sent == []  # already sent: never twice
+    assert len(mailer.sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"),
+    [
+        ({"approved": False}, None),  # not in the queue at all
+        ({"gate_result": None}, "not_gated"),
+        ({"body": "Hi {{proof}} 15 min Thu?"}, "placeholder"),
+        ({"body": "Hi Ada \u2014 15 min Thu?"}, "dash"),
+    ],
+)
+def test_blocked_drafts_never_send(
+    gcfg: GuardrailsConfig, kw: dict[str, Any], reason: str | None
+) -> None:
+    store, (did,) = setup(gcfg, **kw)
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run()
+    assert mailer.sent == []
+    if reason:
+        assert reason in report.blocked[did]
+
+
+def test_social_drafts_are_not_emailed(gcfg: GuardrailsConfig) -> None:
+    store, _ = setup(gcfg, channel=Channel.LI_DM, subject=None)
+    mailer = FakeMailer()
+    sender(store, gcfg, mailer).run()
+    assert mailer.sent == []
+
+
+def test_suppressed_and_low_confidence_blocked(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    f = store.get_founder(store.get_draft(did).founder_id)
+    store.add_suppression(suppression_for(f, SuppressionReason.UNSUBSCRIBE, NOW))
+    report = sender(store, gcfg).run()
+    assert "suppressed" in report.blocked[did]
+    store2, (did2,) = setup(gcfg)
+    f2 = store2.get_founder(store2.get_draft(did2).founder_id)
+    f2.confidence = Confidence.LOW
+    store2.update_founder(f2)
+    assert "confidence_low" in sender(store2, gcfg).run().blocked[did2]
+
+
+def test_one_founder_per_company_per_day(gcfg: GuardrailsConfig) -> None:
+    store, (first, second) = setup(gcfg, n_founders=2)
+    report = sender(store, gcfg).run()
+    assert report.sent == [first]
+    assert "company_already_emailed_today" in report.blocked[second]
+
+
+def test_reverify_invalid_blocks_and_marks(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer, FakeVerifier(EmailStatus.INVALID)).run()
+    assert report.blocked[did] == ["reverify_invalid"]
+    assert mailer.sent == []
+    assert store.get_founder(store.get_draft(did).founder_id).email_status is EmailStatus.INVALID
+
+
+@pytest.mark.parametrize(
+    ("dns", "problem"),
+    [
+        (FakeDns({"_dmarc.send.example.com": ["v=DMARC1; p=none"]}), "no_spf"),
+        (FakeDns({"send.example.com": ["v=spf1 ~all"]}), "no_dmarc"),
+        (None, "dns_not_checked"),
+    ],
+)
+def test_domain_not_ready_blocks_everything(gcfg: GuardrailsConfig, dns: Any, problem: str) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer, dns=dns).run()
+    assert problem in report.domain_problems
+    assert report.blocked[did] == ["sending_domain_not_ready"]
+    assert mailer.sent == []
+
+
+def test_dkim_checked_when_selector_set(gcfg: GuardrailsConfig) -> None:
+    cfg = gcfg.model_copy(update={"email": gcfg.email.model_copy(update={"dkim_selector": "s1"})})
+    assert "no_dkim" in check_sending_domain("send.example.com", cfg, GOOD_DNS)
+    ok = FakeDns({**GOOD_DNS.records, "s1._domainkey.send.example.com": ["v=DKIM1; p=MIIB"]})
+    assert check_sending_domain("send.example.com", cfg, ok) == []
+
+
+def test_dry_run_sends_nothing(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run(dry_run=True)
+    assert report.previewed == [did]
+    assert mailer.sent == []
+    assert store.get_draft(did).sent_at is None
+
+
+def test_mailer_error_stops_the_run(gcfg: GuardrailsConfig) -> None:
+    store, (first, _) = setup(gcfg, n_founders=2, same_company=False)
+    report = sender(store, gcfg, FakeMailer(fail=True)).run()
+    assert report.sent == []
+    assert report.error is not None
+    assert store.get_draft(first).sent_at is None
+
+
+# ---------- AgentMail + DNS clients ----------
+
+
+def test_agentmail_request(tmp_path: Any) -> None:
+    rec = Recorder(httpx.Response(200, json={"message_id": "m1", "thread_id": "t1"}))
+    m = AgentMailMailer("am-key", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    out = m.send(to="bo@example.com", subject="Hi", text="Body", headers={"X": "1"}, labels=["a"])
+    assert out.message_id == "m1"
+    req = rec.requests[0]
+    assert str(req.url) == "https://api.agentmail.to/v0/inboxes/ada@send.example.com/messages/send"
+    assert req.headers["Authorization"] == "Bearer am-key"
+    assert rec.body() == {"to": ["bo@example.com"], "subject": "Hi", "text": "Body",
+                          "headers": {"X": "1"}, "labels": ["a"]}  # fmt: skip
+
+
+def test_agentmail_never_retries_server_errors_and_rejects_agentmail_inbox() -> None:
+    rec = Recorder(httpx.Response(500))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    with pytest.raises(VendorError):
+        m.send(to="b@example.com", subject="s", text="t", headers={}, labels=[])
+    assert len(rec.requests) == 1  # a POST that may have arrived is never re-sent
+    with pytest.raises(ConfigError, match=r"agentmail\.to"):
+        AgentMailMailer("k", "me@agentmail.to")
+
+
+def test_google_doh_txt() -> None:
+    rec = Recorder(httpx.Response(200, json={"Status": 0, "Answer": [
+        {"type": 16, "data": '"v=spf1 " "include:x.example ~all"'},
+        {"type": 5, "data": "alias.example."},
+    ]}))  # fmt: skip
+    out = GoogleDoh(client=httpx.Client(transport=httpx.MockTransport(rec))).txt("example.com")
+    assert out == ["v=spf1 include:x.example ~all"]
+    assert rec.requests[0].url.params["type"] == "TXT"

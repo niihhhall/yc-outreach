@@ -14,7 +14,7 @@ Agent pipeline: YC company URLs → founders, verified emails, briefs, and outre
 7. `uv run outreach send --approved`
 8. Someone unsubscribes or says no: `uv run outreach suppress --email <addr> --reason unsubscribe`.
 
-`run`, `status` and `send` are stubs until T12.
+Stages one at a time: `intake`, `research`, `emails`, `brief`, `draft --company-id ID`, `gate --company-id ID`. Then `status`, `notify` (approval summary) and `send --approved [--dry-run]`. Only `run` (all stages in one go) is still a stub.
 
 ## Develop
 ```

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 
@@ -15,6 +15,8 @@ from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
+from outreach.actions.send import Sender
+from outreach.adapters.email import Verifier
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
 from outreach.domain.enums import Stage, SuppressionReason
@@ -429,11 +431,54 @@ def gate(
         raise typer.Exit(1)
 
 
+def company_status(store: Store) -> list[dict[str, Any]]:
+    """One row per company: stage, founders, emails, drafts by gate result, approved, sent."""
+    rows = []
+    for c in store.list_companies():
+        if c.id is None:
+            continue
+        founders = store.list_founders(c.id)
+        drafts = [d for f in founders if f.id for d in store.list_drafts(founder_id=f.id)]
+        sendable = sum(
+            1 for f in founders if f.email and f.confidence and f.confidence.value != "low"
+        )
+        rows.append({
+            "id": c.id, "name": c.name, "stage": c.stage.value if c.stage else "-",
+            "founders": len(founders), "emails": sendable, "drafts": len(drafts),
+            "pass": sum(1 for d in drafts if d.gate_result and d.gate_result.value == "pass"),
+            "human": sum(1 for d in drafts if d.gate_result and d.gate_result.value == "human"),
+            "approved": sum(1 for d in drafts if d.approved and d.sent_at is None),
+            "sent": sum(1 for d in drafts if d.sent_at is not None),
+        })  # fmt: skip
+    return rows
+
+
 @app.command()
 def status(config_dir: ConfigDirOpt = None) -> None:
-    """Show pipeline status per company."""
-    _load(config_dir)
-    _not_implemented("status")
+    """Show pipeline status per company (no names or emails printed)."""
+    cfg, env = _load(config_dir)
+    try:
+        rows = company_status(get_store(cfg, env))
+    except OutreachError as exc:
+        _fail(f"status failed: {type(exc).__name__}: {exc}", 1)
+    print(f"{'company':<16}{'stage':<11}{'founders':>9}{'emails':>7}{'drafts':>7}"
+          f"{'pass':>6}{'human':>6}{'approved':>9}{'sent':>6}")  # fmt: skip
+    for r in rows:
+        left = f"{r['name'][:15]:<16}{r['stage']:<11}{r['founders']:>9}{r['emails']:>7}"
+        right = f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['approved']:>9}{r['sent']:>6}"
+        print(left + right)
+
+
+def get_sender(cfg: AppConfig, env: EnvSettings) -> Sender:
+    """Seam for tests."""
+    try:
+        verifier: Verifier | None = factory.build_verifier(cfg, env)[0]
+    except ConfigError:
+        verifier = None
+    return Sender(
+        get_store(cfg, env), factory.build_mailer(cfg, env), cfg.guardrails,
+        sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
+    )  # fmt: skip
 
 
 @app.command()
@@ -441,13 +486,51 @@ def send(
     approved: Annotated[
         bool, typer.Option("--approved", help="Confirm: send only operator-approved drafts.")
     ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Check everything and show what would send.")
+    ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
-    """Send approved email drafts within guardrail caps."""
+    """Send approved email drafts, only if every guardrail passes."""
     if not approved:
         _fail("refusing to send: pass --approved", 2)
-    _load(config_dir)
-    _not_implemented("send")
+    cfg, env = _load(config_dir)
+    try:
+        sender = get_sender(cfg, env)
+        report = sender.run(dry_run=dry_run)
+    except OutreachError as exc:
+        _fail(f"send failed: {type(exc).__name__}: {exc}", 1)
+    if report.domain_problems:
+        print(f"sending domain not ready: {', '.join(report.domain_problems)}")
+    for did in report.sent:
+        print(f"{'sent':<10} {did}")
+    for did in report.previewed:
+        print(f"{'would send':<10} {did}")
+    for did, reasons in report.blocked.items():
+        print(f"{'blocked':<10} {did}  {', '.join(reasons)}")
+    if report.error:
+        print(f"stopped: {report.error}")
+    mode = "dry run" if dry_run else "send"
+    print(f"{mode}: {len(report.sent)} sent, {len(report.previewed)} would send, "
+          f"{len(report.blocked)} blocked")  # fmt: skip
+    if report.error:
+        raise typer.Exit(1)
+
+
+@app.command()
+def notify(config_dir: ConfigDirOpt = None) -> None:
+    """Post the approval summary (Slack if configured, else here)."""
+    cfg, env = _load(config_dir)
+    try:
+        rows = company_status(get_store(cfg, env))
+        waiting = [r for r in rows if r["drafts"] and r["approved"] + r["sent"] < r["drafts"]]
+        lines = ["Drafts waiting for approval (Airtable > drafts, tick `approved`):"]
+        lines += [f"- {r['name']}: {r['pass']} pass, {r['human']} need review" for r in waiting]
+        if not waiting:
+            lines = ["No drafts waiting for approval."]
+        factory.build_notifier(env).post("\n".join(lines))
+    except OutreachError as exc:
+        _fail(f"notify failed: {type(exc).__name__}: {exc}", 1)
 
 
 @app.command()

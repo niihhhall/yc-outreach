@@ -29,9 +29,7 @@ def test_check_config_prints_warnings() -> None:
     assert "warning: guardrails.email.warmed_domains is empty" in result.output
 
 
-@pytest.mark.parametrize(
-    "args", [["run", "--input", "urls.txt"], ["status"], ["send", "--approved"]]
-)
+@pytest.mark.parametrize("args", [["run", "--input", "urls.txt"]])
 def test_stubs_exit_1(args: list[str]) -> None:
     result = runner.invoke(cli.app, [*args, *CFG])
     assert result.exit_code == 1

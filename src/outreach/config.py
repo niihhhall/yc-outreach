@@ -123,6 +123,7 @@ class EmailGuardrails(_Strict):
     send_time: HHMM
     one_founder_per_company_per_day: bool
     warmed_domains: list[str] = Field(default_factory=list)
+    dkim_selector: str | None = None  # e.g. from your mail provider's DNS setup page
 
     @field_validator("warmed_domains")
     @classmethod
