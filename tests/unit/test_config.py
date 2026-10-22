@@ -14,13 +14,20 @@ from tests.conftest import REPO_CONFIG, edit_yaml
 def test_repo_config_loads_with_warnings() -> None:
     cfg = load_config(REPO_CONFIG)
     assert set(cfg.settings.models) == set(ModelRole)
-    assert cfg.settings.copy_.sender_name == "{{your name}}"  # YAML key `copy` -> copy_
+    assert cfg.settings.copy_.sender_name  # YAML key `copy` -> copy_
     assert cfg.guardrails.data.retention_days == 90
     text = "\n".join(cfg.warnings)
-    assert "brain-vision" in text
-    assert "vision-capable" in text
+    assert "unverified" not in text
+    assert cfg.settings.llm.fallback_model == "accounts/fireworks/models/glm-5p3-flash"
     assert "warmed_domains is empty" in text
     assert "postal_address is a placeholder" in text
+
+
+def test_unverified_models_warn(config_dir: Path) -> None:
+    edit_yaml(config_dir / "settings.yaml", models_unverified=["brain-vision"])
+    text = "\n".join(load_config(config_dir).warnings)
+    assert "brain-vision is unverified" in text
+    assert "vision-capable" in text
 
 
 GUARDRAIL_CASES: list[tuple[str, Any]] = [

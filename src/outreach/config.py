@@ -79,6 +79,7 @@ class LLMConfig(_Strict):
     timeout_s: float = Field(default=60.0, gt=0, le=600)
     max_retries: int = Field(default=3, ge=0, le=10)
     max_tokens: int = Field(default=4096, ge=1)
+    fallback_model: str | None = None  # used when a role's model is down or not found
 
 
 class SettingsConfig(_Strict):

@@ -26,7 +26,7 @@ def test_check_config_prints_warnings() -> None:
     result = runner.invoke(cli.app, ["check-config", *CFG])
     assert result.exit_code == 0
     assert "config ok" in result.output
-    assert "vision-capable" in result.output
+    assert "warning: guardrails.email.warmed_domains is empty" in result.output
 
 
 @pytest.mark.parametrize(

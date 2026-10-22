@@ -118,6 +118,38 @@ def test_errors() -> None:
     assert info.value.retryable is True
 
 
+FALLBACK = "accounts/fireworks/models/fallback"
+
+
+def test_fallback_on_outage() -> None:
+    rec = Recorder(*[httpx.Response(503) for _ in range(4)], completion('{"names": ["A"]}'))
+    res = llm(rec, fallback_model=FALLBACK).complete_json(ModelRole.BRAIN_FAST, MSGS, Founders)
+    assert res.model == FALLBACK
+    assert rec.body(-1)["model"] == FALLBACK
+    assert len(rec.requests) == 5
+
+
+def test_fallback_on_model_not_found() -> None:
+    rec = Recorder(httpx.Response(404), completion('{"names": []}'))
+    res = llm(rec, fallback_model=FALLBACK).complete_json(ModelRole.BRAIN_FAST, MSGS, Founders)
+    assert res.model == FALLBACK
+
+
+@pytest.mark.parametrize("status", [400, 401])
+def test_no_fallback_on_bad_request_or_auth(status: int) -> None:
+    rec = Recorder(httpx.Response(status))
+    with pytest.raises((VendorError, AuthError)):
+        llm(rec, fallback_model=FALLBACK).complete_json(ModelRole.BRAIN_FAST, MSGS, Founders)
+    assert len(rec.requests) == 1
+
+
+def test_parse_retry_stays_on_primary() -> None:
+    rec = Recorder(completion("nope"), completion('{"names": []}'))
+    res = llm(rec, fallback_model=FALLBACK).complete_json(ModelRole.BRAIN_FAST, MSGS, Founders)
+    assert res.model == MODELS[ModelRole.BRAIN_FAST]
+    assert {rec.body(i)["model"] for i in range(2)} == {MODELS[ModelRole.BRAIN_FAST]}
+
+
 @pytest.mark.parametrize("key", [None, "", "   "])
 def test_missing_key(key: str | None) -> None:
     with pytest.raises(ConfigError, match="FIREWORKS_API_KEY"):

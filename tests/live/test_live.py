@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import BaseModel
 
+from outreach.adapters.llm import Message
 from outreach.config import EnvSettings, load_config
 from outreach.domain import ModelRole, RecordKind, Stage, SuppressionReason, suppression_for
 from outreach.services.airtable import AirtableStore
@@ -60,3 +61,16 @@ def test_llm_json_per_role(role: ModelRole) -> None:
     )
     res = llm.complete_json(role, [{"role": "user", "content": 'Return {"ok": true}.'}], Echo)
     assert res.value.ok is True
+
+
+def test_llm_fallback_model_works() -> None:
+    _need("FIREWORKS_API_KEY")
+    cfg = load_config(REPO_CONFIG)
+    fallback = cfg.settings.llm.fallback_model
+    assert fallback
+    models = dict.fromkeys(ModelRole, fallback)
+    llm = OpenAICompatLLM(
+        base_url=ENV.LLM_BASE_URL, api_key=ENV.value("FIREWORKS_API_KEY"), models=models
+    )
+    msgs: list[Message] = [{"role": "user", "content": 'Return {"ok": true}.'}]
+    assert llm.complete_json(ModelRole.BRAIN_FAST, msgs, Echo).value.ok is True

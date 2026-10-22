@@ -68,6 +68,7 @@ class OpenAICompatLLM:
         timeout_s: float = 60.0,
         max_retries: int = 3,
         default_max_tokens: int = 4096,
+        fallback_model: str | None = None,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -84,6 +85,9 @@ class OpenAICompatLLM:
         self._client = client or httpx.Client(timeout=httpx.Timeout(timeout_s, connect=10.0))
         self._policy = RetryPolicy(max_retries=max_retries)
         self._max_tokens = default_max_tokens
+        self._fallback = (
+            fallback_model.strip() if fallback_model and fallback_model.strip() else None
+        )
         self._sleep = sleep
 
     def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +107,24 @@ class OpenAICompatLLM:
             raise VendorError(VENDOR, resp.status_code, "request rejected", retryable=False)
         body: dict[str, Any] = resp.json()
         return body
+
+    def _call_with_fallback(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Call the role's model; on outage (retries exhausted) or 404 model, try the fallback once.
+
+        Auth errors and parse failures never switch models.
+        """
+        primary = str(payload["model"])
+        fallback = self._fallback
+        try:
+            return self._call(payload), primary
+        except VendorError as exc:
+            if fallback is None or fallback == primary or not (exc.retryable or exc.status == 404):
+                raise
+            log.warning(
+                "llm_fallback",
+                extra={"primary": primary, "fallback": fallback, "status": exc.status},
+            )
+        return self._call({**payload, "model": fallback}), fallback
 
     def complete_json(
         self,
@@ -125,7 +147,7 @@ class OpenAICompatLLM:
         raw = ""
         started = time.monotonic()
         for attempt in (1, 2):
-            body = self._call(
+            body, model = self._call_with_fallback(
                 {
                     "model": model,
                     "messages": convo,

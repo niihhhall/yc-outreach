@@ -7,23 +7,24 @@ providers:
   store: airtable         # or: memory (dry run, nothing persisted)
   notifier: slack
   gate: rules             # p2: jev
-models:                   # role -> model (Fireworks paths)
-  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash     # TODO verify in Fireworks catalog
-  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash   # TODO verify in Fireworks catalog; must be vision-capable
-  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash   # TODO verify in Fireworks catalog
-  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash    # TODO verify in Fireworks catalog; swap to GLM 5.3 Flash path
-# Roles listed here make `outreach check-config` warn. Remove a role once its model is verified.
-models_unverified: [brain-fast, brain-cheap, brain-vision, brain-writer]
+models:                   # role -> model (Fireworks paths; verified 2026-10-22: JSON mode + image input)
+  brain-fast: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-vision: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-writer: accounts/fireworks/models/deepseek-v4p1-flash-1017
+  brain-cheap: accounts/fireworks/models/deepseek-v4p1-flash-1017
+# Roles listed here make `outreach check-config` warn. Add a role back if you swap to an unchecked model.
+models_unverified: []
 llm:
   timeout_s: 60
   max_retries: 3
   max_tokens: 4096
+  fallback_model: accounts/fireworks/models/glm-5p3-flash   # used if a role's model is down or not found
 limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20
   exa_usd: 0.35
 copy:
-  sender_name: "{{your name}}"
+  sender_name: "Nihal Mishra"
   offer: "{{one-line offer}}"
   gift_url: "{{sheet or Loom link}}"
   proof: "{{one real result with a number}}"

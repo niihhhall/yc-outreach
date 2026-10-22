@@ -27,4 +27,5 @@ def build_llm(cfg: AppConfig, env: EnvSettings) -> LLM:
         timeout_s=llm.timeout_s,
         max_retries=llm.max_retries,
         default_max_tokens=llm.max_tokens,
+        fallback_model=llm.fallback_model,
     )
