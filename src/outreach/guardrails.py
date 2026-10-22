@@ -13,11 +13,11 @@ from typing import Final, Literal
 
 from outreach.config import ComplianceConfig, GuardrailsConfig
 from outreach.domain.enums import Channel, Confidence, EmailStatus, SocialAction
+from outreach.domain.gate import PLACEHOLDER_PATTERNS  # shared with the gate; TBD case-sensitive
 from outreach.domain.models import Draft, Founder
 from outreach.domain.text import find_dashes
 from outreach.errors import GuardrailError
 
-PLACEHOLDER_PATTERNS: Final = ("{{", "[link]", "[number]", "TBD")  # TBD is case-sensitive
 UNKNOWN_COMPANY: Final = "?unknown"
 
 

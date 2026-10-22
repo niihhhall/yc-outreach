@@ -96,6 +96,7 @@ class Draft(Record):
     sent_at: AwareDatetime | None = None
     sent_from: str | None = None  # sender address that sent it
     message_id: str | None = None
+    gate_notes: str | None = None  # failed gate checks, for the operator (Airtable long text)
 
     @model_validator(mode="after")
     def _rules(self) -> Self:

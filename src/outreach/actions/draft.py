@@ -139,6 +139,7 @@ class Drafter:
         if existing:
             d = existing[0]
             d.subject, d.body, d.gate_result, d.approved = subject, body, None, False
+            d.gate_notes = None
             return self._store.update_draft(d)
         return self._store.create_draft(
             Draft(founder_id=founder_id, channel=channel, subject=subject, body=body)

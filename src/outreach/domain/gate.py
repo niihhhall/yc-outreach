@@ -1,0 +1,185 @@
+"""Draft gate rules (R8), P1 = deterministic checks, no LLM. Pure.
+
+Codes:
+  no_fact        no company-specific fact from the brief/facts
+  cta_count      not exactly one call to action (one "?")
+  cta_not_last   text after the call to action
+  over_cap       over the channel cap (words / characters / subject words)
+  no_subject     email without a subject
+  placeholder    {{ }}, [link], [number], TBD
+  dash           em or en dash (strict operator rule)
+  invented_number  a number that is not in the facts or settings.copy
+  banned_phrase  flattery, filler or market claims not backed by facts
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Final
+
+from outreach.domain.enums import Channel
+from outreach.domain.models import Fact
+from outreach.domain.text import find_dashes, word_count
+
+PLACEHOLDER_PATTERNS: Final = ("{{", "[link]", "[number]", "TBD")
+
+CAPS: Final[dict[Channel, tuple[str, int]]] = {
+    Channel.EMAIL: ("words", 150),
+    Channel.LI_NOTE: ("chars", 200),
+    Channel.LI_DM: ("words", 80),
+    Channel.X_DM: ("words", 60),
+}
+SUBJECT_MAX_WORDS: Final = 7
+
+BANNED: Final = (
+    "hope this finds you", "hope you are well", "hope you're well", "just checking in",
+    "game changer", "game-changer", "revolutionary", "best-in-class", "world-class",
+    "most tools", "most workspaces", "most companies", "most teams", "wide surface",
+    "i keep coming back to", "love what you", "huge fan", "amazing", "incredible", "!",
+)  # fmt: skip
+# Numbers the copy rules themselves allow (CTA + trial wording).
+ALLOWED_NUMBERS: Final = frozenset({"15", "2", "1"})
+
+_STOP: Final = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "with",
+        "by",
+        "at",
+        "from",
+        "is",
+        "are",
+        "be",
+        "it",
+        "its",
+        "this",
+        "that",
+        "your",
+        "their",
+        "our",
+        "you",
+        "we",
+        "they",
+        "can",
+        "does",
+        "do",
+        "one",
+        "all",
+        "any",
+        "into",
+        "across",
+        "own",
+        "each",
+        "per",
+        "as",
+        "using",
+        "use",
+        "uses",
+    }
+)
+_TOKEN = re.compile(r"[a-z0-9]+")
+_NUMBER = re.compile(r"\b\d[\d,.]*%?|\b\d+\+")
+_WORDS: Final = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+                 "seven": "7", "eight": "8", "nine": "9", "ten": "10"}  # fmt: skip
+_WORD_NUMBERS = re.compile(r"\b(" + "|".join(_WORDS) + r"|hundred|thousand|million|billion)\b")
+
+
+@dataclass(frozen=True)
+class GateCheck:
+    passed: bool
+    reasons: tuple[str, ...]
+
+
+def _tokens(text: str) -> set[str]:
+    return {t for t in _TOKEN.findall(text.lower()) if len(t) >= 4 and t not in _STOP}
+
+
+def has_fact(body: str, facts: Iterable[Fact], min_overlap: int = 3) -> bool:
+    """At least `min_overlap` distinct content words of one fact appear in the draft."""
+    words = _tokens(body)
+    return any(
+        len(_tokens(f.text) & words) >= min(min_overlap, len(_tokens(f.text))) for f in facts
+    )
+
+
+def _numbers(text: str) -> set[str]:
+    found = {n.rstrip(".,") for n in _NUMBER.findall(text)}
+    found |= {_WORDS.get(w, w) for w in _WORD_NUMBERS.findall(text.lower())}
+    return found
+
+
+def invented_numbers(text: str, facts: Iterable[Fact], copy_text: str) -> set[str]:
+    known = set(ALLOWED_NUMBERS)
+    for f in facts:
+        known |= _numbers(f.text)
+    known |= _numbers(copy_text)
+    return {n for n in _numbers(text) if n not in known and n.rstrip("+%") not in known}
+
+
+def check_draft(
+    channel: Channel,
+    subject: str | None,
+    body: str,
+    facts: list[Fact],
+    *,
+    copy_text: str = "",
+    allowed_numbers_text: str = "",
+) -> GateCheck:
+    """Every failing rule, in a stable order. `allowed_numbers_text` = e.g. team size."""
+    reasons: list[str] = []
+    full = f"{subject or ''}\n{body}"
+    if not has_fact(body, facts):
+        reasons.append("no_fact")
+    questions = body.count("?")
+    if questions != 1:
+        reasons.append("cta_count")
+    else:
+        tail = body[body.index("?") + 1 :].strip()
+        if tail:
+            reasons.append("cta_not_last")
+    unit, cap = CAPS[channel]
+    size = word_count(body) if unit == "words" else len(body)
+    if size > cap or (subject is not None and word_count(subject) > SUBJECT_MAX_WORDS):
+        reasons.append("over_cap")
+    if channel is Channel.EMAIL and not (subject and subject.strip()):
+        reasons.append("no_subject")
+    if any(p in full for p in PLACEHOLDER_PATTERNS):
+        reasons.append("placeholder")
+    if find_dashes(full):
+        reasons.append("dash")
+    if invented_numbers(full, facts, copy_text + " " + allowed_numbers_text):
+        reasons.append("invented_number")
+    low = full.lower()
+    if any(b in low for b in BANNED):
+        reasons.append("banned_phrase")
+    return GateCheck(passed=not reasons, reasons=tuple(dict.fromkeys(reasons)))
+
+
+def describe(reasons: Iterable[str], channel: Channel) -> list[str]:
+    """Human/LLM-readable fix instructions for each failed code."""
+    unit, cap = CAPS[channel]
+    text = {
+        "no_fact": "Mention one specific fact about the company from the facts list.",
+        "cta_count": "Use exactly one question, the call to action. No other question marks.",
+        "cta_not_last": "End with the call to action. Move every other line before it.",
+        "over_cap": f"Stay within {cap} {unit}"
+        + (f"; subject max {SUBJECT_MAX_WORDS} words" if channel is Channel.EMAIL else ""),
+        "no_subject": "Email needs a subject line.",
+        "placeholder": "Placeholders stay only where a copy value is missing (operator fills it).",
+        "dash": "Remove every em dash and en dash; use a comma or a period.",
+        "invented_number": "Remove every number that is not in the facts or the copy values.",
+        "banned_phrase": "Remove flattery, filler, exclamation marks and claims about other "
+        "tools, companies or the market.",
+    }
+    return [text[r] for r in reasons if r in text]
