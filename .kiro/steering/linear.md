@@ -3,10 +3,31 @@ inclusion: always
 ---
 # Linear tracking
 
-Project: `YC Outreach Pipeline`. Each task in `tasks.md` = one Linear issue; title starts with its number (`T07 Action research`).
+Workspace team: `Markeye` (issue IDs `MARKEYE-n`). Project: `YC Outreach Pipeline`. GitHub repo `niihhhall/yc-outreach` is connected to Linear (Linear GitHub app), so PRs link to issues automatically.
+
+Each task in `tasks.md` = one Linear issue; title starts with its number (`T07 Action research`). Task to issue ID:
+T01=12 T02=10 T03=11 T04=13 T05=14 T06=17 T07=15 T08=16 T09=18 T10=20 T11=19 T12=21 T13=22 T14=23 T15=24 T16=25 T17=26 T18=27 T19=28 T20=29 T21=30 (all `MARKEYE-n`). Look up any other ID in Linear before using it; never guess.
+
+## Issue lifecycle
 - Start a task → set issue `In Progress`.
-- Open a PR → add the PR link as a comment; branch name `t07-action-research`.
 - Task done (tests green) → set `Done`, comment: what changed + test command.
-- Blocked → set `Blocked` label, comment the blocker.
+- Blocked → add `Blocked` label, comment the blocker.
 - New work found → create an issue in the project (label `discovered`); never add tasks silently.
-Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`.
+Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`, `Blocked`.
+
+## Branches, commits, PRs (this is how Linear links them)
+- Branch name starts with the issue ID, then the task: `markeye-15-t07-action-research`. Copy it from the issue ("Copy git branch name", Ctrl+Shift+.).
+- PR title starts with the issue ID: `MARKEYE-15 T07: action research`.
+- PR description ends with a magic word line:
+  - `Fixes MARKEYE-15` when merging finishes the issue (Linear moves it to Done on merge).
+  - `Refs MARKEYE-15` when the PR only contributes (links, no status change).
+  - One line per issue when a PR covers several.
+- Commit messages that finish an issue may also say `Fixes MARKEYE-15`.
+- One task per PR where possible. If PRs are stacked, say so in the description and name the base PR.
+- Never push to `main`; never merge without the operator's yes.
+
+## Bot reviews (Greptile, Alex)
+- Every PR gets reviewed by Greptile and Alex. Read both before asking to merge.
+- Confidence 3/5 or lower, or any P1 → do not merge. Fix with a regression test per finding, push, then ask for re-review (comment `/alex` and `@greptileai`).
+- After a review, comment on the Linear issue: score from each bot, P1/P2 counts, one line per P1, PR link.
+- Review-result comments in Linear are posted automatically by CI once that automation exists; until then, post them by hand.
