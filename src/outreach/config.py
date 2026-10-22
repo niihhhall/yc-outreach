@@ -73,6 +73,10 @@ class LimitsConfig(_Strict):
     reoon_checks: int = Field(ge=0)
     exa_usd: float = Field(ge=0.0)
     brightdata_requests: int = Field(default=20, ge=0)
+    prospeo_credits: int = Field(default=10, ge=0)  # free plan: 100/month
+    hunter_credits: int = Field(default=5, ge=0)  # free plan: 50/month
+    getprospect_credits: int = Field(default=10, ge=0)
+    guess_checks: int = Field(default=30, ge=0)  # verifier calls spent on pattern guesses
 
 
 class CopyConfig(_Strict):

@@ -28,6 +28,10 @@ limits:                   # free-tier budgets per day
   reoon_checks: 20
   exa_usd: 0.35
   brightdata_requests: 20   # Web Unlocker + SERP calls combined
+  prospeo_credits: 10       # free plan 100/month; charged only when an email is found
+  hunter_credits: 5         # free plan 50/month
+  getprospect_credits: 10   # charged only for a valid find
+  guess_checks: 30          # MillionVerifier calls for catch-all probes + pattern guesses
 copy:
   sender_name: "Nihal Mishra"
   offer: "{{one-line offer}}"

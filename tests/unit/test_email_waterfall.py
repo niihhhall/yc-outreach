@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from outreach.actions.email_waterfall import EmailWaterfall
-from outreach.adapters.email import Verification
+from outreach.adapters.email import FinderHit, FinderQuery, Verification
 from outreach.adapters.research import ExtractResult, PageText
 from outreach.domain import (
     Company,
@@ -99,7 +99,7 @@ def test_match_published_skips_generic() -> None:
         (EmailSource.FINDER, EmailStatus.CATCH_ALL, Confidence.MEDIUM),
         (EmailSource.PATTERN, EmailStatus.UNKNOWN, Confidence.LOW),
         (EmailSource.FINDER, EmailStatus.UNKNOWN, Confidence.LOW),
-        (EmailSource.GUESS, EmailStatus.VALID, Confidence.LOW),
+        (EmailSource.GUESS, EmailStatus.VALID, Confidence.MEDIUM),
         (EmailSource.PUBLISHED, EmailStatus.INVALID, None),
         (EmailSource.PATTERN, EmailStatus.INVALID, None),
     ],
@@ -241,9 +241,13 @@ def test_getprospect_csv(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     gp = GetProspectCsv(p)
-    assert gp.find("Ada Example", "example.com") == "ada.e@example.com"
-    assert gp.find("Bo Example", "example.com") is None  # personal domain never used
-    assert GetProspectCsv(tmp_path / "missing.csv").find("Ada Example", "example.com") is None
+    hit = gp.find(FinderQuery("Ada Example", "example.com"))
+    assert hit is not None
+    assert hit.email == "ada.e@example.com"
+    # personal domain never used
+    assert gp.find(FinderQuery("Bo Example", "example.com")) is None
+    missing = GetProspectCsv(tmp_path / "missing.csv")
+    assert missing.find(FinderQuery("Ada Example", "example.com")) is None
 
 
 # ---------- action ----------
@@ -272,7 +276,8 @@ def setup(
         ids.append(f.id)
     researcher = FakeResearcher(ExtractResult(pages=(PageText(SITE, "Ex", page_text),)))
     v = verifier or FakeVerifier({})
-    return EmailWaterfall(store, v, researcher, finder), store, ids, v, researcher
+    wf = EmailWaterfall(store, v, researcher, [finder] if finder else [])
+    return wf, store, ids, v, researcher
 
 
 def test_published_then_pattern() -> None:
@@ -307,8 +312,12 @@ def test_no_evidence_no_guess() -> None:
 
 def test_invalid_falls_through_to_finder() -> None:
     class Finder:
-        def find(self, full_name: str, domain: str) -> str | None:
-            return "bo.example@example.com" if full_name == "Bo Example" else None
+        name = "fake"
+
+        def find(self, query: FinderQuery) -> FinderHit | None:
+            if query.full_name == "Bo Example":
+                return FinderHit("bo.example@example.com", "fake")
+            return None
 
     v = FakeVerifier({"bo@example.com": EmailStatus.INVALID})
     wf, store, (_, bo), _, _ = setup("ada@example.com", verifier=v, finder=Finder())

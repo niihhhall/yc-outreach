@@ -10,6 +10,7 @@ import csv
 import logging
 from pathlib import Path
 
+from outreach.adapters.email import FinderHit, FinderQuery
 from outreach.domain.email import domain_of, name_parts
 
 log = logging.getLogger(__name__)
@@ -58,12 +59,14 @@ class GetProspectCsv:
         self._rows = rows
         return rows
 
-    def find(self, full_name: str, domain: str) -> str | None:
-        parts = name_parts(full_name)
+    name = "getprospect_csv"
+
+    def find(self, query: FinderQuery) -> FinderHit | None:
+        parts = name_parts(query.full_name)
         if parts is None:
             return None
         for row_parts, _row_domain, email in self._load():
             # Only company-domain addresses: never a personal gmail etc.
-            if row_parts == parts and email.endswith("@" + domain):
-                return email
+            if row_parts == parts and email.endswith("@" + query.domain):
+                return FinderHit(email=email, vendor=self.name)
         return None

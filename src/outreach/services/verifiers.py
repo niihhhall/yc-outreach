@@ -143,6 +143,20 @@ class MillionVerifierWebhook:
         return Verification(status, "millionverifier")
 
 
+class BudgetedVerifier:
+    """Wrap a verifier with a daily call budget; over budget -> unknown (skipped)."""
+
+    def __init__(self, inner: Verifier, budget: DailyBudget) -> None:
+        self._inner = inner
+        self._budget = budget
+
+    def verify(self, email: str) -> Verification:
+        if self._budget.remaining() < 1:
+            return Verification(EmailStatus.UNKNOWN, "budget", skipped=True)
+        self._budget.consume(1)
+        return self._inner.verify(email)
+
+
 class ChainVerifier:
     """Reoon first; on `unknown` (or Reoon skipped) ask the fallback, if configured."""
 

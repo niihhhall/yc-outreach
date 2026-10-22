@@ -68,6 +68,10 @@ def pattern_of(local: str, full_name: str) -> str | None:
     return None
 
 
+# Most common formats for small companies first (Prospeo, 5M companies: 1-10 staff -> first@).
+GUESS_PATTERNS: Final = ("first", "first.last", "flast")
+
+
 def apply_pattern(pattern: str, full_name: str, domain: str) -> str | None:
     parts = name_parts(full_name)
     if parts is None or pattern not in PATTERNS:
@@ -115,7 +119,9 @@ _TABLE: Final[dict[tuple[EmailSource, EmailStatus], Confidence]] = {
     (EmailSource.FINDER, EmailStatus.VALID): Confidence.MEDIUM,
     (EmailSource.FINDER, EmailStatus.CATCH_ALL): Confidence.MEDIUM,
     (EmailSource.FINDER, EmailStatus.UNKNOWN): Confidence.LOW,
-    (EmailSource.GUESS, EmailStatus.VALID): Confidence.LOW,
+    # Operator decision 2026-10-22: a guess the verifier proves `valid` on a domain that
+    # is NOT catch-all counts as medium. The waterfall only accepts guesses that are valid.
+    (EmailSource.GUESS, EmailStatus.VALID): Confidence.MEDIUM,
     (EmailSource.GUESS, EmailStatus.CATCH_ALL): Confidence.LOW,
     (EmailSource.GUESS, EmailStatus.UNKNOWN): Confidence.LOW,
 }

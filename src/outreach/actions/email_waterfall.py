@@ -15,20 +15,23 @@ Success marks the founder's stage `verify` (which implies `email_find`).
 
 from __future__ import annotations
 
+import itertools
 import logging
+import secrets
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 from urllib.parse import urlsplit
 
 from outreach.actions.research import website_urls
 from outreach.actions.runner import run_stage
-from outreach.adapters.email import EmailFinder, Verifier
+from outreach.adapters.email import EmailFinder, FinderQuery, Verifier
 from outreach.adapters.research import PageText, Researcher, WebSearch
 from outreach.adapters.store import Store
 from outreach.domain.email import (
     GENERIC_LOCALS,
+    GUESS_PATTERNS,
     apply_pattern,
     confidence_for,
     domain_of,
@@ -65,6 +68,7 @@ class CompanyEvidence:
     published: dict[str, str] = field(default_factory=dict)  # email -> company-site URL
     third_party: dict[str, str] = field(default_factory=dict)  # email -> other public URL
     pattern: str | None = None  # learnt from published founder addresses
+    guessable: bool | None = None  # None = not probed yet; False = catch-all/unknown
     notes: list[str] = field(default_factory=list)
 
     def personal(self) -> bool:
@@ -77,16 +81,20 @@ class EmailWaterfall:
         store: Store,
         verifier: Verifier,
         researcher: Researcher | None = None,
-        finder: EmailFinder | None = None,
+        finders: Sequence[EmailFinder] = (),
         *,
         fallback_fetchers: Sequence[Researcher] = (),
         searchers: Sequence[WebSearch] = (),
+        guess: bool = False,
+        guess_verifier: Verifier | None = None,
     ) -> None:
         self._store = store
         self._verifier = verifier
         self._fetchers = [f for f in (researcher, *fallback_fetchers) if f is not None]
         self._searchers = list(searchers)
-        self._finder = finder
+        self._finders = list(finders)
+        self._guess = guess
+        self._guess_verifier = guess_verifier or verifier
         self._evidence: dict[str, CompanyEvidence] = {}
 
     # ---------- company evidence (once per company per run) ----------
@@ -166,7 +174,7 @@ class EmailWaterfall:
     def candidates(
         self, founder: Founder, ev: CompanyEvidence
     ) -> list[tuple[EmailSource, str, str | None]]:
-        """(source, email, evidence URL) in waterfall order, de-duplicated."""
+        """Evidence-based candidates only (no paid lookups): published, pattern, third-party."""
         out: list[tuple[EmailSource, str, str | None]] = []
         if ev.domain is None:
             return out
@@ -183,9 +191,59 @@ class EmailWaterfall:
             add(EmailSource.PATTERN, apply_pattern(ev.pattern, founder.name, ev.domain), None)
         elsewhere = match_published(ev.third_party, founder.name)
         add(EmailSource.FINDER, elsewhere, ev.third_party.get(elsewhere or ""))
-        if self._finder is not None:
-            add(EmailSource.FINDER, self._finder.find(founder.name, ev.domain), "getprospect_csv")
         return out
+
+    def _all_candidates(
+        self, founder: Founder, company: Company, ev: CompanyEvidence
+    ) -> Iterator[tuple[EmailSource, str, str | None]]:
+        """Waterfall order, lazily: a finder API is called only if everything before missed."""
+        seen: set[str] = set()
+        for cand in self.candidates(founder, ev):
+            seen.add(cand[1])
+            yield cand
+        if ev.domain is None:
+            return
+        query = FinderQuery(
+            full_name=founder.name,
+            domain=ev.domain,
+            company_name=company.name,
+            linkedin_url=founder.linkedin_url,
+        )
+        for finder in self._finders:
+            try:
+                hit = finder.find(query)
+            except OutreachError as exc:
+                ev.notes.append(f"{finder.name} failed: {type(exc).__name__}: {exc}")
+                continue
+            if hit is None or hit.email in seen:
+                continue
+            seen.add(hit.email)
+            if hit.published_url:
+                yield EmailSource.PUBLISHED, hit.email, hit.published_url
+            else:
+                yield EmailSource.FINDER, hit.email, f"{hit.vendor}"
+        if self._guess and self._guessable(ev):
+            for pattern in GUESS_PATTERNS:
+                guess = apply_pattern(pattern, founder.name, ev.domain)
+                if guess and guess not in seen:
+                    seen.add(guess)
+                    yield EmailSource.GUESS, guess, f"guess:{pattern}"
+
+    def _guessable(self, ev: CompanyEvidence) -> bool:
+        """Probe a mailbox no one could own: rejected -> server tells the truth -> guess."""
+        if ev.domain is None:
+            return False
+        if ev.guessable is None:
+            probe = f"zq7x-{secrets.token_hex(4)}-nobody@{ev.domain}"
+            try:
+                status = self._guess_verifier.verify(probe).status
+            except OutreachError as exc:
+                ev.notes.append(f"catch-all probe failed: {type(exc).__name__}")
+                status = EmailStatus.UNKNOWN
+            ev.guessable = status is EmailStatus.INVALID
+            if not ev.guessable:
+                ev.notes.append(f"no guessing: domain probe returned {status.value}")
+        return ev.guessable
 
     def process_founder(self, founder_id: str) -> StageResult:
         def work() -> StageResult:
@@ -195,20 +253,25 @@ class EmailWaterfall:
             if founder.email and founder.confidence is not None:
                 # Already set by hand (operator) or an earlier run: keep it.
                 return StageResult(ok=True, data={"result": "kept existing email"})
-            todo = self.candidates(founder, ev)
+            todo: Iterable[tuple[EmailSource, str, str | None]] = self._all_candidates(
+                founder, company, ev
+            )
             if founder.email:
                 # Typed in by the operator without a score: verify it first (as `finder`
                 # unless a source was given), never silently replace it.
                 own = (founder.email_source or EmailSource.FINDER, founder.email, "operator")
-                todo = [own, *[c for c in todo if c[1] != founder.email]]
+                todo = itertools.chain([own], (c for c in todo if c[1] != founder.email))
             tried: list[str] = []
             for source, email, url in todo:
                 if self._store.is_suppressed(email=email, founder_id=founder.id):
                     tried.append(f"{source.value}:suppressed")
                     continue
-                check = self._verifier.verify(email)
+                verifier = self._guess_verifier if source is EmailSource.GUESS else self._verifier
+                check = verifier.verify(email)
                 confidence = confidence_for(source, check.status)
                 tried.append(f"{source.value}:{check.status.value}")
+                if source is EmailSource.GUESS and check.status is not EmailStatus.VALID:
+                    continue  # guesses count only when proven valid
                 if confidence is None:
                     continue  # invalid -> drop, try the next source
                 founder.email = email
@@ -225,11 +288,17 @@ class EmailWaterfall:
             founder.email = None
             founder.email_source = None
             founder.confidence = None
-            founder.email_status = EmailStatus.INVALID if tried else None
+            all_invalid = bool(tried) and all(t.endswith(":invalid") for t in tried)
+            founder.email_status = EmailStatus.INVALID if all_invalid else None
             self._store.update_founder(founder)
+            result = (
+                "no email found" if not tried
+                else "all candidates invalid" if all_invalid
+                else "no usable email (unverifiable)"
+            )  # fmt: skip
             return StageResult(
                 ok=True,
-                data={"result": "no email found" if not tried else "all candidates invalid",
+                data={"result": result,
                       "tried": tried, "notes": ev.notes},
             )  # fmt: skip
 

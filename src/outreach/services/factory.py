@@ -12,11 +12,17 @@ from outreach.services.airtable import AirtableStore
 from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
 from outreach.services.budget import DailyBudget
 from outreach.services.exa import ExaSearch
+from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFinder
 from outreach.services.getprospect import GetProspectCsv
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.openai_compat import OpenAICompatLLM
 from outreach.services.tavily import TavilyResearcher, TavilySearch
-from outreach.services.verifiers import ChainVerifier, MillionVerifierWebhook, ReoonVerifier
+from outreach.services.verifiers import (
+    BudgetedVerifier,
+    ChainVerifier,
+    MillionVerifierWebhook,
+    ReoonVerifier,
+)
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
 
@@ -65,8 +71,34 @@ def build_verifier(cfg: AppConfig, env: EnvSettings) -> tuple[Verifier, list[str
     return ChainVerifier(reoon, fallback), warnings
 
 
-def build_finder(cfg: AppConfig) -> EmailFinder:
-    return GetProspectCsv()
+def build_finders(cfg: AppConfig, env: EnvSettings) -> tuple[list[EmailFinder], list[str]]:
+    """Finder APIs in waterfall order (Prospeo -> Hunter -> GetProspect -> CSV)."""
+    tz, limits = cfg.guardrails.tz, cfg.settings.limits
+    finders: list[EmailFinder] = []
+    warnings: list[str] = []
+    specs: list[tuple[str, type[ProspeoFinder | HunterFinder | GetProspectFinder], str, int]] = [
+        ("PROSPEO_API_KEY", ProspeoFinder, "prospeo_credits", limits.prospeo_credits),
+        ("HUNTER_API_KEY", HunterFinder, "hunter_credits", limits.hunter_credits),
+        ("GETPROSPECT_API_KEY", GetProspectFinder, "getprospect_credits",
+         limits.getprospect_credits),
+    ]  # fmt: skip
+    for env_name, cls, budget_name, limit in specs:
+        if env.value(env_name):
+            finders.append(cls(env.value(env_name), DailyBudget(budget_name, limit, tz=tz)))
+        else:
+            warnings.append(f"{env_name} not set: {cls.vendor} finder off")
+    finders.append(GetProspectCsv())
+    return finders, warnings
+
+
+def build_guess_verifier(cfg: AppConfig, env: EnvSettings) -> Verifier | None:
+    """MillionVerifier for probes + guesses (keeps Reoon's 20/day for real candidates)."""
+    if not env.value("MV_WEBHOOK_URL"):
+        return None
+    return BudgetedVerifier(
+        MillionVerifierWebhook(env.value("MV_WEBHOOK_URL")),
+        DailyBudget("guess_checks", cfg.settings.limits.guess_checks, tz=cfg.guardrails.tz),
+    )
 
 
 def build_email_sources(

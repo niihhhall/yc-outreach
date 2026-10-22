@@ -195,10 +195,15 @@ def get_waterfall(cfg: AppConfig, env: EnvSettings) -> tuple[EmailWaterfall, lis
         warnings.append(f"published-email search disabled: {exc}")
         researcher = None
     fetchers, searchers, source_warnings = factory.build_email_sources(cfg, env)
-    warnings.extend(source_warnings)
+    finders, finder_warnings = factory.build_finders(cfg, env)
+    guess_verifier = factory.build_guess_verifier(cfg, env)
+    warnings.extend(source_warnings + finder_warnings)
+    if guess_verifier is None:
+        warnings.append("MV_WEBHOOK_URL not set: pattern guessing off")
     waterfall = EmailWaterfall(
-        get_store(cfg, env), verifier, researcher, factory.build_finder(cfg),
+        get_store(cfg, env), verifier, researcher, finders,
         fallback_fetchers=fetchers, searchers=searchers,
+        guess=guess_verifier is not None, guess_verifier=guess_verifier,
     )  # fmt: skip
     return waterfall, warnings
 

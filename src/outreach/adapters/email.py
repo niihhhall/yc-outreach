@@ -19,7 +19,24 @@ class Verifier(Protocol):
     def verify(self, email: str) -> Verification: ...
 
 
-class EmailFinder(Protocol):
-    """Third-party finder results (P1: GetProspect CSV the operator exports by hand)."""
+@dataclass(frozen=True)
+class FinderQuery:
+    full_name: str
+    domain: str
+    company_name: str | None = None
+    linkedin_url: str | None = None
 
-    def find(self, full_name: str, domain: str) -> str | None: ...
+
+@dataclass(frozen=True)
+class FinderHit:
+    email: str
+    vendor: str
+    published_url: str | None = None  # a public page on the company's own domain showing it
+
+
+class EmailFinder(Protocol):
+    """Third-party people-data lookup (Prospeo, Hunter, GetProspect, GetProspect CSV)."""
+
+    name: str
+
+    def find(self, query: FinderQuery) -> FinderHit | None: ...

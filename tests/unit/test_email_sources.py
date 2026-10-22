@@ -169,7 +169,7 @@ def _setup(
     primary = FakeResearcher(
         ExtractResult(pages=(PageText("https://example.com/", None, primary_text),))
     )
-    wf = EmailWaterfall(store, FakeVerifier({}), primary, None,
+    wf = EmailWaterfall(store, FakeVerifier({}), primary, [],
                         fallback_fetchers=fallback or [], searchers=searchers or [])  # fmt: skip
     return wf, store, f.id
 
