@@ -398,22 +398,22 @@ def draft(
         else:
             print(f"{'done':<10} {fid}  {', '.join(res.data['channels']) or 'no channels'}")
     for cid in company_id:
-        path = write_review(store, cid, cfg)
+        path = write_review(store, cid)
         print(f"review file: {path}")
     print(f"draft: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
 
 
-def write_review(store: Store, company_id: str, cfg: AppConfig) -> Path:
+def write_review(store: Store, company_id: str) -> Path:
     """Local review file (exports/ is git-ignored: it holds founder names)."""
     company = store.get_company(company_id)
     founders = sorted(store.list_founders(company_id), key=lambda f: f.pitch_rank or 99)
     slug = company.yc_url.rsplit("/", 1)[-1]
-    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary}", "", "## Brief", "",
-             company.brief or "(none)", ""]  # fmt: skip
+    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary or '(none)'}", "",
+             "## Brief", "", company.brief or "(none)", ""]  # fmt: skip
     for f in founders:
-        lines += [f"## {f.pitch_rank}. {f.name} ({f.title}), email confidence: "
+        lines += [f"## {f.pitch_rank or '-'}. {f.name} ({f.title or 'founder'}), email confidence: "
                   f"{f.confidence.value if f.confidence else 'none'}", ""]  # fmt: skip
         for d in sorted(store.list_drafts(founder_id=f.id or ""), key=lambda d: d.channel.value):
             words = word_count(d.body)
@@ -481,7 +481,7 @@ def gate(
             re_ = " (rewritten)" if row["rewritten"] else ""
             print(f"{row['result']:<10} {fid}  {row['channel']:<8} {why}{re_}")
     for cid in company_id:
-        print(f"review file: {write_review(store, cid, cfg)}")
+        print(f"review file: {write_review(store, cid)}")
     print(f"gate: {counts.get('pass', 0)} pass, {counts.get('human', 0)} human, {failed} failed")
     if failed:
         raise typer.Exit(1)

@@ -9,7 +9,7 @@ from outreach import cli
 from outreach.config import AppConfig, EnvSettings
 from outreach.domain import SuppressionReason
 from outreach.services.memory_store import InMemoryStore
-from tests.conftest import REPO_CONFIG, edit_yaml, make_founder
+from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_founder
 
 runner = CliRunner()
 CFG = ["--config-dir", str(REPO_CONFIG)]
@@ -163,3 +163,15 @@ def test_suppress_validation(mem_store: InMemoryStore) -> None:
         == 2
     )
     assert SuppressionReason.MANUAL.value == "manual"
+
+
+def test_write_review_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = InMemoryStore()
+    c = store.create_company(make_company(summary=None))
+    assert c.id is not None
+    store.create_founder(make_founder(id=None, company_id=c.id, pitch_rank=None, title=None))
+    text = cli.write_review(store, c.id).read_text(encoding="utf-8")
+    assert "Summary: (none)" in text
+    assert "## -. Ada Example (founder)" in text
+    assert "None" not in text
