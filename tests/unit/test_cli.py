@@ -165,6 +165,28 @@ def test_suppress_validation(mem_store: InMemoryStore) -> None:
     assert SuppressionReason.MANUAL.value == "manual"
 
 
+def test_get_sender_requires_verifier_for_real_send(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.actions.send import Sender
+    from outreach.config import load_config
+    from outreach.errors import ConfigError
+    from outreach.services import factory
+    from tests.unit.test_send import GOOD_DNS, FakeLock, FakeMailer
+
+    def no_verifier(*_: object) -> None:
+        raise ConfigError("REOON_API_KEY missing")
+
+    monkeypatch.setattr(factory, "build_verifier", no_verifier)
+    monkeypatch.setattr(factory, "build_mailer", lambda *_: FakeMailer())
+    monkeypatch.setattr(factory, "build_dns", lambda: GOOD_DNS)
+    monkeypatch.setattr(factory, "build_run_lock", FakeLock)
+    cfg, env = load_config(REPO_CONFIG), EnvSettings()
+    with pytest.raises(ConfigError, match="REOON"):
+        cli.get_sender(cfg, env, dry_run=False)
+    assert isinstance(cli.get_sender(cfg, env, dry_run=True), Sender)
+
+
 def test_write_review_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     store = InMemoryStore()

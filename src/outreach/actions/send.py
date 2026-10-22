@@ -7,7 +7,8 @@ Order of checks per run:
 Per approved, unsent email draft (founders in pitch order):
   2. guardrails.can_send_email (approved, gate run, placeholders, dashes, confidence,
      suppression, per-domain cap, one founder per company per day, footer, counters fresh)
-  3. re-verify the address right before sending; invalid -> blocked, founder marked invalid
+  3. re-verify the address right before sending; invalid -> blocked, founder marked invalid;
+     no verifier or a skipped check -> blocked (no_verifier / reverify_skipped)
   4. claim: write send_key (`record_id:send`) + send_attempt_at to the store
   5. send exactly compose_email_body(body + sign-off) with the List-Unsubscribe header and
      an Idempotency-Key derived from send_key
@@ -79,6 +80,7 @@ class SendReport:
     previewed: list[str] = field(default_factory=list)  # dry run: would send
     # claimed earlier but never recorded as sent: the operator checks the AgentMail sent folder
     unresolved: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
 
@@ -134,6 +136,8 @@ class Sender:
 
     def _run(self, *, dry_run: bool) -> SendReport:
         report = SendReport()
+        if dry_run and self._verifier is None:
+            report.warnings.append("no_verifier: a real send will block")
         sender = self._mailer.sender_address
         domain = sending_domain(sender)
         report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
@@ -161,14 +165,19 @@ class Sender:
                 if dry_run:
                     report.previewed.append(did)
                     continue
-                if self._verifier is not None and founder.email:
-                    status = self._verifier.verify(founder.email).status
-                    if status is EmailStatus.INVALID:
-                        founder.email_status = EmailStatus.INVALID
-                        self._store.update_founder(founder)
-                        report.blocked[did] = ["reverify_invalid"]
-                        continue
                 if not founder.email or d.id is None:  # can_send_email blocks no_email
+                    continue
+                if self._verifier is None:  # a real send always re-verifies first
+                    report.blocked[did] = ["no_verifier"]
+                    continue
+                check = self._verifier.verify(founder.email)
+                if check.status is EmailStatus.INVALID:
+                    founder.email_status = EmailStatus.INVALID
+                    self._store.update_founder(founder)
+                    report.blocked[did] = ["reverify_invalid"]
+                    continue
+                if check.skipped:  # not checked (budget used up / not configured)
+                    report.blocked[did] = ["reverify_skipped"]
                     continue
                 # Re-read right before the claim: another run (or the operator) may have
                 # claimed, sent or un-approved it since the queue was built.

@@ -62,13 +62,14 @@ GOOD_DNS = FakeDns({"send.example.com": ["v=spf1 include:mail.example.net ~all"]
 
 
 class FakeVerifier:
-    def __init__(self, status: EmailStatus = EmailStatus.VALID) -> None:
+    def __init__(self, status: EmailStatus = EmailStatus.VALID, skipped: bool = False) -> None:
         self.status = status
+        self.skipped = skipped
         self.calls: list[str] = []
 
     def verify(self, email: str) -> Verification:
         self.calls.append(email)
-        return Verification(self.status, "fake")
+        return Verification(self.status, "fake", skipped=self.skipped)
 
 
 def setup(gcfg: GuardrailsConfig, *, n_founders: int = 1, same_company: bool = True,
@@ -106,9 +107,11 @@ class FakeLock:
 
 
 def sender(store: InMemoryStore, gcfg: GuardrailsConfig, mailer: Any = None,
-           verifier: Any = None, dns: Any = GOOD_DNS, lock: Any = None) -> Sender:  # fmt: skip
+           verifier: Any = ..., dns: Any = GOOD_DNS, lock: Any = None) -> Sender:  # fmt: skip
+    """verifier defaults to a passing FakeVerifier; pass None to test the no-verifier path."""
     return Sender(store, mailer or FakeMailer(), gcfg, sender_name="Sam Sender",
-                  verifier=verifier, dns=dns, lock=lock or FakeLock(), now=lambda: NOW)  # fmt: skip
+                  verifier=FakeVerifier() if verifier is ... else verifier, dns=dns,
+                  lock=lock or FakeLock(), now=lambda: NOW)  # fmt: skip
 
 
 def test_sends_approved_with_footer_header_and_records(gcfg: GuardrailsConfig) -> None:
@@ -186,6 +189,27 @@ def test_reverify_invalid_blocks_and_marks(gcfg: GuardrailsConfig) -> None:
     assert report.blocked[did] == ["reverify_invalid"]
     assert mailer.sent == []
     assert store.get_founder(store.get_draft(did).founder_id).email_status is EmailStatus.INVALID
+
+
+def test_real_send_without_verifier_blocks(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    preview = sender(store, gcfg, mailer, verifier=None).run(dry_run=True)
+    assert preview.warnings == ["no_verifier: a real send will block"]
+    report = sender(store, gcfg, mailer, verifier=None).run()
+    assert mailer.sent == []
+    assert report.blocked[did] == ["no_verifier"]
+    assert store.get_draft(did).send_attempt_at is None
+
+
+def test_skipped_reverify_blocks(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    v = FakeVerifier(EmailStatus.UNKNOWN, skipped=True)  # e.g. daily verify budget used up
+    report = sender(store, gcfg, mailer, v).run()
+    assert v.calls == ["ada0@example.com"]
+    assert mailer.sent == []
+    assert report.blocked[did] == ["reverify_skipped"]
 
 
 @pytest.mark.parametrize(

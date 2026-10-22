@@ -525,11 +525,13 @@ def status(config_dir: ConfigDirOpt = None) -> None:
         print(left + right)
 
 
-def get_sender(cfg: AppConfig, env: EnvSettings) -> Sender:
-    """Seam for tests."""
+def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
+    """Seam for tests. A real send needs the verifier; a dry run only warns without it."""
     try:
         verifier: Verifier | None = factory.build_verifier(cfg, env)[0]
     except ConfigError:
+        if not dry_run:
+            raise
         verifier = None
     return Sender(
         get_store(cfg, env), factory.build_mailer(cfg, env), cfg.guardrails,
@@ -553,10 +555,12 @@ def send(
         _fail("refusing to send: pass --approved", 2)
     cfg, env = _load(config_dir)
     try:
-        sender = get_sender(cfg, env)
+        sender = get_sender(cfg, env, dry_run=dry_run)
         report = sender.run(dry_run=dry_run)
     except OutreachError as exc:
         _fail(f"send failed: {type(exc).__name__}: {exc}", 1)
+    for w in report.warnings:
+        print(f"warning: {w}")
     if report.domain_problems:
         print(f"sending domain not ready: {', '.join(report.domain_problems)}")
     for did in report.sent:
