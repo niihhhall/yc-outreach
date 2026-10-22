@@ -138,12 +138,12 @@ def build_email_sources(
     return fetchers, searchers, warnings
 
 
-def build_mailer(cfg: AppConfig, env: EnvSettings) -> Mailer:
+def build_mailer(env: EnvSettings) -> Mailer:
     env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
     return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
 
 
-def build_inbox(cfg: AppConfig, env: EnvSettings) -> InboxReader:
+def build_inbox(env: EnvSettings) -> InboxReader:
     env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
     return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
 

@@ -542,7 +542,7 @@ def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
             raise
         verifier = None
     return Sender(
-        get_store(cfg, env), factory.build_mailer(cfg, env), cfg.guardrails,
+        get_store(cfg, env), factory.build_mailer(env), cfg.guardrails,
         sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
         lock=factory.build_run_lock(),
     )  # fmt: skip
@@ -591,7 +591,7 @@ def send(
 
 def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracker:
     """Seam for tests."""
-    inbox = factory.build_inbox(cfg, env) if with_inbox else None
+    inbox = factory.build_inbox(env) if with_inbox else None
     sender = env.value("AGENTMAIL_INBOX") or ""
     return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender)
 

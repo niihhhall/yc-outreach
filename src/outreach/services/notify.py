@@ -6,7 +6,6 @@ https://api.slack.com/methods/chat.postMessage
 
 from __future__ import annotations
 
-import logging
 import sys
 from typing import Final
 
@@ -14,8 +13,6 @@ import httpx
 
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
-
-log = logging.getLogger(__name__)
 
 DOH: Final = "https://dns.google/resolve"
 SLACK: Final = "https://slack.com/api/chat.postMessage"
