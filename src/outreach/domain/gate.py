@@ -90,7 +90,7 @@ _STOP: Final = frozenset(
 )
 _TOKEN = re.compile(r"[a-z0-9]+")
 _URL = re.compile(r"https?://\S+")
-_NUMBER = re.compile(r"\b\d[\d,.]*%?|\b\d+\+")
+_NUMBER = re.compile(r"\b\d[\d,.]*[%+]?")
 _WORDS: Final = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
                  "seven": "7", "eight": "8", "nine": "9", "ten": "10"}  # fmt: skip
 _WORD_NUMBERS = re.compile(r"\b(" + "|".join(_WORDS) + r"|hundred|thousand|million|billion)\b")
@@ -117,18 +117,27 @@ def has_fact(body: str, facts: Iterable[Fact], min_overlap: int = 3) -> bool:
     return False
 
 
+def _norm(n: str) -> str:
+    """One form per number: "1,000+" -> "1000", "1.50" -> "1.5", "40%" -> "40"."""
+    n = n.rstrip(".,").replace(",", "").rstrip("%+")
+    if "." in n:
+        n = n.rstrip("0").rstrip(".")
+    return n
+
+
 def _numbers(text: str) -> set[str]:
-    found = {n.rstrip(".,") for n in _NUMBER.findall(text)}
+    found = {_norm(n) for n in _NUMBER.findall(text)}
     found |= {_WORDS.get(w, w) for w in _WORD_NUMBERS.findall(text.lower())}
     return found
 
 
 def invented_numbers(text: str, facts: Iterable[Fact], copy_text: str) -> set[str]:
+    """Normalized numbers in `text` that no fact, copy value or copy rule contains."""
     known = set(ALLOWED_NUMBERS)
     for f in facts:
         known |= _numbers(f.text)
     known |= _numbers(copy_text)
-    return {n for n in _numbers(text) if n not in known and n.rstrip("+%") not in known}
+    return _numbers(text) - known
 
 
 def check_draft(

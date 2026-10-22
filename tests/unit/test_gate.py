@@ -89,6 +89,26 @@ def test_has_fact_ignores_facts_without_content_words() -> None:
     assert has_fact("connects with 200+ tools like Gmail", both)
 
 
+def _fact(text: str) -> list[Fact]:
+    return [Fact(id="f8", kind=FactKind.SIGNAL, source_url="https://example.com/", text=text)]
+
+
+def test_plus_numbers_match_their_base() -> None:
+    teams = _fact("Used by 10 teams and 1000 users")
+    assert invented_numbers("used by 10+ teams", teams, "") == set()
+    assert invented_numbers("over 1,000+ users", teams, "") == set()
+    assert invented_numbers("used by 12+ teams", teams, "") == {"12"}
+
+
+def test_number_formats_normalized() -> None:
+    assert invented_numbers("now 1000 users", _fact("1,000 users signed up"), "") == set()
+    assert invented_numbers("now 1,000 users", _fact("1000 users signed up"), "") == set()
+    assert invented_numbers("costs 1.50 per seat", _fact("costs 1.5 per seat"), "") == set()
+    assert invented_numbers("cut churn 40%", _fact("cut churn by 40"), "") == set()
+    assert invented_numbers("cut churn 40", _fact("cut churn by 40%"), "") == set()
+    assert invented_numbers("cut churn 45%", _fact("cut churn by 40%"), "") == {"45"}
+
+
 def test_question_mark_inside_url_is_not_a_cta() -> None:
     body = GOOD.replace("https://example.org/gift", "https://example.org/gift?view=public")
     assert "?view" in body
