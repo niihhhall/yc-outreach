@@ -55,6 +55,7 @@ class SyncReport:
     skipped_seen: int = 0
     unmatched: int = 0
     review: int = 0  # unverified bounce / opt-out naming a founder: error event, no effect
+    incomplete: bool = False  # the inbox scan stopped early: re-run sync
 
 
 def _cited(ids: Iterable[str], by_msg: Mapping[str, Founder]) -> str | None:
@@ -151,7 +152,9 @@ class Tracker:
         for fid in {f.id for _, f in sent if f.id}:
             seen |= self._seen(fid)
         earliest = min(d.sent_at for d, _ in sent if d.sent_at) - timedelta(minutes=5)
-        for m in self._inbox.list_messages(after=earliest):
+        scan = self._inbox.list_messages(after=earliest)
+        report.incomplete = not scan.complete
+        for m in scan.messages:
             sender = address_of(m.sender)
             if sender == self._sender:
                 continue  # our own outgoing message

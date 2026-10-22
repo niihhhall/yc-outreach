@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from outreach.actions.track import Tracker
-from outreach.adapters.mailer import InboxMessage, InboxMessageBody
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxScan
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
 from outreach.domain.models import Suppression, identity_hashes
@@ -66,13 +66,18 @@ def test_dsn_helpers() -> None:
 
 class FakeInbox:
     def __init__(
-        self, messages: list[InboxMessage], bodies: dict[str, InboxMessageBody] | None = None
+        self,
+        messages: list[InboxMessage],
+        bodies: dict[str, InboxMessageBody] | None = None,
+        *,
+        complete: bool = True,
     ) -> None:
         self.messages = messages
         self.bodies = bodies or {}
+        self.complete = complete
 
-    def list_messages(self, *, after: datetime | None) -> list[InboxMessage]:
-        return self.messages
+    def list_messages(self, *, after: datetime | None) -> InboxScan:
+        return InboxScan(messages=self.messages, complete=self.complete)
 
     def get_message(self, message_id: str) -> InboxMessageBody:
         if message_id in self.bodies:
@@ -359,13 +364,41 @@ def test_agentmail_list_messages_pages() -> None:
     rec = Recorder(httpx.Response(200, json=page1), httpx.Response(200, json=page2))
     m = AgentMailMailer("k", "ada@send.example.com",
                         client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
-    out = m.list_messages(after=SENT_AT)
+    scan = m.list_messages(after=SENT_AT)
+    assert scan.complete is True
+    out = scan.messages
     assert [x.message_id for x in out] == ["m1", "m2"]
     assert out[0].in_reply_to == "s1"
     assert (out[0].references, out[1].references) == (("s0", "s1"), ())
     assert rec.requests[1].url.params["page_token"] == "p2"
     assert rec.requests[0].url.params["after"].startswith("2026-10-21T08:00:00")
     assert Channel.EMAIL.value == "email"
+
+
+def test_agentmail_page_cap_marks_scan_incomplete() -> None:
+    def page(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"messages": [], "next_page_token": "more"})
+
+    rec = Recorder(*([page] * 60))
+    m = AgentMailMailer("k", "ada@send.example.com",
+                        client=httpx.Client(transport=httpx.MockTransport(rec)))  # fmt: skip
+    result = m.list_messages(after=SENT_AT)
+    assert result.complete is False
+    assert len(rec.requests) == 50  # the hard page cap still holds
+    done = Recorder(httpx.Response(200, json={"messages": []}))
+    m2 = AgentMailMailer("k", "ada@send.example.com",
+                         client=httpx.Client(transport=httpx.MockTransport(done)))  # fmt: skip
+    assert m2.list_messages(after=None).complete is True
+
+
+def test_incomplete_scan_reported(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    inbox = FakeInbox([msg("in-1", "ada0@example.com", "Sounds good", in_reply_to="sent-0")],
+                      complete=False)  # fmt: skip
+    report = tracker(store, gcfg, inbox).sync()
+    assert report.incomplete is True
+    assert len(store.list_events(ceo)) == 1  # what was read is still processed
+    assert tracker(store, gcfg, FakeInbox([])).sync().incomplete is False
 
 
 def test_agentmail_get_message_reads_body_type_and_references() -> None:

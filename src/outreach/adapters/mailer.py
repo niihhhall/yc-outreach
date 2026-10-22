@@ -59,7 +59,13 @@ class InboxMessageBody:
     references: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class InboxScan:
+    messages: list[InboxMessage]
+    complete: bool  # False when the scan stopped early (page cap) with messages left
+
+
 class InboxReader(Protocol):
-    def list_messages(self, *, after: datetime | None) -> list[InboxMessage]: ...
+    def list_messages(self, *, after: datetime | None) -> InboxScan: ...
 
     def get_message(self, message_id: str) -> InboxMessageBody: ...

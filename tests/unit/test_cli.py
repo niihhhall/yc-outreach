@@ -80,6 +80,31 @@ def mem_store(monkeypatch: pytest.MonkeyPatch) -> InMemoryStore:
     return store
 
 
+def test_sync_replies_exits_nonzero_when_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.track import SyncReport
+
+    class FakeTracker:
+        def __init__(self, report: SyncReport) -> None:
+            self.result = report
+
+        def sync(self) -> SyncReport:
+            return self.result
+
+    reports = [SyncReport(bounces=1, incomplete=True), SyncReport()]
+
+    def fake(_cfg: AppConfig, _env: EnvSettings, *, with_inbox: bool) -> FakeTracker:
+        return FakeTracker(reports.pop(0))
+
+    monkeypatch.setattr(cli, "get_tracker", fake)
+    result = runner.invoke(cli.app, ["sync-replies", *CFG])
+    assert result.exit_code == 1, result.output
+    assert "bounces: 1" in result.stdout  # counts still printed first
+    assert "inbox scan incomplete: re-run sync-replies" in result.stderr
+    ok = runner.invoke(cli.app, ["sync-replies", *CFG])
+    assert ok.exit_code == 0, ok.output
+    assert "incomplete" not in ok.output
+
+
 def test_suppress_by_email(mem_store: InMemoryStore) -> None:
     result = runner.invoke(
         cli.app, ["suppress", "--email", "Ada@Example.com", "--reason", "unsubscribe", *CFG]

@@ -609,6 +609,9 @@ def sync_replies(config_dir: ConfigDirOpt = None) -> None:
     print(f"bounces: {report.bounces}  suppressed now: {report.suppressed}  "
           f"already recorded: {report.skipped_seen}  not ours: {report.unmatched}  "
           f"needs review: {report.review}")  # fmt: skip
+    if report.incomplete:
+        print("inbox scan incomplete: re-run sync-replies", file=sys.stderr)
+        raise typer.Exit(1)
 
 
 @app.command()

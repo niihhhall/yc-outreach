@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from outreach.adapters.mailer import InboxMessage, InboxMessageBody, SentMessage
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxScan, SentMessage
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -110,13 +110,15 @@ class AgentMailMailer:
         return SentMessage(message_id=message_id,
                            thread_id=thread_id if isinstance(thread_id, str) else None)  # fmt: skip
 
-    def list_messages(self, *, after: datetime | None) -> list[InboxMessage]:
-        """Every message in the inbox (both directions), newest first, paged."""
+    def list_messages(self, *, after: datetime | None) -> InboxScan:
+        """Every message in the inbox (both directions), newest first, paged.
+        `complete` is False when the page cap stopped the scan with a page token left."""
         url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages"
         params: dict[str, str] = {"limit": "100"}
         if after is not None:
             params["after"] = after.astimezone(UTC).isoformat()
         out: list[InboxMessage] = []
+        complete = False
         for _ in range(50):  # hard page cap: never loop forever
             request = self._client.build_request("GET", url, params=params, headers=self._headers)
             resp = send_with_retry(self._client, request, vendor=VENDOR, policy=self._policy,
@@ -137,9 +139,12 @@ class AgentMailMailer:
                 ))  # fmt: skip
             token = data.get("next_page_token")
             if not token:
+                complete = True
                 break
             params = {**params, "page_token": str(token)}
-        return out
+        if not complete:
+            log.warning("inbox_scan_incomplete", extra={"vendor": VENDOR})
+        return InboxScan(messages=out, complete=complete)
 
     def get_message(self, message_id: str) -> InboxMessageBody:
         """GET /v0/inboxes/{inbox_id}/messages/{message_id}
