@@ -534,6 +534,7 @@ def get_sender(cfg: AppConfig, env: EnvSettings) -> Sender:
     return Sender(
         get_store(cfg, env), factory.build_mailer(cfg, env), cfg.guardrails,
         sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
+        lock=factory.build_run_lock(),
     )  # fmt: skip
 
 

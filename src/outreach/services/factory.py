@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.llm import LLM
+from outreach.adapters.lock import RunLock
 from outreach.adapters.mailer import DnsResolver, InboxReader, Mailer, Notifier
 from outreach.adapters.research import Researcher, WebSearch
 from outreach.adapters.store import Store
@@ -16,6 +17,7 @@ from outreach.services.budget import DailyBudget
 from outreach.services.exa import ExaSearch
 from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFinder
 from outreach.services.getprospect import GetProspectCsv
+from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.notify import GoogleDoh, SlackNotifier, StdoutNotifier
 from outreach.services.openai_compat import OpenAICompatLLM
@@ -148,6 +150,11 @@ def build_inbox(cfg: AppConfig, env: EnvSettings) -> InboxReader:
 
 def build_dns() -> DnsResolver:
     return GoogleDoh()
+
+
+def build_run_lock() -> RunLock:
+    """Phase 1: a lock file in `.locks/` (git-ignored) of the working directory."""
+    return FileRunLock()
 
 
 def build_notifier(env: EnvSettings) -> Notifier:

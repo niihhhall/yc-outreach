@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from outreach.adapters.email import Verifier
+from outreach.adapters.lock import RunLock
 from outreach.adapters.mailer import DnsResolver, Mailer
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
@@ -91,6 +92,7 @@ class Sender:
         sender_name: str,
         verifier: Verifier | None,
         dns: DnsResolver | None,
+        lock: RunLock,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
@@ -99,6 +101,7 @@ class Sender:
         self._sender_name = sender_name.strip()
         self._verifier = verifier
         self._dns = dns
+        self._lock = lock
         self._now = now
 
     def _queue(self) -> list[tuple[Draft, Founder]]:
@@ -122,6 +125,14 @@ class Sender:
         return compose_email_body(body, self._cfg.compliance)
 
     def run(self, *, dry_run: bool = False) -> SendReport:
+        """Real runs hold the `send` run lock across selection, caps and sending (raises
+        LockHeldError when another run holds it). Dry runs change nothing and do not lock."""
+        if dry_run:
+            return self._run(dry_run=True)
+        with self._lock.hold("send"):
+            return self._run(dry_run=False)
+
+    def _run(self, *, dry_run: bool) -> SendReport:
         report = SendReport()
         sender = self._mailer.sender_address
         domain = sending_domain(sender)
@@ -158,6 +169,21 @@ class Sender:
                         report.blocked[did] = ["reverify_invalid"]
                         continue
                 if not founder.email or d.id is None:  # can_send_email blocks no_email
+                    continue
+                # Re-read right before the claim: another run (or the operator) may have
+                # claimed, sent or un-approved it since the queue was built.
+                try:
+                    d = self._store.get_draft(d.id)
+                except OutreachError as exc:
+                    report.error = f"could not re-read {did} before sending: {type(exc).__name__}"
+                    log.error("send_reread_failed_stopping", extra={"error": type(exc).__name__})
+                    return report
+                decision = can_send_email(d, founder, counters, now, cfg=self._cfg,
+                                          sender_address=sender, suppressed=suppressed)  # fmt: skip
+                if not decision.allowed or d.id is None:
+                    report.blocked[did] = list(decision.reasons)
+                    if "send_attempt_unresolved" in decision.reasons:
+                        report.unresolved.append(did)
                     continue
                 # Durable claim BEFORE the mailer: if anything fails from here on, the draft
                 # stays unresolved (send_attempt_unresolved) and is never sent automatically.

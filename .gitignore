@@ -23,6 +23,7 @@ inputs/
 exports/
 *.sqlite
 logs/
+.locks/
 screenshots/
 data/
 

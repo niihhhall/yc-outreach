@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,8 +17,9 @@ from outreach.adapters.mailer import SentMessage
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, Confidence, EmailStatus, GateResult, Stage, SuppressionReason
 from outreach.domain.models import suppression_for
-from outreach.errors import ConfigError, VendorError
+from outreach.errors import ConfigError, LockHeldError, VendorError
 from outreach.services.agentmail import AgentMailMailer
+from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.notify import GoogleDoh
 from tests.conftest import SENDER, make_company, make_draft, make_founder
@@ -92,10 +95,20 @@ def setup(gcfg: GuardrailsConfig, *, n_founders: int = 1, same_company: bool = T
     return store, ids
 
 
+class FakeLock:
+    def __init__(self) -> None:
+        self.held: list[str] = []
+
+    @contextmanager
+    def hold(self, name: str) -> Iterator[None]:
+        self.held.append(name)
+        yield
+
+
 def sender(store: InMemoryStore, gcfg: GuardrailsConfig, mailer: Any = None,
-           verifier: Any = None, dns: Any = GOOD_DNS) -> Sender:  # fmt: skip
+           verifier: Any = None, dns: Any = GOOD_DNS, lock: Any = None) -> Sender:  # fmt: skip
     return Sender(store, mailer or FakeMailer(), gcfg, sender_name="Sam Sender",
-                  verifier=verifier, dns=dns, now=lambda: NOW)  # fmt: skip
+                  verifier=verifier, dns=dns, lock=lock or FakeLock(), now=lambda: NOW)  # fmt: skip
 
 
 def test_sends_approved_with_footer_header_and_records(gcfg: GuardrailsConfig) -> None:
@@ -261,6 +274,51 @@ def test_mailer_error_leaves_attempt_and_blocks_resend(gcfg: GuardrailsConfig) -
     assert mailer.sent == []  # the failed request may have reached AgentMail
     assert again.blocked[did] == ["send_attempt_unresolved"]
     assert again.unresolved == [did]
+
+
+def test_send_refuses_when_run_lock_held(gcfg: GuardrailsConfig, tmp_path: Path) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    lock_dir = tmp_path / "locks"
+    lock = FileRunLock(lock_dir)
+    with lock.hold("send"):
+        assert "pid=" in (lock_dir / "send.lock").read_text(encoding="utf-8")
+        with pytest.raises(LockHeldError, match=r"send\.lock"):
+            sender(store, gcfg, mailer, lock=lock).run()
+        with pytest.raises(LockHeldError):
+            lock.hold("send").__enter__()
+        assert sender(store, gcfg, mailer, lock=lock).run(dry_run=True).previewed == [did]
+    assert mailer.sent == []
+    assert store.get_draft(did).send_attempt_at is None  # nothing claimed under a held lock
+    assert sender(store, gcfg, mailer, lock=lock).run().sent == [did]  # released afterwards
+    assert list(lock_dir.iterdir()) == []
+
+
+def test_real_send_holds_the_lock(gcfg: GuardrailsConfig) -> None:
+    store, _ = setup(gcfg)
+    lock = FakeLock()
+    sender(store, gcfg, lock=lock).run(dry_run=True)
+    assert lock.held == []  # dry runs do not lock
+    sender(store, gcfg, lock=lock).run()
+    assert lock.held == ["send"]
+
+
+class ClaimedElsewhereStore(InMemoryStore):
+    """get_draft sees a claim made by another run after this run built its queue."""
+
+    def get_draft(self, id: str) -> Any:
+        d = super().get_draft(id)
+        if d.sent_at is None:
+            d.send_attempt_at = NOW
+        return d
+
+
+def test_draft_claimed_by_other_run_is_skipped(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg, store=ClaimedElsewhereStore())
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run()
+    assert mailer.sent == []
+    assert report.blocked[did] == ["send_attempt_unresolved"]
 
 
 # ---------- AgentMail + DNS clients ----------
