@@ -26,7 +26,7 @@ from outreach.adapters.mailer import InboxReader
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
 from outreach.domain.enums import EmailStatus, EventType, SuppressionReason
-from outreach.domain.models import Draft, Event, Founder, suppression_for
+from outreach.domain.models import Draft, Event, Founder, identity_hashes, suppression_for
 from outreach.domain.pitch import role_group
 from outreach.domain.replies import address_of, classify_reply, is_bounce
 from outreach.guardrails import reply_policy
@@ -80,9 +80,16 @@ class Tracker:
         return {e.payload_ref for e in self._store.list_events(founder_id) if e.payload_ref}
 
     def _stop(self, founder: Founder, reason: SuppressionReason) -> None:
-        if not self._store.is_suppressed(email=founder.email, founder_id=founder.id,
-                                         linkedin_url=founder.linkedin_url,
-                                         x_handle=founder.x_handle):  # fmt: skip
+        """Suppress every identity the founder has; each one is checked on its own, so a
+        prior suppression of one identity never hides a missing one."""
+        checks = [self._store.is_suppressed(email=None, founder_id=founder.id)]
+        identities = {"email": founder.email, "linkedin_url": founder.linkedin_url,
+                      "x_handle": founder.x_handle}  # fmt: skip
+        for name, value in identities.items():
+            if value and identity_hashes(**{name: value}):  # only identities that normalize
+                kw = {"email": None, "founder_id": None, name: value}
+                checks.append(self._store.is_suppressed(**kw))
+        if not all(checks):
             self._store.add_suppression(suppression_for(founder, reason, self._now()))
 
     def sync(self) -> SyncReport:

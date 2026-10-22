@@ -10,7 +10,8 @@ import pytest
 from outreach.actions.track import Tracker
 from outreach.adapters.mailer import InboxMessage
 from outreach.config import GuardrailsConfig
-from outreach.domain import Channel, EmailStatus, EventType, Stage
+from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
+from outreach.domain.models import Suppression, identity_hashes
 from outreach.domain.replies import address_of, classify_reply, is_bounce
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.memory_store import InMemoryStore
@@ -131,6 +132,20 @@ def test_opt_out_suppresses_every_channel(gcfg: GuardrailsConfig) -> None:
     f = store.get_founder(ceo)
     assert store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
     assert store.is_suppressed(email=f.email, founder_id=None)
+
+
+def test_stop_suppresses_every_current_identity(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    f = store.get_founder(ceo)
+    store.add_suppression(Suppression(reason=SuppressionReason.MANUAL, at=SENT_AT,
+                                      **identity_hashes(email=f.email)))  # fmt: skip
+    assert not store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
+    inbox = FakeInbox([msg("in-1", "ada0@example.com", "Please unsubscribe me",
+                           in_reply_to="sent-0")])  # fmt: skip
+    tracker(store, gcfg, inbox).sync()
+    assert store.is_suppressed(email=None, founder_id=None, linkedin_url=f.linkedin_url)
+    assert store.is_suppressed(email=None, founder_id=None, x_handle=f.x_handle)
+    assert store.is_suppressed(email=None, founder_id=ceo)
 
 
 def test_bounce_marks_invalid_and_suppresses(gcfg: GuardrailsConfig) -> None:
