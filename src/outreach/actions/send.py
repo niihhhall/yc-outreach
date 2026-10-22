@@ -2,8 +2,9 @@
 guardrail passes. Nothing else ever sends.
 
 Order of checks per run:
-  1. sending domain: warmed (guardrails.yaml), not agentmail.to, SPF + DMARC records exist
-     (DKIM too when `email.dkim_selector` is set). Any failure -> nothing is sent.
+  1. sending domain: a valid sender address, warmed (guardrails.yaml), not agentmail.to,
+     SPF + DMARC records exist (DKIM too when `email.dkim_selector` is set). Any failure ->
+     nothing is sent (a dry run blocks the same way and counts its previews against caps).
 Per approved, unsent email draft (founders in pitch order):
   2. guardrails.can_send_email (approved, gate run, placeholders, dashes, confidence,
      suppression, per-domain cap, one founder per company per day, footer, counters fresh)
@@ -121,11 +122,16 @@ class Sender:
         rows.sort(key=lambda r: (r[1].company_id, r[1].pitch_rank or 99))
         return rows, orphans
 
-    def _counters(self, now: datetime) -> EmailCounters:
+    def _counters(
+        self, now: datetime, extra: list[tuple[Draft, Founder]] | None = None
+    ) -> EmailCounters:
         """Today's counts. A sent draft whose founder record is gone still counts against
-        the domain cap (company UNKNOWN_COMPANY)."""
+        the domain cap (company UNKNOWN_COMPANY). `extra` = dry-run previews, counted as sent."""
         sent = self._store.list_drafts(sent=True, sent_since=now - timedelta(days=1))
         founders: dict[str, Founder] = {}
+        for d, f in extra or []:
+            sent.append(d)
+            founders[d.founder_id] = f
         for d in sent:
             if d.founder_id in founders:
                 continue
@@ -154,21 +160,26 @@ class Sender:
         if dry_run and self._verifier is None:
             report.warnings.append("no_verifier: a real send will block")
         sender = self._mailer.sender_address
-        domain = sending_domain(sender)
-        report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
+        try:
+            domain = sending_domain(sender)
+        except ValueError:
+            report.domain_problems = ["bad_sender_address"]
+        else:
+            report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
         queue, orphans = self._queue()
         for d in orphans:
             report.blocked[d.id or "?"] = ["founder_not_found"]
-        if report.domain_problems and not dry_run:
+        if report.domain_problems:  # dry runs too: a preview must match a real run
             for d, _ in queue:
                 report.blocked[d.id or "?"] = ["sending_domain_not_ready"]
             return report
+        previewed: list[tuple[Draft, Founder]] = []  # dry run: counted as if sent
         for d, founder in queue:
             did = d.id or "?"
             # Fresh clock and counters for every decision: a run that crosses local midnight
             # counts against the new day, and caps include everything sent so far.
             now = self._now()
-            counters = self._counters(now)
+            counters = self._counters(now, extra=previewed)
             with log_context(founder_id=founder.id, company_id=founder.company_id, stage="send"):
                 suppressed = self._store.is_suppressed(
                     email=founder.email, founder_id=founder.id,
@@ -183,6 +194,8 @@ class Sender:
                     continue
                 if dry_run:
                     report.previewed.append(did)
+                    shown = d.model_copy(update={"sent_at": now, "sent_from": sender})
+                    previewed.append((shown, founder))  # in memory only, never stored
                     continue
                 if not founder.email or d.id is None:  # can_send_email blocks no_email
                     continue

@@ -30,14 +30,16 @@ NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
 
 
 class FakeMailer:
-    def __init__(self, fail: bool = False, on_send: Callable[[], None] | None = None) -> None:
+    def __init__(self, fail: bool = False, on_send: Callable[[], None] | None = None,
+                 address: str = SENDER) -> None:  # fmt: skip
         self.sent: list[dict[str, Any]] = []
         self.fail = fail
         self.on_send = on_send  # runs inside send(), before the message counts as sent
+        self.address = address
 
     @property
     def sender_address(self) -> str:
-        return SENDER
+        return self.address
 
     def send(self, *, to: str, subject: str, text: str, headers: Mapping[str, str],
              labels: list[str], idempotency_key: str | None = None) -> SentMessage:  # fmt: skip
@@ -250,6 +252,30 @@ def test_dry_run_sends_nothing(gcfg: GuardrailsConfig) -> None:
     assert report.previewed == [did]
     assert mailer.sent == []
     assert store.get_draft(did).sent_at is None
+
+
+def test_dry_run_respects_caps_and_domain_readiness(gcfg: GuardrailsConfig) -> None:
+    cfg = with_cap(gcfg, 1)
+    store, ids = setup(cfg, n_founders=2, same_company=False)
+    before = [store.get_draft(i) for i in ids]
+    report = sender(store, cfg).run(dry_run=True)
+    assert len(report.previewed) == 1
+    (capped,) = set(ids) - set(report.previewed)
+    assert report.blocked[capped] == ["domain_cap"]  # the preview counts toward the cap
+    bad = sender(store, cfg, dns=FakeDns({})).run(dry_run=True)
+    assert bad.previewed == []
+    assert bad.blocked == {i: ["sending_domain_not_ready"] for i in ids}
+    assert [store.get_draft(i) for i in ids] == before  # a dry run writes nothing
+
+
+def test_bad_sender_address_reported(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer(address="nobody")
+    for dry_run in (True, False):
+        report = sender(store, gcfg, mailer).run(dry_run=dry_run)
+        assert report.domain_problems == ["bad_sender_address"]
+        assert report.blocked == {did: ["sending_domain_not_ready"]}
+    assert mailer.sent == []
 
 
 def test_mailer_error_stops_the_run(gcfg: GuardrailsConfig) -> None:
