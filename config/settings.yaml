@@ -27,7 +27,7 @@ limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20
   exa_usd: 0.35
-  brightdata_requests: 20   # Web Unlocker + SERP calls combined
+  brightdata_requests: 40   # Web Unlocker + SERP calls combined
   prospeo_credits: 10       # free plan 100/month; charged only when an email is found
   hunter_credits: 5         # free plan 50/month
   getprospect_credits: 10   # charged only for a valid find

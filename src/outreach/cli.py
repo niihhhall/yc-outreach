@@ -9,6 +9,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from outreach.actions.brief import BriefAndPlan
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.intake import Intake
 from outreach.actions.research import Research
@@ -246,6 +247,49 @@ def emails(
     for n in notes:
         print(f"note: {n}")
     print(f"emails: {len(results) - failed} ok, {failed} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+def get_brief(cfg: AppConfig, env: EnvSettings) -> BriefAndPlan:
+    """Seam for tests."""
+    return BriefAndPlan(get_store(cfg, env), factory.build_llm(cfg, env))
+
+
+@app.command()
+def brief(
+    company_id: Annotated[
+        list[str] | None,
+        typer.Option("--company-id", help="Only these company record ids (repeatable)."),
+    ] = None,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stages brief + plan: summary, 5-line brief (facts only) and founder pitch order."""
+    cfg, env = _load(config_dir)
+    try:
+        runner = get_brief(cfg, env)
+    except OutreachError as exc:
+        _fail(f"brief failed: {type(exc).__name__}: {exc}", 1)
+    results = runner.run(company_id or None)
+    if not results:
+        print("brief: nothing to do (no companies at stage research)")
+        return
+    failed = 0
+    for cid, steps in results.items():
+        bad = next((s for s in steps if not s.ok), None)
+        if bad is not None:
+            failed += 1
+            print(f"{'failed':<10} {cid}  {bad.error}")
+            continue
+        b = steps[0].data
+        if b.get("skipped"):
+            print(f"{'skipped':<10} {cid}  already briefed")
+            continue
+        unknown = ", ".join(b.get("unknown") or []) or "-"
+        order = "; ".join(steps[1].data.get("order") or []) if len(steps) > 1 else ""
+        print(f"{'done':<10} {cid}  {b['summary']}")
+        print(f"{'':<10} unknown lines: {unknown} | pitch: {order}")
+    print(f"brief: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
 
