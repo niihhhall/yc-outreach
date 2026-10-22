@@ -1,0 +1,598 @@
+"""Post Greptile and Alex PR review results onto the linked Linear issues.
+
+Stdlib only. Run by `.github/workflows/review-to-linear.yml`, or by hand:
+
+    GITHUB_TOKEN=... uv run --no-project python scripts/review_to_linear.py --pr 6 --dry-run
+
+Every run re-reads all comments of the PR, takes the latest summary of each bot,
+and posts one Linear comment per bot review that is not on the issue yet (a key line
+at the end of the comment makes re-runs a no-op). The `review-low` label is added
+when a review scores 3/5 or lower or has a P1, and removed once both bots are clean.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+GREPTILE = "greptile-apps[bot]"
+ALEX = "alexreview-ai[bot]"
+BOTS = {GREPTILE: "greptile", ALEX: "alex"}
+DISPLAY = {"greptile": "Greptile", "alex": "Alex"}
+MARKERS = {"greptile": "<!-- greptile_summary -->", "alex": "<!-- alex-summary -->"}
+ALEX_CHECK = "Alex review"
+LABEL_NAME = "review-low"
+LABEL_COLOR = "#EB5757"
+LINEAR_URL = "https://api.linear.app/graphql"
+GITHUB_API = "https://api.github.com"
+DEFAULT_REPO = "niihhhall/yc-outreach"
+TIMEOUT = 20.0
+
+Opener = Callable[..., Any]
+LabelAction = Literal["add", "remove", "keep"]
+
+# Characters the repo never emits (style rule), mapped to plain ASCII.
+_DASHES = {0x2014: "-", 0x2013: "-", 0x00B7: ","}
+
+
+def no_dashes(text: str) -> str:
+    """Replace em dash, en dash and middle dot with plain ASCII."""
+    return text.translate(_DASHES)
+
+
+def log(msg: str) -> None:
+    print(f"review-to-linear: {msg}", flush=True)
+
+
+# Parsing
+
+
+@dataclass(frozen=True)
+class Review:
+    bot: str  # "greptile" | "alex"
+    score: int
+    p1_titles: tuple[str, ...]
+    p2_count: int
+    commit: str | None
+    reviews_n: int | None
+    comment_id: int
+    comment_url: str
+
+    @property
+    def p1(self) -> int:
+        return len(self.p1_titles)
+
+
+_COMMIT = re.compile(r"/commit/([0-9a-f]{40})")
+_REVIEWS_N = re.compile(r"Reviews \((\d+)\)")
+_G_SCORE = re.compile(r"<!--\s*greptile_confidence_score:(\d+)\s*-->")
+_G_SCORE_TEXT = re.compile(r"Confidence Score:\s*(\d+)\s*/\s*5")
+_G_FINDING = re.compile(r'^\s*\d+\.\s+<img alt="(P[12])"[^\n]*?\*\*(.+?)\*\*(?=\s|$)', re.MULTILINE)
+_A_SCORE = re.compile(r"^##\s*Alex review\b[^\n]*?Confidence\s+(\d+)\s*/\s*5", re.MULTILINE)
+_A_FINDING = re.compile(
+    r"^\s*\d+\.\s+[^*\n]*\*\*(P[12])\*\*[^*\n]*\*\*(.+?)\*\*(?=\s|$)", re.MULTILINE
+)
+_A_META = re.compile(r"<!--\s*alex-meta:\s*(\{.*?\})\s*-->")
+
+
+def _clean_title(raw: str) -> str:
+    unescaped = re.sub(r"\\(.)", r"\1", raw)  # markdown escapes like opt\-out
+    return " ".join(html.unescape(unescaped).split())
+
+
+def _findings(pattern: re.Pattern[str], body: str) -> tuple[tuple[str, ...], int]:
+    p1: list[str] = []
+    p2 = 0
+    for m in pattern.finditer(body):
+        if m.group(1) == "P1":
+            p1.append(_clean_title(m.group(2)))
+        else:
+            p2 += 1
+    return tuple(p1), p2
+
+
+def _last_commit(body: str) -> str | None:
+    found = _COMMIT.findall(body)
+    return found[-1] if found else None
+
+
+def _int(m: re.Match[str] | None) -> int | None:
+    return int(m.group(1)) if m else None
+
+
+def parse_greptile(body: str, comment_id: int, url: str) -> Review | None:
+    score = _int(_G_SCORE.search(body))
+    if score is None:
+        score = _int(_G_SCORE_TEXT.search(body))
+    if score is None:
+        return None
+    p1, p2 = _findings(_G_FINDING, body)
+    return Review(
+        bot="greptile",
+        score=score,
+        p1_titles=p1,
+        p2_count=p2,
+        commit=_last_commit(body),
+        reviews_n=_int(_REVIEWS_N.search(body)),
+        comment_id=comment_id,
+        comment_url=url,
+    )
+
+
+def parse_alex(body: str, comment_id: int, url: str) -> Review | None:
+    score = _int(_A_SCORE.search(body))
+    if score is None:
+        return None
+    p1, p2 = _findings(_A_FINDING, body)
+    commit: str | None = None
+    reviews_n: int | None = None
+    meta = _A_META.search(body)
+    if meta:
+        try:
+            data = json.loads(meta.group(1))
+        except ValueError:
+            data = {}
+        if isinstance(data, dict):
+            head = data.get("head")
+            if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head):
+                commit = head
+            if isinstance(data.get("reviews"), int):
+                reviews_n = data["reviews"]
+    return Review(
+        bot="alex",
+        score=score,
+        p1_titles=p1,
+        p2_count=p2,
+        commit=commit or _last_commit(body),
+        reviews_n=reviews_n if reviews_n is not None else _int(_REVIEWS_N.search(body)),
+        comment_id=comment_id,
+        comment_url=url,
+    )
+
+
+PARSERS: dict[str, Callable[[str, int, str], Review | None]] = {
+    "greptile": parse_greptile,
+    "alex": parse_alex,
+}
+
+
+def latest_reviews(comments: Iterable[dict[str, Any]]) -> dict[str, Review | None]:
+    """Latest summary comment per bot, parsed (None if absent or not scored yet)."""
+    latest: dict[str, dict[str, Any]] = {}
+    for c in comments:
+        bot = BOTS.get((c.get("user") or {}).get("login", ""))
+        body = c.get("body") or ""
+        if bot and MARKERS[bot] in body:
+            latest[bot] = c
+    out: dict[str, Review | None] = {}
+    for bot in ("greptile", "alex"):
+        hit = latest.get(bot)
+        out[bot] = (
+            PARSERS[bot](hit.get("body") or "", int(hit["id"]), hit.get("html_url") or "")
+            if hit
+            else None
+        )
+    return out
+
+
+# Linear issue IDs and PR resolution
+
+_ISSUE_ID = re.compile(r"\bMARKEYE-(\d+)\b", re.IGNORECASE)
+_LINK_WORD = re.compile(r"\b(?:fixes|refs|closes|part of)\b", re.IGNORECASE)
+
+
+def extract_issue_ids(branch: str | None, title: str | None, body: str | None) -> list[str]:
+    """MARKEYE IDs from branch and title, plus body lines with Fixes/Refs/Closes/Part of."""
+    sources = [branch or "", title or ""]
+    sources += [ln for ln in (body or "").splitlines() if _LINK_WORD.search(ln)]
+    ids: list[str] = []
+    for text in sources:
+        for m in _ISSUE_ID.finditer(text):
+            ident = f"MARKEYE-{int(m.group(1))}"
+            if ident not in ids:
+                ids.append(ident)
+    return ids
+
+
+def _login(obj: Any) -> str:
+    if isinstance(obj, dict):
+        user = obj.get("user")
+        if isinstance(user, dict):
+            return str(user.get("login") or "")
+    return ""
+
+
+def _to_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None) -> int | None:
+    """Which PR this event is about, or None when the event is not ours to handle."""
+    if event == "issue_comment":
+        issue = payload.get("issue") or {}
+        if issue.get("pull_request") and _login(payload.get("comment")) in BOTS:
+            return _to_int(issue.get("number"))
+        return None
+    if event == "pull_request_review":
+        if _login(payload.get("review")) in BOTS:
+            return _to_int((payload.get("pull_request") or {}).get("number"))
+        return None
+    if event == "check_run":
+        run = payload.get("check_run") or {}
+        prs = run.get("pull_requests") or []
+        if run.get("name") == ALEX_CHECK and prs:
+            return _to_int(prs[0].get("number"))
+        return None
+    if event == "workflow_dispatch":
+        return _to_int(pr_input or (payload.get("inputs") or {}).get("pr_number"))
+    return None
+
+
+# Posted text and label rule
+
+
+def sync_key(review: Review, pr: int) -> str:
+    ref = review.commit or f"c{review.comment_id}"
+    return f"review-to-linear: {review.bot} pr-{pr} {ref} r{review.reviews_n or 0}"
+
+
+def build_body(review: Review, pr: int, pr_title: str, pr_url: str, repo: str) -> str:
+    lines = [
+        f"{DISPLAY[review.bot]} review on PR #{pr}: {review.score}/5, "
+        f"{review.p1} P1, {review.p2_count} P2",
+        "",
+    ]
+    if review.p1_titles:
+        lines.append("P1 findings:")
+        lines += [f"- {t}" for t in review.p1_titles]
+    else:
+        lines.append("No P1 findings.")
+    lines += ["", f"PR: {pr_url} ({pr_title})"]
+    if review.commit:
+        commit_url = f"https://github.com/{repo}/commit/{review.commit}"
+        lines.append(f"Reviewed commit: {review.commit[:7]} ({commit_url})")
+    lines += [f"Summary comment: {review.comment_url}", "", sync_key(review, pr)]
+    return no_dashes("\n".join(lines))
+
+
+def _is_low(r: Review) -> bool:
+    return r.score <= 3 or r.p1 > 0
+
+
+def label_action(latest: dict[str, Review | None]) -> LabelAction:
+    present = [r for r in latest.values() if r is not None]
+    if any(_is_low(r) for r in present):
+        return "add"
+    if len(present) == len(BOTS):
+        return "remove"
+    return "keep"
+
+
+# Clients
+
+
+class LinearError(Exception):
+    pass
+
+
+class GitHubError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class LinearIssue:
+    id: str
+    identifier: str
+    labels: dict[str, str]  # name -> label id
+    comment_bodies: tuple[str, ...]
+
+
+Q_ISSUE = """query Issue($id: String!) {
+  issue(id: $id) {
+    id
+    identifier
+    url
+    labels(first: 50) { nodes { id name } }
+    comments(first: 250) { nodes { body } }
+  }
+}"""
+M_COMMENT = """mutation Comment($issueId: String!, $body: String!) {
+  commentCreate(input: { issueId: $issueId, body: $body }) { success }
+}"""
+Q_LABEL = """query Label($name: String!) {
+  issueLabels(filter: { name: { eq: $name } }, first: 10) { nodes { id name team { id } } }
+}"""
+M_LABEL_CREATE = """mutation LabelCreate($name: String!, $color: String!) {
+  issueLabelCreate(input: { name: $name, color: $color }) { success issueLabel { id } }
+}"""
+M_ADD_LABEL = """mutation AddLabel($id: String!, $labelId: String!) {
+  issueAddLabel(id: $id, labelId: $labelId) { success }
+}"""
+M_REMOVE_LABEL = """mutation RemoveLabel($id: String!, $labelId: String!) {
+  issueRemoveLabel(id: $id, labelId: $labelId) { success }
+}"""
+
+
+def _error_messages(payload: Any) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    errors = payload.get("errors") or []
+    return [str(e.get("message", "")) for e in errors if isinstance(e, dict)]
+
+
+class LinearClient:
+    def __init__(self, api_key: str, opener: Opener = urllib.request.urlopen) -> None:
+        self._key = api_key
+        self._open = opener
+
+    def __repr__(self) -> str:
+        return "LinearClient(<key hidden>)"
+
+    def _fail(self, msg: str) -> LinearError:
+        return LinearError(msg.replace(self._key, "<hidden>") if self._key else msg)
+
+    def _call(self, query: str, variables: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        req = urllib.request.Request(
+            LINEAR_URL,
+            data=json.dumps({"query": query, "variables": variables}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": self._key,
+                "User-Agent": "review-to-linear",
+            },
+            method="POST",
+        )
+        try:
+            with self._open(req, timeout=TIMEOUT) as resp:
+                payload = json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            try:
+                messages = _error_messages(json.loads(e.read().decode() or "{}"))
+            except (ValueError, OSError):
+                messages = []
+            detail = f": {'; '.join(messages)}" if messages else ""
+            raise self._fail(f"HTTP {e.code}{detail}") from None
+        except urllib.error.URLError as e:
+            raise self._fail(f"network error: {e.reason}") from None
+        except ValueError:
+            raise self._fail("response was not JSON") from None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return (data if isinstance(data, dict) else {}), _error_messages(payload)
+
+    def _mutate(self, query: str, variables: dict[str, Any], field: str) -> dict[str, Any]:
+        data, errors = self._call(query, variables)
+        result = data.get(field)
+        if errors or not isinstance(result, dict) or not result.get("success"):
+            raise self._fail(f"{field} failed: {'; '.join(errors) or 'success false'}")
+        return result
+
+    def get_issue(self, identifier: str) -> LinearIssue | None:
+        data, errors = self._call(Q_ISSUE, {"id": identifier})
+        node = data.get("issue")
+        if node is None:
+            if errors and all("not found" in e.lower() for e in errors):
+                return None
+            raise self._fail(f"issue {identifier}: {'; '.join(errors) or 'no data'}")
+        if errors:
+            raise self._fail(f"issue {identifier}: {'; '.join(errors)}")
+        labels = {n["name"]: n["id"] for n in (node.get("labels") or {}).get("nodes", [])}
+        bodies = tuple(n.get("body") or "" for n in (node.get("comments") or {}).get("nodes", []))
+        return LinearIssue(str(node["id"]), str(node["identifier"]), labels, bodies)
+
+    def create_comment(self, issue_id: str, body: str) -> None:
+        self._mutate(M_COMMENT, {"issueId": issue_id, "body": body}, "commentCreate")
+
+    def find_or_create_label(self) -> str:
+        data, errors = self._call(Q_LABEL, {"name": LABEL_NAME})
+        if errors:
+            raise self._fail(f"label lookup: {'; '.join(errors)}")
+        nodes = [
+            n
+            for n in (data.get("issueLabels") or {}).get("nodes", [])
+            if n.get("name") == LABEL_NAME
+        ]
+        nodes.sort(key=lambda n: n.get("team") is not None)  # workspace label first
+        if nodes:
+            return str(nodes[0]["id"])
+        created = self._mutate(
+            M_LABEL_CREATE, {"name": LABEL_NAME, "color": LABEL_COLOR}, "issueLabelCreate"
+        )
+        return str((created.get("issueLabel") or {})["id"])
+
+    def add_label(self, issue_id: str, label_id: str) -> None:
+        self._mutate(M_ADD_LABEL, {"id": issue_id, "labelId": label_id}, "issueAddLabel")
+
+    def remove_label(self, issue_id: str, label_id: str) -> None:
+        self._mutate(M_REMOVE_LABEL, {"id": issue_id, "labelId": label_id}, "issueRemoveLabel")
+
+
+class GitHubClient:
+    def __init__(self, token: str, repo: str, opener: Opener = urllib.request.urlopen) -> None:
+        self._token = token
+        self.repo = repo
+        self._open = opener
+
+    def __repr__(self) -> str:
+        return f"GitHubClient({self.repo}, <token hidden>)"
+
+    def _get(self, path: str) -> Any:
+        req = urllib.request.Request(  # noqa: S310 (always the https GitHub API base)
+            f"{GITHUB_API}{path}",
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "review-to-linear",
+            },
+        )
+        try:
+            with self._open(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read().decode() or "null")
+        except urllib.error.HTTPError as e:
+            raise GitHubError(f"HTTP {e.code} for {path}") from None
+        except urllib.error.URLError as e:
+            raise GitHubError(f"network error for {path}: {e.reason}") from None
+        except ValueError:
+            raise GitHubError(f"non-JSON response for {path}") from None
+
+    def get_pr(self, number: int) -> dict[str, Any]:
+        pr = self._get(f"/repos/{self.repo}/pulls/{number}")
+        if not isinstance(pr, dict):
+            raise GitHubError(f"unexpected PR payload for #{number}")
+        return pr
+
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = self._get(
+                f"/repos/{self.repo}/issues/{number}/comments?per_page=100&page={page}"
+            )
+            if not isinstance(batch, list):
+                raise GitHubError(f"unexpected comments payload for #{number}")
+            out += batch
+            if len(batch) < 100:
+                return out
+            page += 1
+
+    def pulls_for_commit(self, sha: str) -> list[int]:
+        pulls = self._get(f"/repos/{self.repo}/commits/{sha}/pulls")
+        if not isinstance(pulls, list):
+            return []
+        return [int(p["number"]) for p in pulls if p.get("state") == "open"]
+
+
+class GitHubLike(Protocol):
+    def get_pr(self, number: int) -> dict[str, Any]: ...
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]: ...
+
+
+class LinearLike(Protocol):
+    def get_issue(self, identifier: str) -> LinearIssue | None: ...
+    def create_comment(self, issue_id: str, body: str) -> None: ...
+    def find_or_create_label(self) -> str: ...
+    def add_label(self, issue_id: str, label_id: str) -> None: ...
+    def remove_label(self, issue_id: str, label_id: str) -> None: ...
+
+
+# Orchestration
+
+
+def sync(
+    pr_number: int,
+    gh: GitHubLike,
+    linear: LinearLike | None,
+    repo: str,
+    dry_run: bool = False,
+) -> int:
+    pr = gh.get_pr(pr_number)
+    head = pr.get("head") or {}
+    head_repo = (head.get("repo") or {}).get("full_name")
+    if head_repo != repo:
+        log(f"PR #{pr_number} comes from a fork ({head_repo}); skipping")
+        return 0
+    ids = extract_issue_ids(head.get("ref"), pr.get("title"), pr.get("body"))
+    if not ids:
+        log(f"PR #{pr_number} names no MARKEYE issue; nothing to post")
+        return 0
+    latest = latest_reviews(gh.list_issue_comments(pr_number))
+    reviews = [r for r in latest.values() if r is not None]
+    if not reviews:
+        log(f"PR #{pr_number} has no scored bot review yet; skipping")
+        return 0
+    action = label_action(latest)
+    title = str(pr.get("title") or "")
+    url = str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr_number}")
+    bodies = [build_body(r, pr_number, title, url, repo) for r in reviews]
+
+    if dry_run or linear is None:
+        for ident in ids:
+            for body in bodies:
+                print(f"--- {ident}\n{body}\n")
+            print(f"--- {ident} label: {action}\n")
+        return 0
+
+    label_id: str | None = None
+    for ident in ids:
+        issue = linear.get_issue(ident)
+        if issue is None:
+            log(f"Linear issue {ident} not found; skipping it")
+            continue
+        for r, body in zip(reviews, bodies, strict=True):
+            key = sync_key(r, pr_number)
+            if any(key in existing for existing in issue.comment_bodies):
+                log(f"{ident}: {r.bot} review already posted")
+                continue
+            linear.create_comment(issue.id, body)
+            log(f"{ident}: posted {r.bot} review ({r.score}/5, {r.p1} P1, {r.p2_count} P2)")
+        has_label = LABEL_NAME in issue.labels
+        if action == "add" and not has_label:
+            label_id = label_id or linear.find_or_create_label()
+            linear.add_label(issue.id, label_id)
+            log(f"{ident}: added label {LABEL_NAME}")
+        elif action == "remove" and has_label:
+            linear.remove_label(issue.id, issue.labels[LABEL_NAME])
+            log(f"{ident}: removed label {LABEL_NAME}")
+    return 0
+
+
+def _load_event() -> tuple[str, dict[str, Any]]:
+    name = os.environ.get("GITHUB_EVENT_NAME", "")
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    payload: Any = {}
+    if path and Path(path).is_file():
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    return name, payload if isinstance(payload, dict) else {}
+
+
+def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen) -> int:
+    parser = argparse.ArgumentParser(description="Post bot PR reviews to Linear.")
+    parser.add_argument("--pr", type=int, help="PR number (overrides the event payload)")
+    parser.add_argument("--dry-run", action="store_true", help="print, do not call Linear")
+    args = parser.parse_args(argv)
+
+    repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
+    token = os.environ.get("GITHUB_TOKEN", "")
+    key = os.environ.get("LINEAR_API_KEY", "")
+    event, payload = _load_event()
+    if not token:
+        print("GITHUB_TOKEN is not set", file=sys.stderr)
+        return 1
+    if not key and not args.dry_run:
+        print("LINEAR_API_KEY is not set", file=sys.stderr)
+        return 1
+    gh = GitHubClient(token, repo, opener=opener)
+    try:
+        pr_number = args.pr or resolve_pr_number(event, payload, os.environ.get("PR_NUMBER"))
+        run = payload.get("check_run") or {}
+        if pr_number is None and event == "check_run" and run.get("name") == ALEX_CHECK:
+            open_prs = gh.pulls_for_commit(str(run.get("head_sha") or ""))
+            pr_number = open_prs[0] if open_prs else None
+        if pr_number is None:
+            log(f"event {event or 'none'} is not a bot review on a PR; nothing to do")
+            return 0
+        linear = None if args.dry_run else LinearClient(key, opener=opener)
+        return sync(pr_number, gh, linear, repo, dry_run=args.dry_run)
+    except LinearError as e:
+        print(f"Linear API error: {e}", file=sys.stderr)
+        return 1
+    except GitHubError as e:
+        print(f"GitHub API error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

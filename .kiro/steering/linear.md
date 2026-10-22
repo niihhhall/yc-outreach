@@ -30,4 +30,4 @@ Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`, `Blocked
 - Every PR gets reviewed by Greptile and Alex. Read both before asking to merge.
 - Confidence 3/5 or lower, or any P1 → do not merge. Fix with a regression test per finding, push, then ask for re-review (comment `/alex` and `@greptileai`).
 - After a review, comment on the Linear issue: score from each bot, P1/P2 counts, one line per P1, PR link.
-- Review-result comments in Linear are posted automatically by CI once that automation exists; until then, post them by hand.
+- Review-result comments in Linear are posted by `.github/workflows/review-to-linear.yml` (one comment per bot review; label `review-low` while any review is 3/5 or lower or has a P1). Post by hand only if that job failed.
