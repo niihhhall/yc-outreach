@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 CONTEXT_FIELDS: Final = ("company_id", "founder_id", "stage", "workflow_id")
 
@@ -66,16 +66,25 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-class _StderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
-    """Writes to whatever sys.stderr is at emit time (survives test runners swapping it)."""
+class _StreamHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """Writes to whatever sys.stderr / sys.stdout is at emit time (survives test runners
+    swapping it)."""
+
+    def __init__(self, target: Literal["stderr", "stdout"]) -> None:
+        super().__init__()
+        self.target = target
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.stream = sys.stderr
+        self.stream = sys.stdout if self.target == "stdout" else sys.stderr
         super().emit(record)
 
 
-def setup_logging(level: int | str = logging.INFO) -> None:
-    handler = _StderrHandler()
+def setup_logging(
+    level: int | str = logging.INFO, *, stream: Literal["stderr", "stdout"] = "stderr"
+) -> None:
+    """CLI commands log to stderr (stdout is their human output). `outreach worker` logs to
+    stdout (Render log stream)."""
+    handler = _StreamHandler(stream)
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger()
     root.handlers[:] = [handler]

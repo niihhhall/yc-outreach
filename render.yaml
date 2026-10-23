@@ -1,0 +1,87 @@
+# Render Blueprint (https://render.com/docs/blueprint-spec): one Temporal pipeline worker.
+# Operator steps: docs/render.md. Secrets are names only (sync: false): their values are
+# entered in the Render Dashboard, never in this file.
+services:
+  - type: worker                  # background worker: no port, no public URL
+    name: outreach-pipeline-worker
+    runtime: python               # native Python runtime with uv (uv.lock in the root), no Dockerfile
+    plan: 0.5c-512mb              # default plan for a new background worker (no free tier for workers)
+    region: singapore             # nearest to the operator (Asia/Kolkata); cannot be changed later
+    branch: main
+    # Manual deploys only: every deploy briefly runs the old and the new worker side by side,
+    # and the send lock is per instance, so the operator deploys outside the 19:00 IST batch
+    # and the send window (docs/render.md). "checksPass" was rejected for the same reason.
+    autoDeployTrigger: "off"      # quoted: YAML 1.1 reads a bare off as false
+    numInstances: 1               # exactly one pipeline worker (send lock is per instance)
+    # Seconds between SIGTERM and SIGKILL: graceful_shutdown_timeout 120 s (ACTIVITY_TIMEOUT)
+    # plus a 30 s margin for draining workflow tasks (max 300).
+    maxShutdownDelaySeconds: 150
+    # Python 3.12 comes from .python-version in the repo root (pyproject requires <3.13).
+    buildCommand: uv sync --frozen --no-dev
+    startCommand: uv run --frozen --no-dev outreach worker --queue pipeline
+    envVars:
+      # Non-secrets with fixed values.
+      - key: UV_VERSION           # same uv as local development and CI
+        value: "0.13.4"
+      - key: OUTREACH_CONFIG_DIR
+        value: config
+      - key: SOCIAL_ENABLED       # the social plugin never runs on Render
+        value: "false"
+      # Every other name in .env.example: prompted once at Blueprint creation, then managed
+      # in the dashboard (later Blueprint syncs ignore sync: false entries).
+      # Required by the worker preflight (missing ones stop it at start, names only):
+      - key: TEMPORAL_ADDRESS
+        sync: false
+      - key: TEMPORAL_NAMESPACE
+        sync: false
+      - key: TEMPORAL_API_KEY
+        sync: false
+      - key: AIRTABLE_TOKEN
+        sync: false
+      - key: AIRTABLE_BASE_ID
+        sync: false
+      - key: FIREWORKS_API_KEY    # providers.llm fireworks (ai_gateway needs CF_AIG_TOKEN instead)
+        sync: false
+      - key: REOON_API_KEY
+        sync: false
+      - key: AGENTMAIL_API_KEY
+        sync: false
+      - key: AGENTMAIL_INBOX
+        sync: false
+      # Optional (stages degrade without them) or used by a later phase:
+      - key: LLM_BASE_URL
+        sync: false
+      - key: CF_AIG_TOKEN
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: EXA_API_KEY
+        sync: false
+      - key: CONTEXT_DEV_API_KEY
+        sync: false
+      - key: BRIGHTDATA_API_KEY
+        sync: false
+      - key: BRIGHTDATA_UNLOCKER_ZONE
+        sync: false
+      - key: BRIGHTDATA_SERP_ZONE
+        sync: false
+      - key: MV_WEBHOOK_URL
+        sync: false
+      - key: PROSPEO_API_KEY
+        sync: false
+      - key: HUNTER_API_KEY
+        sync: false
+      - key: GETPROSPECT_API_KEY
+        sync: false
+      - key: ATTIO_API_KEY
+        sync: false
+      - key: SLACK_BOT_TOKEN
+        sync: false
+      - key: SLACK_APPROVAL_CHANNEL
+        sync: false
+      - key: SLACK_ERROR_CHANNEL
+        sync: false
+      - key: TYPESAFE_API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false

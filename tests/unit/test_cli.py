@@ -420,11 +420,30 @@ def test_temporal_commands_need_env(
             "TEMPORAL_API_KEY") in result.output  # fmt: skip
 
 
-def test_schedule_apply_prints_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+FAKE_KEY = "tmprl-fake-key"
+PROVIDER_ENV = ("AIRTABLE_TOKEN", "AIRTABLE_BASE_ID", "FIREWORKS_API_KEY", "REOON_API_KEY",
+                "AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")  # fmt: skip
+
+
+def _temporal_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _no_temporal_env(monkeypatch, tmp_path)
     for k, v in {"TEMPORAL_ADDRESS": "ns.acct.tmprl.cloud:7233", "TEMPORAL_NAMESPACE": "ns.acct",
-                 "TEMPORAL_API_KEY": "tmprl-fake-key"}.items():  # fmt: skip
+                 "TEMPORAL_API_KEY": FAKE_KEY}.items():  # fmt: skip
         monkeypatch.setenv(k, v)
+
+
+def _worker_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _temporal_env(monkeypatch, tmp_path)
+    for name in PROVIDER_ENV:
+        monkeypatch.setenv(name, f"fake-{name.lower()}")
+
+
+class _FakeClient:
+    namespace = "ns.acct"
+
+
+def test_schedule_apply_prints_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _temporal_env(monkeypatch, tmp_path)
 
     async def fake_client(_env: EnvSettings) -> object:
         return object()
@@ -440,3 +459,199 @@ def test_schedule_apply_prints_result(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert result.exit_code == 0, result.output
     assert "schedule daily-batch created: 19:00 Asia/Kolkata" in result.output
     assert "tmprl-fake-key" not in result.output
+
+
+def _schedule_apply_with(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    client_exc: BaseException | None = None,
+    apply_exc: BaseException | None = None,
+) -> Any:
+    _temporal_env(monkeypatch, tmp_path)
+
+    async def fake_client(_env: EnvSettings) -> object:
+        if client_exc is not None:
+            raise client_exc
+        return object()
+
+    async def fake_apply(_client: object, _cfg: AppConfig) -> str:
+        if apply_exc is not None:
+            raise apply_exc
+        return "created"
+
+    from outreach.workers import schedule
+
+    monkeypatch.setattr(cli, "get_temporal_client", fake_client)
+    monkeypatch.setattr(schedule, "apply_schedule", fake_apply)
+    return runner.invoke(cli.app, ["schedule", "apply", *CFG])
+
+
+def test_schedule_apply_rpc_error_prints_type_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Greptile P2 (PR #9): only Temporal client errors are caught, type name only."""
+    from temporalio.service import RPCError, RPCStatusCode
+
+    exc = RPCError(f"denied {FAKE_KEY}", RPCStatusCode.PERMISSION_DENIED, b"")
+    result = _schedule_apply_with(monkeypatch, tmp_path, apply_exc=exc)
+    assert result.exit_code == 1
+    assert "schedule apply failed: RPCError" in result.output
+    assert FAKE_KEY not in result.output
+
+
+def test_schedule_apply_connect_error_prints_type_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from outreach.workers.client import TemporalConnectError
+
+    exc = TemporalConnectError("cannot connect to ns.acct.tmprl.cloud:7233")
+    result = _schedule_apply_with(monkeypatch, tmp_path, client_exc=exc)
+    assert result.exit_code == 1
+    assert "schedule apply failed: TemporalConnectError" in result.output
+
+
+def test_schedule_apply_programming_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _schedule_apply_with(monkeypatch, tmp_path, apply_exc=TypeError("bug"))
+    assert isinstance(result.exception, TypeError)
+    assert "schedule apply failed" not in result.output
+
+
+def _fake_temporal_client(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException | None = None
+) -> None:
+    async def fake_client(_env: EnvSettings) -> object:
+        if exc is not None:
+            raise exc
+        return _FakeClient()
+
+    monkeypatch.setattr(cli, "get_temporal_client", fake_client)
+
+
+def _fake_run_worker(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException | None = None
+) -> list[str]:
+    import logging
+
+    from outreach.workers import worker
+
+    calls: list[str] = []
+
+    async def fake_run(_client: object, queue: str, _cfg: AppConfig, _env: EnvSettings) -> None:
+        calls.append(queue)
+        if exc is not None:
+            raise exc
+        logging.getLogger("outreach.workers.worker").info(
+            "worker_started", extra={"queue": queue, "api_key": FAKE_KEY}
+        )
+
+    monkeypatch.setattr(worker, "run_worker", fake_run)
+    return calls
+
+
+def test_worker_fails_fast_on_missing_provider_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _temporal_env(monkeypatch, tmp_path)
+
+    async def never(_env: EnvSettings) -> object:
+        raise AssertionError("must not connect before the env check")
+
+    monkeypatch.setattr(cli, "get_temporal_client", never)
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 2, result.output
+    assert "missing environment variables: " + ", ".join(PROVIDER_ENV) in result.output
+    assert "TEMPORAL_ADDRESS" not in result.output
+    assert FAKE_KEY not in result.output
+
+
+def test_worker_logs_json_to_stdout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import json
+
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch)
+    calls = _fake_run_worker(monkeypatch)
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 0, result.output
+    assert calls == ["pipeline"]
+    lines = [json.loads(x) for x in result.stdout.splitlines() if x.startswith("{")]
+    (line,) = [x for x in lines if x["msg"] == "worker_started"]
+    assert line["logger"] == "outreach.workers.worker"
+    assert line["api_key"] == "[redacted]"
+    assert FAKE_KEY not in result.output
+
+
+def test_worker_connect_error_exit_1_type_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from outreach.workers.client import TemporalConnectError
+
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, TemporalConnectError("cannot connect to x:7233"))
+    calls = _fake_run_worker(monkeypatch)
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 1
+    assert "worker failed: TemporalConnectError" in result.output
+    assert calls == []
+
+
+def test_worker_programming_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch)
+    _fake_run_worker(monkeypatch, TypeError("bug"))
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert isinstance(result.exception, TypeError)
+    assert "worker failed" not in result.output
+
+
+def test_worker_check_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch)
+    calls = _fake_run_worker(monkeypatch)
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "worker check ok: queue=pipeline namespace=ns.acct" in result.output
+    assert calls == []
+    assert FAKE_KEY not in result.output
+
+
+def test_worker_check_interrupted_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, KeyboardInterrupt())
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG])
+    assert result.exit_code == 1, result.output
+    assert "worker check interrupted" in result.output
+    assert "worker check ok" not in result.output
+    assert "worker stopped" not in result.output
+
+
+def test_worker_interrupted_before_start_exits_0(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, KeyboardInterrupt())
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "worker stopped" in result.output
+
+
+def test_worker_help_lists_check_exit_codes() -> None:
+    result = runner.invoke(cli.app, ["worker", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "exit 0/1/2" in result.output
+
+
+def test_worker_check_connect_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from outreach.workers.client import TemporalConnectError
+
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, TemporalConnectError("cannot connect to x:7233"))
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG])
+    assert result.exit_code == 1
+    assert "worker check failed: TemporalConnectError" in result.output

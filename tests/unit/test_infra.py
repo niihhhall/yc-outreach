@@ -148,6 +148,23 @@ def test_json_log_shape_and_context() -> None:
     assert lines[2]["company_id"] is None
 
 
+def test_setup_logging_stdout_stream(capsys: pytest.CaptureFixture[str]) -> None:
+    """T16: the Render worker logs JSON to stdout; secrets stay redacted."""
+    from outreach.log import setup_logging
+
+    try:
+        setup_logging(stream="stdout")
+        logging.getLogger("outreach.test.stdout").info("hello", extra={"api_key": "x-secret"})
+        out, err = capsys.readouterr()
+    finally:
+        setup_logging()
+    (line,) = [json.loads(x) for x in out.splitlines()]
+    assert line["msg"] == "hello"
+    assert line["api_key"] == "[redacted]"
+    assert "x-secret" not in out
+    assert err == ""
+
+
 def test_log_context_is_thread_local() -> None:
     seen: list[str | None] = []
     with log_context(company_id="recMain"):
