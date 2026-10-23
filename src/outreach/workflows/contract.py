@@ -71,6 +71,9 @@ MAX_SEND_DEFERRALS: Final = 3
 # Another send run holds the send lock: wait and try again, a bounded number of times.
 LOCK_RETRY_DELAY: Final = timedelta(minutes=10)
 LOCK_RETRY_MAX: Final = 6
+# select_batch returns at most this many intake candidates (ids only, keeps history small);
+# daily_batch walks them in order until `limit` new sequences started.
+BATCH_CANDIDATE_WINDOW: Final = 1000
 
 # Alert kinds (AlertInput.kind).
 ALERT_APPROVAL_NEEDED: Final = "approval_needed"
@@ -108,7 +111,15 @@ class DailyBatchInput:
 
 @dataclass(frozen=True)
 class BatchPlan:
+    """Candidates in store order (window up to BATCH_CANDIDATE_WINDOW) and the quota.
+
+    More candidates than `limit`: a company whose sequence already ran (for example one that
+    failed at research and so stays at intake) is refused by REJECT_DUPLICATE and must not
+    use up a slot, or the same failed companies would block every later batch.
+    """
+
     company_ids: list[str]
+    limit: int  # start at most this many new sequences
     settings: SequenceSettings
 
 

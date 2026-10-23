@@ -1,8 +1,10 @@
 """daily_batch: started by the Schedule (19:00 Asia/Kolkata); one founder_sequence per company.
 
 The child workflow id is derived from the company id, with REJECT_DUPLICATE, so a second
-start for the same company is refused by the server (counted as already_started). Children
-are ABANDONed: they keep running for days after this batch completes.
+start for the same company is refused by the server (counted as already_started). Refused
+starts do not count against the quota: candidates are walked in order until `plan.limit`
+new sequences started, so companies left at intake by a failed sequence never block later
+batches. Children are ABANDONed: they keep running for days after this batch completes.
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ class DailyBatch:
         result = BatchResult()
         seen: set[str] = set()
         for company_id in plan.company_ids:
+            if len(result.started) >= plan.limit:
+                break  # a refused start does not use up the quota
             if company_id in seen:
                 continue
             seen.add(company_id)

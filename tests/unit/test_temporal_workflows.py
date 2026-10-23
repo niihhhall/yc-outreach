@@ -140,7 +140,8 @@ class Fakes:
         @activity.defn(name=ACT_SELECT_BATCH)
         async def select(limit: int | None) -> BatchPlan:
             self.calls.append((ACT_SELECT_BATCH, limit))
-            return BatchPlan(company_ids=list(self.batch), settings=SETTINGS)
+            quota = 20 if limit is None else limit  # like select_batch: all candidates + quota
+            return BatchPlan(company_ids=list(self.batch), limit=quota, settings=SETTINGS)
 
         return [*(stage(n) for n in PIPELINE_STAGES), send, alert, load, select]
 
@@ -190,6 +191,15 @@ async def until(handle: WorkflowHandle[Any, Any], check: Callable[[SequenceState
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError(f"state never matched: {state}")
         await asyncio.sleep(0.05)
+
+
+async def settle_and_terminate(env: WorkflowEnvironment, company_ids: list[str]) -> None:
+    """Terminate batch children once idle (awaiting approval). Terminating one with an
+    activity still in flight leaves the test server unable to skip time for later tests."""
+    for cid in company_ids:
+        handle = env.client.get_workflow_handle(founder_sequence_id(cid))
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.terminate()
 
 
 def _times(state: SequenceState) -> list[datetime]:
@@ -373,6 +383,35 @@ async def test_daily_batch_dedupes_children(wf_env: WorkflowEnvironment) -> None
     assert (second.started, second.already_started) == ([], [c1, c2])
     assert desc.status is WorkflowExecutionStatus.RUNNING  # ABANDON: outlives the batch
     assert fakes.names().count(ACT_RESEARCH) == 2  # one sequence per company, not three
+
+
+async def test_daily_batch_refused_starts_do_not_use_quota(wf_env: WorkflowEnvironment) -> None:
+    """Regression (review B1): companies whose sequence already ran (a failed one stays at
+    intake) are refused but must not block the next candidates."""
+    c1, c2, c3, c4 = (f"rec{n}{uuid.uuid4().hex[:8]}" for n in "WXYZ")
+    fakes = Fakes(batch=[c1, c2])
+    async with running(wf_env, fakes) as queue:
+        first: BatchResult = await wf_env.client.execute_workflow(
+            DailyBatch.run, DailyBatchInput(limit=2), id=f"daily-batch-{uuid.uuid4()}",
+            task_queue=queue)  # fmt: skip
+        fakes.batch = [c1, c2, c3, c4]  # c1, c2 still at intake
+        second: BatchResult = await wf_env.client.execute_workflow(
+            DailyBatch.run, DailyBatchInput(limit=2), id=f"daily-batch-{uuid.uuid4()}",
+            task_queue=queue)  # fmt: skip
+        await settle_and_terminate(wf_env, [c1, c2, c3, c4])
+    assert (first.started, first.already_started) == ([c1, c2], [])
+    assert (second.started, second.already_started) == ([c3, c4], [c1, c2])
+
+
+async def test_daily_batch_stops_at_quota(wf_env: WorkflowEnvironment) -> None:
+    ids = [f"rec{n}{uuid.uuid4().hex[:8]}" for n in "PQRS"]
+    fakes = Fakes(batch=ids)
+    async with running(wf_env, fakes) as queue:
+        result: BatchResult = await wf_env.client.execute_workflow(
+            DailyBatch.run, DailyBatchInput(limit=2), id=f"daily-batch-{uuid.uuid4()}",
+            task_queue=queue)  # fmt: skip
+        await settle_and_terminate(wf_env, ids[:2])
+    assert (result.started, result.already_started) == (ids[:2], [])
 
 
 async def test_replay_is_deterministic(wf_env: WorkflowEnvironment) -> None:

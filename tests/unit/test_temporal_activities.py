@@ -16,6 +16,7 @@ from outreach.domain import Stage, StageResult
 from outreach.errors import AuthError
 from outreach.guardrails import reply_policy
 from outreach.services.memory_store import InMemoryStore
+from outreach.workers import activities as activities_module
 from outreach.workers.activities import PipelineActivities, SocialActivities
 from outreach.workflows.contract import (
     PIPELINE_ACTIVITIES,
@@ -120,9 +121,23 @@ def test_select_batch_caps_and_limit(config_dir: Path, env: EnvSettings) -> None
     store.create_company(make_company(yc_url="https://www.ycombinator.com/companies/done",
                                       stage=Stage.RESEARCH))  # fmt: skip
     a = acts(cfg, env, store)
-    assert ENV.run(a.select_batch, None).company_ids == ids[:2]
-    assert ENV.run(a.select_batch, 1).company_ids == ids[:1]
-    assert ENV.run(a.select_batch, 50).company_ids == ids[:2]
+    # Every intake candidate in store order; the quota is capped by companies_per_day.
+    for limit, quota in ((None, 2), (1, 1), (50, 2)):
+        plan = ENV.run(a.select_batch, limit)
+        assert (plan.company_ids, plan.limit) == (ids, quota)
+    zero = ENV.run(a.select_batch, 0)
+    assert (zero.company_ids, zero.limit) == ([], 0)
+
+
+def test_select_batch_window_is_bounded(cfg: AppConfig, env: EnvSettings,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setattr(activities_module, "BATCH_CANDIDATE_WINDOW", 3)
+    store = InMemoryStore()
+    ids = [store.create_company(make_company(
+        yc_url=f"https://www.ycombinator.com/companies/w{i}", stage=Stage.INTAKE)).id
+        for i in range(5)]  # fmt: skip
+    plan = ENV.run(acts(cfg, env, store).select_batch, None)
+    assert plan.company_ids == ids[:3]
 
 
 def test_plan_returns_pitch_order_also_when_done(cfg: AppConfig, env: EnvSettings) -> None:

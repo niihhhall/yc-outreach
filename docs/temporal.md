@@ -62,7 +62,7 @@ Tick `approved` on the drafts in Airtable first: `approve` only lets the sequenc
 | `interested`, `referral` | stop and alert the operator (a human takes over) |
 | anything else | recorded, ignored |
 
-Ids: `founder-sequence-<company_id>` with reuse policy REJECT_DUPLICATE, so a company is sequenced once per retention window (a second batch start is counted as `already_started`). To run a company again, start `founder_sequence` by hand with a new workflow id. Children are ABANDONed, so they keep running after the batch finishes.
+Ids: `founder-sequence-<company_id>` with reuse policy REJECT_DUPLICATE, so a company is sequenced once per retention window (a second batch start is counted as `already_started` and does not use a slot of the daily quota; the batch moves on to the next intake company). A company whose sequence failed stays at intake and is skipped by later batches; the `stage_failed` alert is the cue to fix it and restart it by hand. To run a company again, start `founder_sequence` by hand with a new workflow id. Children are ABANDONed, so they keep running after the batch finishes.
 
 ## 7. Tests
 

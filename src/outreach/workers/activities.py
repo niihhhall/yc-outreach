@@ -50,6 +50,7 @@ from outreach.workflows.contract import (
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
     ACT_VERIFY,
+    BATCH_CANDIDATE_WINDOW,
     ERR_SEND_STOPPED,
     ERR_STAGE_FAILED,
     ERR_STAGE_PENDING,
@@ -236,13 +237,19 @@ class PipelineActivities:
 
     @activity.defn(name=ACT_SELECT_BATCH)
     def select_batch(self, limit: int | None) -> BatchPlan:
-        """Companies waiting at stage intake, at most sequence.companies_per_day."""
+        """Intake candidates in store order (up to BATCH_CANDIDATE_WINDOW) and the quota:
+        at most sequence.companies_per_day. The workflow skips companies whose sequence
+        already ran, so failed ones left at intake never use up the quota."""
         cap = self._cfg.settings.sequence.companies_per_day
         n = cap if limit is None else max(0, min(limit, cap))
         with _context(ACT_SELECT_BATCH, None):
-            ids = [c.id for c in self.store().list_companies(Stage.INTAKE) if c.id][:n]
-        log.info("batch_selected", extra={"count": len(ids)})
-        return BatchPlan(company_ids=ids, settings=self.load_sequence_settings())
+            ids = [c.id for c in self.store().list_companies(Stage.INTAKE) if c.id] if n else []
+        if len(ids) > BATCH_CANDIDATE_WINDOW:
+            extra = {"count": len(ids), "window": BATCH_CANDIDATE_WINDOW}
+            log.warning("batch_window_truncated", extra=extra)
+            ids = ids[:BATCH_CANDIDATE_WINDOW]
+        log.info("batch_selected", extra={"count": len(ids), "limit": n})
+        return BatchPlan(company_ids=ids, limit=n, settings=self.load_sequence_settings())
 
     @activity.defn(name=ACT_RESEARCH)
     def research(self, company_id: str) -> StageOutcome:
