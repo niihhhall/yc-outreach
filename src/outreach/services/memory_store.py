@@ -151,6 +151,19 @@ class InMemoryStore:
     def update_draft(self, d: Draft) -> Draft:
         return self._update(self._drafts, "draft", d)
 
+    def find_draft_by_message_id(self, message_id: str) -> Draft | None:
+        for d in self._drafts.values():
+            if d.message_id and d.message_id == message_id:
+                return d.model_copy(deep=True)
+        return None
+
+    def find_founders_by_email(self, email: str) -> list[Founder]:
+        key = email.strip().lower()
+        if not key:
+            return []
+        return [f.model_copy(deep=True) for f in self._founders.values()
+                if f.email and f.email.strip().lower() == key]  # fmt: skip
+
     # ---- events ----
     def add_event(self, e: Event) -> Event:
         return self._create(self._events, e)

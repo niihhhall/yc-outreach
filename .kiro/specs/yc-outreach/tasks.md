@@ -19,7 +19,7 @@
 - [x] 14 AI Gateway routes + budget; switch LLM base URL
 - [x] 15 Temporal: namespace, `founder_sequence`, `daily_batch`, Schedule · R11 R13 · skill: temporal-developer
 - [x] 16 Render worker (`pipeline` queue) wrapping actions as activities · skill: temporal-developer
-- [ ] 17 FastAPI webhooks + dashboard; secrets verified · R14
+- [x] 17 FastAPI webhooks + dashboard; secrets verified · R14
 - [ ] 18 Jev gate + reply triage · R8 R11 · skills: draft-gate, reply-triage
 - [ ] 19 Context.dev monitors → priority
 - [ ] 20 Social plugin on InstaBox (opt-in) · R12 · skills: social-sender, evidence-driven-testing

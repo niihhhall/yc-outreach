@@ -44,6 +44,7 @@ API_URL: Final = "https://api.airtable.com/v0/"
 VENDOR: Final = "airtable"
 MAX_BATCH: Final = 10
 PAGE_SIZE: Final = 100
+MAX_MESSAGE_ID: Final = 998  # RFC 5322 line limit: a longer id is not one of ours
 
 RECORD_ID = re.compile(r"^rec[A-Za-z0-9]{14}$")
 BASE_ID = re.compile(r"^app[A-Za-z0-9]{14}$")
@@ -386,6 +387,21 @@ class AirtableStore:
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(d)
+
+    def find_draft_by_message_id(self, message_id: str) -> Draft | None:
+        """The draft we sent as `message_id` (first match), or None."""
+        if not message_id or len(message_id) > MAX_MESSAGE_ID:
+            raise ValueError("message id must be 1 to 998 chars")
+        rows = self._parse_rows(Draft, self._list("drafts", f"{{message_id}}={q(message_id)}"))
+        return rows[0] if rows else None
+
+    def find_founders_by_email(self, email: str) -> list[Founder]:
+        """Founders whose email equals `email` (case and whitespace insensitive)."""
+        key = email.strip().lower()
+        if not key or len(key) > MAX_MESSAGE_ID:
+            return []
+        formula = f"LOWER(TRIM({{email}}))={q(key)}"
+        return self._parse_rows(Founder, self._list("founders", formula))
 
     # ---------- events ----------
     def add_event(self, e: Event) -> Event:

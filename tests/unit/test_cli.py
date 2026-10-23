@@ -655,3 +655,51 @@ def test_worker_check_connect_error(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG])
     assert result.exit_code == 1
     assert "worker check failed: TemporalConnectError" in result.output
+
+
+# ---------- Phase 2: web ----------
+
+
+def test_web_needs_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _no_temporal_env(monkeypatch, tmp_path)
+    called: list[Any] = []
+    monkeypatch.setattr(cli, "run_web_server", lambda *a: called.append(a))
+    result = runner.invoke(cli.app, ["web", *CFG])
+    assert result.exit_code == 2
+    assert "config error: missing environment variables: AGENTMAIL_WEBHOOK_SECRET" in result.output
+    assert "DASHBOARD_PASSWORD" in result.output
+    assert called == []
+
+
+def _web_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tests.unit.web_helpers import WEB_VALUES
+
+    _no_temporal_env(monkeypatch, tmp_path)
+    for k, v in {**WEB_VALUES, "AIRTABLE_TOKEN": "patSYNTHETIC",
+                 "AIRTABLE_BASE_ID": "appBASE0000000001"}.items():  # fmt: skip
+        monkeypatch.setenv(k, v)
+
+
+@pytest.mark.parametrize(
+    ("args", "port_env", "port"),
+    [([], None, 10000), ([], "8123", 8123), (["--port", "9000"], "8123", 9000)],
+)
+def test_web_runs_uvicorn_on_render_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    args: list[str],
+    port_env: str | None,
+    port: int,
+) -> None:
+    _web_env(monkeypatch, tmp_path)
+    if port_env is not None:
+        monkeypatch.setenv("PORT", port_env)
+    else:
+        monkeypatch.delenv("PORT", raising=False)
+    called: list[tuple[Any, str, int]] = []
+    monkeypatch.setattr(cli, "run_web_server", lambda app, host, p: called.append((app, host, p)))
+    result = runner.invoke(cli.app, ["web", *args, *CFG])
+    assert result.exit_code == 0, result.output
+    ((app, host, got),) = called
+    assert (host, got) == ("0.0.0.0", port)  # noqa: S104 (Render routes to 0.0.0.0:$PORT)
+    assert app.state.deps.settings.inbox == "ada@send.example.com"

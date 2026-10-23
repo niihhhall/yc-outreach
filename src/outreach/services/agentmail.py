@@ -136,17 +136,12 @@ class AgentMailMailer:
             if not isinstance(messages, list):
                 raise VendorError(VENDOR, 200, "bad list response", retryable=False)
             for m in messages:
-                mid = m.get("message_id") if isinstance(m, dict) else None
-                if not isinstance(mid, str) or not mid.strip():
+                parsed = parse_inbox_message(m) if isinstance(m, dict) else None
+                if parsed is None:
                     # same rule as send(): no usable id, no dedupe key, so never processed
                     log.warning("inbox_message_skipped_bad_id", extra={"vendor": VENDOR})
                     continue
-                out.append(InboxMessage(
-                    message_id=mid, thread_id=_str(m.get("thread_id")),
-                    sender=str(m.get("from") or ""), subject=_str(m.get("subject")),
-                    preview=str(m.get("preview") or ""), in_reply_to=_str(m.get("in_reply_to")),
-                    timestamp=_str(m.get("timestamp")), references=_references(m),
-                ))  # fmt: skip
+                out.append(parsed)
             token = data.get("next_page_token")
             if not token:
                 complete = True
@@ -171,18 +166,41 @@ class AgentMailMailer:
         data = _json(resp)
         if not isinstance(data, dict):
             raise VendorError(VENDOR, 200, "bad message response", retryable=False)
-        # extracted_text drops quoted parts (good for classifying), but a DSN cites our
-        # Message-ID in parts extraction may drop, so the full text is kept for that search
-        text = data.get("extracted_text") or data.get("text") or ""
-        full_text = data.get("text") or text
-        headers = data.get("headers")
-        if not isinstance(headers, dict):
-            headers = {}
-        content_type = next((str(v) for k, v in headers.items()
-                             if str(k).lower() == "content-type"), None)  # fmt: skip
-        return InboxMessageBody(text=str(text), content_type=content_type,
-                                references=_references(data),
-                                full_text=str(full_text))  # fmt: skip
+        return parse_message_body(data)
+
+
+def parse_inbox_message(m: Mapping[str, Any]) -> InboxMessage | None:
+    """An AgentMail message object (list item or webhook `message`) as an InboxMessage, or
+    None when it has no usable message_id."""
+    mid = m.get("message_id")
+    if not isinstance(mid, str) or not mid.strip():
+        return None
+    return InboxMessage(
+        message_id=mid, thread_id=_str(m.get("thread_id")),
+        sender=str(m.get("from") or ""), subject=_str(m.get("subject")),
+        preview=str(m.get("preview") or ""), in_reply_to=_str(m.get("in_reply_to")),
+        timestamp=_str(m.get("timestamp")), references=_references(m),
+    )  # fmt: skip
+
+
+def has_body(m: Mapping[str, Any]) -> bool:
+    """The message object carries its text (webhook payloads usually do)."""
+    return isinstance(m.get("extracted_text"), str) or isinstance(m.get("text"), str)
+
+
+def parse_message_body(data: Mapping[str, Any]) -> InboxMessageBody:
+    """Full message text, in memory only (never stored or logged)."""
+    # extracted_text drops quoted parts (good for classifying), but a DSN cites our
+    # Message-ID in parts extraction may drop, so the full text is kept for that search
+    text = data.get("extracted_text") or data.get("text") or ""
+    full_text = data.get("text") or text
+    headers = data.get("headers")
+    if not isinstance(headers, dict):
+        headers = {}
+    content_type = next((str(v) for k, v in headers.items()
+                         if str(k).lower() == "content-type"), None)  # fmt: skip
+    return InboxMessageBody(text=str(text), content_type=content_type,
+                            references=_references(data), full_text=str(full_text))  # fmt: skip
 
 
 def _str(value: Any) -> str | None:
