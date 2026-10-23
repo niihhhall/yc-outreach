@@ -749,6 +749,36 @@ def worker(
         print(f"worker check ok: queue={queue} namespace={namespace}")
 
 
+def run_web_server(app: Any, host: str, port: int) -> None:
+    """Seam for tests. uvicorn without its own log config (our JSON logs), no access log
+    (it would print query strings) and no Server header."""
+    import uvicorn
+
+    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False,
+                server_header=False)  # fmt: skip
+
+
+@app.command()
+def web(
+    port: Annotated[
+        int, typer.Option("--port", envvar="PORT", help="Port to listen on (Render sets PORT).")
+    ] = 10000,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Run the webhooks + dashboard service until Ctrl+C (Render: see docs/web.md).
+    JSON logs go to stdout. Missing or bad secrets fail fast (exit 2, names only)."""
+    from outreach.web import create_app
+
+    cfg, env = _load(config_dir)
+    setup_logging(stream="stdout")
+    try:
+        web_app = create_app(cfg, env)
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+    # Render routes public traffic to 0.0.0.0:$PORT; binding only localhost would refuse it.
+    run_web_server(web_app, "0.0.0.0", port)  # noqa: S104
+
+
 @schedule_app.command("apply")
 def schedule_apply(config_dir: ConfigDirOpt = None) -> None:
     """Create or update the daily_batch Schedule (sequence.schedule_time, guardrails tz)."""

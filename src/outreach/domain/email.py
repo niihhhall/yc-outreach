@@ -127,6 +127,17 @@ _TABLE: Final[dict[tuple[EmailSource, EmailStatus], Confidence]] = {
 }
 
 
+def mask_email(email: str | None) -> str:
+    """`ada@example.com` -> `a***@example.com` (one-char local part -> `*@example.com`);
+    missing or not an address -> `-`. For display: the full address is never shown."""
+    if not email:
+        return "-"
+    local, sep, domain = email.strip().partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        return "-"
+    return ("*" if len(local) == 1 else local[0] + "***") + "@" + domain.lower()
+
+
 def confidence_for(source: EmailSource, status: EmailStatus) -> Confidence | None:
     """email-waterfall confidence table; None = drop (invalid)."""
     if status is EmailStatus.INVALID:

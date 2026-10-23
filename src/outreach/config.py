@@ -288,7 +288,12 @@ class EnvSettings(BaseSettings):
     TEMPORAL_ADDRESS: str | None = None
     TEMPORAL_NAMESPACE: str | None = None
     TEMPORAL_API_KEY: SecretStr | None = None
-    WEBHOOK_SECRET: SecretStr | None = None
+    WEBHOOK_SECRET: SecretStr | None = None  # Context.dev monitor webhook secret
+    AGENTMAIL_WEBHOOK_SECRET: SecretStr | None = None
+    SLACK_SIGNING_SECRET: SecretStr | None = None
+    SLACK_APPROVER_IDS: str | None = None
+    DASHBOARD_USER: SecretStr | None = None
+    DASHBOARD_PASSWORD: SecretStr | None = None
     SOCIAL_ENABLED: bool = False
     OUTREACH_CONFIG_DIR: Path = Path("config")
 

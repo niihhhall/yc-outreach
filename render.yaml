@@ -1,6 +1,7 @@
-# Render Blueprint (https://render.com/docs/blueprint-spec): one Temporal pipeline worker.
-# Operator steps: docs/render.md. Secrets are names only (sync: false): their values are
-# entered in the Render Dashboard, never in this file.
+# Render Blueprint (https://render.com/docs/blueprint-spec): two services, the Temporal
+# pipeline worker (docs/render.md) and the webhooks + dashboard web service (docs/web.md).
+# Secrets are names only (sync: false): their values are entered in the Render Dashboard,
+# never in this file.
 services:
   - type: worker                  # background worker: no port, no public URL
     name: outreach-pipeline-worker
@@ -27,8 +28,9 @@ services:
         value: config
       - key: SOCIAL_ENABLED       # the social plugin never runs on Render
         value: "false"
-      # Every other name in .env.example: prompted once at Blueprint creation, then managed
-      # in the dashboard (later Blueprint syncs ignore sync: false entries).
+      # Every other name in .env.example except the web-only ones (outreach-web below):
+      # prompted once at Blueprint creation, then managed in the dashboard (later Blueprint
+      # syncs ignore sync: false entries).
       # Required by the worker preflight (missing ones stop it at start, names only):
       - key: TEMPORAL_ADDRESS
         sync: false
@@ -83,5 +85,49 @@ services:
         sync: false
       - key: TYPESAFE_API_KEY
         sync: false
-      - key: WEBHOOK_SECRET
+
+  - type: web                     # webhooks (AgentMail, Slack, Context.dev) + dashboard, docs/web.md
+    name: outreach-web
+    runtime: python
+    plan: starter                 # free instances sleep; a cold start misses Slack's 3 s limit
+    region: singapore
+    branch: main
+    autoDeployTrigger: "off"      # manual deploys, like the worker
+    numInstances: 1               # webhook dedupe and the AgentMail lock are per instance
+    healthCheckPath: /healthz     # unauthenticated, returns only {"ok": true}
+    buildCommand: uv sync --frozen --no-dev
+    startCommand: uv run --frozen --no-dev outreach web  # binds 0.0.0.0:$PORT
+    envVars:
+      - key: UV_VERSION
+        value: "0.13.4"
+      - key: OUTREACH_CONFIG_DIR
+        value: config
+      - key: SOCIAL_ENABLED
+        value: "false"
+      # Required at start (missing or malformed ones stop it, names only):
+      - key: TEMPORAL_ADDRESS
+        sync: false
+      - key: TEMPORAL_NAMESPACE
+        sync: false
+      - key: TEMPORAL_API_KEY
+        sync: false
+      - key: AIRTABLE_TOKEN
+        sync: false
+      - key: AIRTABLE_BASE_ID
+        sync: false
+      - key: AGENTMAIL_API_KEY
+        sync: false
+      - key: AGENTMAIL_INBOX
+        sync: false
+      - key: AGENTMAIL_WEBHOOK_SECRET
+        sync: false
+      - key: SLACK_SIGNING_SECRET
+        sync: false
+      - key: SLACK_APPROVER_IDS
+        sync: false
+      - key: WEBHOOK_SECRET       # Context.dev monitor webhook secret
+        sync: false
+      - key: DASHBOARD_USER
+        sync: false
+      - key: DASHBOARD_PASSWORD
         sync: false

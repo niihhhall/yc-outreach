@@ -121,3 +121,25 @@ def test_draft_channel_roundtrip(store: InMemoryStore) -> None:
     d = store.create_draft(make_draft(id=None, channel=Channel.LI_NOTE, subject=None))
     assert d.id is not None
     assert store.get_draft(d.id).channel is Channel.LI_NOTE
+
+
+def test_find_draft_by_message_id(store: InMemoryStore) -> None:
+    f = store.create_founder(make_founder(id=None))
+    assert f.id is not None
+    store.create_draft(make_draft(id=None, founder_id=f.id))  # no message_id
+    sent = store.create_draft(make_draft(id=None, founder_id=f.id, message_id="<m1@x>",
+                                         sent_at=AT, sent_from="ada@send.example.com"))  # fmt: skip
+    hit = store.find_draft_by_message_id("<m1@x>")
+    assert hit is not None
+    assert hit.id == sent.id
+    assert store.find_draft_by_message_id("<missing@x>") is None
+
+
+def test_find_founders_by_email(store: InMemoryStore) -> None:
+    a = store.create_founder(make_founder(id=None, email="ada@example.com"))
+    b = store.create_founder(make_founder(id=None, email="ada@example.com", name="Ada Two"))
+    store.create_founder(make_founder(id=None, email="bob@example.com"))
+    found = {f.id for f in store.find_founders_by_email("  ADA@Example.com ")}
+    assert found == {a.id, b.id}
+    assert store.find_founders_by_email("nobody@example.com") == []
+    assert store.find_founders_by_email("  ") == []

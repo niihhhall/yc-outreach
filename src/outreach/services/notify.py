@@ -11,6 +11,7 @@ from typing import Any, Final
 
 import httpx
 
+from outreach.adapters.mailer import APPROVE_ACTION_ID
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -56,6 +57,28 @@ class StdoutNotifier:
     def post(self, text: str) -> None:
         print(text, file=sys.stdout)  # noqa: T201
 
+    def post_approval(self, text: str, company_id: str) -> None:
+        self.post(text)  # no button on stdout: `outreach` has no approve command here
+
+
+def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
+    """Slack Block Kit: the alert text + one primary Approve button with a confirm dialog.
+    The button only sends the `approve` signal; drafts.approved is still required."""
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": text}},
+        {"type": "actions", "elements": [{
+            "type": "button", "action_id": APPROVE_ACTION_ID, "value": company_id,
+            "style": "primary", "text": {"type": "plain_text", "text": "Approve sends"},
+            "confirm": {
+                "title": {"type": "plain_text", "text": "Approve sends?"},
+                "text": {"type": "plain_text",
+                         "text": "Only drafts approved in Airtable are sent."},
+                "confirm": {"type": "plain_text", "text": "Approve"},
+                "deny": {"type": "plain_text", "text": "Cancel"},
+            },
+        }]},
+    ]  # fmt: skip
+
 
 class SlackNotifier:
     def __init__(self, token: str | None, channel: str | None,
@@ -67,9 +90,15 @@ class SlackNotifier:
         self._client = client or httpx.Client(timeout=httpx.Timeout(15.0, connect=5.0))
 
     def post(self, text: str) -> None:
-        request = self._client.build_request(
-            "POST", SLACK, json={"channel": self._channel, "text": text}, headers=self._headers
-        )
+        self._send({"channel": self._channel, "text": text})
+
+    def post_approval(self, text: str, company_id: str) -> None:
+        """`text` stays as the notification fallback; blocks add the Approve button."""
+        self._send({"channel": self._channel, "text": text,
+                    "blocks": approval_blocks(text, company_id)})  # fmt: skip
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        request = self._client.build_request("POST", SLACK, json=payload, headers=self._headers)
         resp = send_with_retry(self._client, request, vendor="slack",
                                policy=RetryPolicy(max_retries=2), idempotent=False)  # fmt: skip
         data: dict[str, Any] = {}

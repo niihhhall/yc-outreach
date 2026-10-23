@@ -11,7 +11,7 @@ from outreach.actions.track import Tracker
 from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxScan
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
-from outreach.domain.models import Suppression, identity_hashes
+from outreach.domain.models import Event, Suppression, identity_hashes
 from outreach.domain.replies import (
     address_of,
     classify_reply,
@@ -388,6 +388,18 @@ def test_report_groups(gcfg: GuardrailsConfig) -> None:
     assert {row["key"] for row in r["copy_source"]} == {"offer:role:ceo", "offer:role:cto"}
 
 
+def test_report_counts_a_duplicated_reply_event_once(gcfg: GuardrailsConfig) -> None:
+    """Webhook and sync-replies racing on one message can both add its event row; the
+    report counts per sent draft, so the duplicate never inflates replies or opt-outs."""
+    store, (ceo, _) = setup()
+    for _ in range(2):
+        store.add_event(Event(founder_id=ceo, type=EventType.REPLY, reply_class="unsubscribe",
+                              payload_ref="in-1", sent_message_id="sent-0",
+                              at=SENT_AT + timedelta(hours=1)))  # fmt: skip
+    (row,) = tracker(store, gcfg, FakeInbox([])).report()["company"]
+    assert (row["sent"], row["replied"], row["opt_out"]) == (2, 1, 1)
+
+
 def two_sends() -> InMemoryStore:
     store = InMemoryStore()
     c = store.create_company(make_company())
@@ -605,3 +617,107 @@ def test_agentmail_get_message_reads_body_type_and_references() -> None:
     assert rec.requests[0].url.raw_path.endswith(b"/messages/%3Cm1%40x%3E")
     only = m.get_message("m2")
     assert (only.text, only.full_text) == ("only", "only")
+
+
+# ---------- webhook path: Tracker.ingest / ingest_bounce (same rules as sync) ----------
+
+
+def _body(text: str) -> InboxMessageBody:
+    return InboxMessageBody(text=text, content_type="text/plain", references=())
+
+
+def _suppressed_everywhere(store: InMemoryStore, fid: str) -> bool:
+    f = store.get_founder(fid)
+    kw = {"email": None, "founder_id": None}
+    return (
+        store.is_suppressed(email=f.email, founder_id=None)
+        and store.is_suppressed(**kw, linkedin_url=f.linkedin_url)
+        and store.is_suppressed(**kw, x_handle=f.x_handle)
+    )
+
+
+def test_ingest_thread_opt_out_suppresses_every_identity(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    m = msg("in-9", "Ada0 <ada0@example.com>", "x", in_reply_to="sent-0")
+    t = tracker(store, gcfg, FakeInbox([])).ingest(m, lambda _: _body("please unsubscribe"))
+    assert (t.kind, t.reply_class, t.stop, t.founder_id) == ("reply", "unsubscribe", True, ceo)
+    assert t.company_id == store.get_founder(ceo).company_id
+    assert _suppressed_everywhere(store, ceo)
+    ev = store.list_events(ceo)
+    assert [(e.type, e.payload_ref) for e in ev] == [(EventType.REPLY, "in-9")]
+
+
+def test_ingest_from_only_opt_out_of_claimed_founder(gcfg: GuardrailsConfig) -> None:
+    store = InMemoryStore()
+    f = store.create_founder(make_founder(id=None))
+    assert f.id is not None
+    store.create_draft(make_draft(id=None, founder_id=f.id, send_attempt_at=SENT_AT))
+    m = msg("in-1", "ada@example.com", "x", subject="hi")
+    t = tracker(store, gcfg, FakeInbox([])).ingest(m, lambda _: _body("not interested"))
+    assert (t.kind, t.reply_class, t.stop) == ("reply", "not_interested", True)
+    assert _suppressed_everywhere(store, f.id)
+
+
+def test_ingest_repeat_is_seen_and_reapplies_stop(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, _) = setup()
+    tr = tracker(store, gcfg, FakeInbox([]))
+    m = msg("in-9", "ada0@example.com", "x", in_reply_to="sent-0")
+    tr.ingest(m, lambda _: _body("unsubscribe"))
+    store._suppressions.clear()  # a lost suppression row is re-created on the repeat
+    t = tr.ingest(m, lambda _: _body("unsubscribe"))
+    assert (t.kind, t.reply_class, t.stop) == ("seen", "unsubscribe", True)
+    assert _suppressed_everywhere(store, ceo)
+    assert len(store.list_events(ceo)) == 1
+
+
+def test_ingest_own_and_unmatched(gcfg: GuardrailsConfig) -> None:
+    store, _ = setup()
+    tr = tracker(store, gcfg, FakeInbox([]))
+    assert tr.ingest(msg("o", SENDER, "x"), lambda _: _body("x")).kind == "own"
+    t = tr.ingest(msg("s", "stranger@example.org", "please unsubscribe"), lambda _: _body("x"))
+    assert t.kind == "unmatched"
+    assert store.list_suppressions() == []
+
+
+def test_ingest_quoted_opt_out_does_not_stop(gcfg: GuardrailsConfig) -> None:
+    store, _ = setup()
+    text = f"Sounds good!\n> {gcfg.compliance.unsubscribe_text}\n> not interested"
+    m = msg("in-9", "ada0@example.com", "x", in_reply_to="sent-0")
+    t = tracker(store, gcfg, FakeInbox([])).ingest(m, lambda _: _body(text))
+    assert (t.kind, t.reply_class, t.stop) == ("reply", "interested", False)
+    assert store.list_suppressions() == []
+
+
+def test_ingest_bounce(gcfg: GuardrailsConfig) -> None:
+    store, (ceo, cto) = setup()
+    tr = tracker(store, gcfg, FakeInbox([]))
+    t = tr.ingest_bounce("ev1", "sent-0", ["Ada0 <ADA0@example.com>"], SENT_AT)
+    assert (t.kind, t.founder_id) == ("bounce", ceo)
+    assert store.get_founder(ceo).email_status is EmailStatus.INVALID
+    assert _suppressed_everywhere(store, ceo)
+    ev = store.list_events(ceo)
+    assert [(e.type, e.payload_ref) for e in ev] == [(EventType.BOUNCE, "agentmail-event:ev1")]
+    assert tr.ingest_bounce("ev1", "sent-0", ["ada0@example.com"]).kind == "seen"
+    assert len(store.list_events(ceo)) == 1
+    # recipient is not the owner of the cited message: nothing happens
+    assert tr.ingest_bounce("ev2", "sent-1", ["other@example.com"]).kind == "unmatched"
+    assert store.get_founder(cto).email_status is EmailStatus.VALID
+    assert tr.ingest_bounce("ev3", "unknown-id", ["ada1@example.com"]).kind == "unmatched"
+    assert store.list_events(cto) == []
+
+
+def test_agentmail_parse_helpers() -> None:
+    from outreach.services.agentmail import has_body, parse_inbox_message, parse_message_body
+
+    assert parse_inbox_message({"message_id": " "}) is None
+    m = parse_inbox_message({"message_id": "m1", "from": "a@example.com", "subject": "s",
+                             "preview": "p", "in_reply_to": "x", "timestamp": "t",
+                             "references": ["r1", 3, ""]})  # fmt: skip
+    assert m is not None
+    assert (m.sender, m.subject, m.preview, m.in_reply_to, m.references) == (
+        "a@example.com", "s", "p", "x", ("r1",))  # fmt: skip
+    body = parse_message_body({"extracted_text": "new", "text": "full",
+                               "headers": {"CONTENT-TYPE": "text/plain"}})  # fmt: skip
+    assert (body.text, body.full_text, body.content_type) == ("new", "full", "text/plain")
+    assert has_body({"text": ""})
+    assert not has_body({"preview": "p"})

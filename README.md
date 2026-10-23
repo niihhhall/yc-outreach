@@ -111,6 +111,7 @@ uv run outreach send --approved
 | `outreach report` | Sent, replies, bounces and opt-outs by company, role and copy source. |
 | `outreach suppress --email ADDR --reason unsubscribe` | Stop all contact with a person forever. |
 | `outreach worker --queue pipeline` · `schedule apply` | Phase 2 Temporal worker and daily schedule. |
+| `outreach web [--port N]` | Phase 2 webhooks and read-only dashboard ([docs](docs/web.md)). |
 | `outreach check-config` | Validate configuration and list warnings. |
 
 ## Guardrails
@@ -140,6 +141,7 @@ src/outreach/
   actions/     one module per stage; imports adapters only, never a vendor SDK
   workflows/   Temporal workflows: deterministic, no I/O
   workers/     Temporal activities and worker entrypoint
+  web/         FastAPI webhooks (AgentMail, Slack, Context.dev) and the read-only dashboard
   cli.py       the `outreach` command
 config/        settings.yaml (providers, models per role), guardrails.yaml, playbook.yaml
 ```
@@ -170,17 +172,21 @@ Phase 2 turns the CLI into a durable daily process on [Temporal](https://tempora
 uv run outreach worker --queue pipeline   # needs TEMPORAL_* plus the provider keys (fails fast, names only)
 uv run outreach worker --check            # env + Temporal connectivity smoke test, exit 0/1/2
 uv run outreach schedule apply            # create or update the daily schedule
+uv run outreach web                       # webhooks + dashboard on $PORT (fails fast without its secrets)
 ```
 
 The pipeline worker runs on Render from the Blueprint `render.yaml`: see [docs/render.md](docs/render.md).
+The web service (AgentMail replies and bounces, the Slack Approve button, Context.dev events and a
+read-only dashboard) is the second Blueprint service: see [docs/web.md](docs/web.md).
 
 | Status | Item |
 |---|---|
 | Done | Phase 1 pipeline, CLI, guardrails, reply tracking |
 | Done | Cloudflare AI Gateway routes |
 | Done | Temporal workflows and schedule |
-| In progress | Render worker deployment |
-| Planned | Webhooks and dashboard, LLM gate and reply triage, careers-page monitors, opt-in social plugin, ramp to 20 founders a day |
+| Done | Render worker deployment |
+| Done | Webhooks and dashboard |
+| Planned | LLM gate and reply triage, careers-page monitors, opt-in social plugin, ramp to 20 founders a day |
 
 ## Development
 
