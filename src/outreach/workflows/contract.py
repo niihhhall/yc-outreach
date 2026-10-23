@@ -66,7 +66,8 @@ ERR_LOCK_HELD: Final = "LockHeldError"
 # Reply classes that stop the sequence AND alert the operator (a human takes over).
 ALERT_CLASSES: Final = ("interested", "referral")
 # Send block reasons that clear on a later day: same founder is retried after the gap.
-TRANSIENT_BLOCKS: Final = ("company_already_emailed_today", "domain_cap")
+# reverify_skipped: the daily verification budget ran out (it resets the next day).
+TRANSIENT_BLOCKS: Final = ("company_already_emailed_today", "domain_cap", "reverify_skipped")
 MAX_SEND_DEFERRALS: Final = 3
 # Another send run holds the send lock: wait and try again, a bounded number of times.
 LOCK_RETRY_DELAY: Final = timedelta(minutes=10)

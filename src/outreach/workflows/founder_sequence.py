@@ -171,6 +171,8 @@ class FounderSequence:
 
     @workflow.run
     async def run(self, inp: FounderSequenceInput) -> SequenceState:
+        # `inp` is unused here (__init__ read it), but the SDK requires @workflow.run to take
+        # the same parameters as @workflow.init: removing it fails at @workflow.defn.
         if self._settings is None:
             try:
                 self._settings = await self._act(ACT_LOAD_SETTINGS, result_type=SequenceSettings)
@@ -210,11 +212,17 @@ class FounderSequence:
                 await self._fail(stage, err, ALERT_STAGE_FAILED)
             self._log("stage_done", ok=len(out.ok), skipped=len(out.skipped),
                       failed=len(out.failed))  # fmt: skip
+            if out.failed:  # still failing after the activity's retries: tell the operator
+                failed = ", ".join(f"{rid} ({err.split(':', 1)[0].strip()})"
+                                   for rid, err in sorted(out.failed.items()))  # fmt: skip
+                await self._alert(ALERT_STAGE_FAILED, detail=f"{stage} failed for {failed}")
             if stage == ACT_PLAN:
                 self._state.founder_ids = list(out.founder_ids)
 
-    async def _send(self, founder_id: str) -> SendOutcome:
-        """send_email; when another send run holds the lock, wait and try again (bounded)."""
+    async def _send(self, founder_id: str) -> SendOutcome | None:
+        """send_email; when another send run holds the lock, wait and try again (bounded).
+        Replies during the wait count: a stop returns None (no retry), a pause holds the
+        retry until it ends."""
         arg = SendInput(self._state.company_id, founder_id)
         attempt = 0
         while True:
@@ -225,7 +233,11 @@ class FounderSequence:
                 if _cause_type(err) == ERR_LOCK_HELD and attempt < LOCK_RETRY_MAX:
                     attempt += 1
                     self._log("send_lock_held_waiting", founder_id, attempt=attempt)
-                    await workflow.sleep(LOCK_RETRY_DELAY)
+                    await self._wait_stopped(LOCK_RETRY_DELAY)
+                    await self._hold_while_paused()
+                    if self._stopped:
+                        return None
+                    self._state.status = "sending"
                     continue
                 await self._fail(ACT_SEND_EMAIL, err, ALERT_SEND_STOPPED)
 
@@ -241,6 +253,8 @@ class FounderSequence:
             self._state.status = "sending"
             self._state.stage = "send"
             out = await self._send(founder_id)
+            if out is None:  # stopped by a reply while waiting for the send lock
+                return
             acted = bool(out.sent)
             if out.sent:
                 self._state.sent[founder_id] = workflow.now().isoformat()

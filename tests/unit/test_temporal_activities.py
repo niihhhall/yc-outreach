@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from outreach.workers import activities as activities_module
 from outreach.workers.activities import PipelineActivities, SocialActivities
 from outreach.workflows.contract import (
     PIPELINE_ACTIVITIES,
+    RETRY_POLICY,
     SOCIAL_ACTIVITIES,
     AlertInput,
     SendInput,
@@ -177,12 +179,46 @@ def test_failed_company_stage_is_retryable(cfg: AppConfig, env: EnvSettings) -> 
     assert "@" not in info.value.message
 
 
-def test_founder_stage_partial_and_total_failure(cfg: AppConfig, env: EnvSettings) -> None:
-    partial = FakeStage(StageResult(ok=True), {
+def _env_at_attempt(attempt: int) -> ActivityEnvironment:
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(env.info, attempt=attempt, retry_policy=RETRY_POLICY)
+    return env
+
+
+def _partial() -> FakeStage:
+    return FakeStage(StageResult(ok=True), {
         "f1": StageResult(ok=True), "f2": StageResult(ok=False, error="VendorError: x"),
         "f3": StageResult(ok=True, data={"skipped": True}),
     })  # fmt: skip
-    out = ENV.run(acts(cfg, env, InMemoryStore(), drafter=lambda s: partial).draft, "recC")
+
+
+def test_founder_stage_partial_failure_retries_until_last_attempt(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    """Review (Greptile P1): one founder failing among finished ones must get the retries,
+    not be returned as done on the first attempt."""
+    for attempt in (1, 2):
+        with pytest.raises(ApplicationError) as info:
+            _env_at_attempt(attempt).run(
+                acts(cfg, env, InMemoryStore(), drafter=lambda s: _partial()).draft, "recC"
+            )
+        assert (info.value.type, info.value.non_retryable) == ("StageFailed", False)
+        assert "1 of 3" in info.value.message
+    last = _env_at_attempt(RETRY_POLICY.maximum_attempts or 3)
+    out = last.run(acts(cfg, env, InMemoryStore(), drafter=lambda s: _partial()).draft, "recC")
+    assert list(out.failed) == ["f2"]
+    fatal = FakeStage(StageResult(ok=True), {
+        "f1": StageResult(ok=True), "f2": StageResult(ok=False, error="LLMParseError: bad"),
+    })  # fmt: skip
+    out = _env_at_attempt(1).run(acts(cfg, env, InMemoryStore(), gate=lambda s: fatal).gate,
+                                 "recC")  # fmt: skip
+    assert list(out.failed) == ["f2"]  # a retry cannot fix it: returned at once
+
+
+def test_founder_stage_partial_and_total_failure(cfg: AppConfig, env: EnvSettings) -> None:
+    partial = _partial()
+    last = _env_at_attempt(RETRY_POLICY.maximum_attempts or 3)
+    out = last.run(acts(cfg, env, InMemoryStore(), drafter=lambda s: partial).draft, "recC")
     assert (out.ok, out.skipped, list(out.failed)) == (["f1"], ["f3"], ["f2"])
     assert partial.calls == [["recC"]]
     dead = FakeStage(StageResult(ok=True), {"f1": StageResult(ok=False, error="AuthError: 401")})

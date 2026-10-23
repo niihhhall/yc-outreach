@@ -55,6 +55,7 @@ from outreach.workflows.contract import (
     ERR_STAGE_FAILED,
     ERR_STAGE_PENDING,
     NON_RETRYABLE_TYPES,
+    RETRY_POLICY,
     AlertInput,
     BatchPlan,
     SendInput,
@@ -105,8 +106,21 @@ def _company_outcome(stage: str, company_id: str, res: StageResult) -> StageOutc
     return out
 
 
+def _last_attempt() -> bool:
+    """True on the activity's final attempt (also outside an activity: plain unit tests)."""
+    try:
+        info = activity.info()
+    except RuntimeError:
+        return True
+    policy = info.retry_policy or RETRY_POLICY
+    maximum = policy.maximum_attempts or RETRY_POLICY.maximum_attempts
+    return info.attempt >= maximum
+
+
 def _founder_outcome(stage: str, results: Mapping[str, StageResult]) -> StageOutcome:
-    """Founder stage: partial failures are returned; all founders failing raises."""
+    """Founder stage: all founders failing raises. A partial failure that a retry can fix
+    raises a retryable error (finished founders are skipped on the retry by record_id:stage)
+    until the last attempt, which returns the partial outcome for the workflow to alert."""
     out = StageOutcome(stage=stage)
     for rid, res in results.items():
         if not res.ok:
@@ -115,14 +129,22 @@ def _founder_outcome(stage: str, results: Mapping[str, StageResult]) -> StageOut
             out.skipped.append(rid)
         else:
             out.ok.append(rid)
-    if out.failed and not out.ok and not out.skipped:
-        kinds = {e.split(":", 1)[0].strip() for e in out.failed.values()}
+    if not out.failed:
+        return out
+    kinds = {e.split(":", 1)[0].strip() for e in out.failed.values()}
+    if not out.ok and not out.skipped:
         fatal = len(kinds) == 1 and next(iter(kinds)) in _FATAL_TYPES
         raise ApplicationError(
             f"{stage} failed for all {len(out.failed)} founder(s): {sorted(kinds)}",
             type=next(iter(kinds)) if fatal else ERR_STAGE_FAILED,
             non_retryable=fatal,
         )
+    if not kinds <= _FATAL_TYPES and not _last_attempt():
+        raise ApplicationError(
+            f"{stage} failed for {len(out.failed)} of {len(results)} founder(s): "
+            f"{sorted(kinds)}",
+            type=ERR_STAGE_FAILED,
+        )  # fmt: skip
     return out
 
 

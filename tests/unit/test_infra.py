@@ -316,6 +316,56 @@ def test_workflows_import_only_stdlib_temporalio_contract() -> None:
             assert ok, (path, name)
 
 
+def test_daily_budget_objects_on_one_file_keep_every_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review (Greptile P1): parallel activities build separate DailyBudget objects for the
+    same file. Writer B starts while writer A sits between its temp write and os.replace;
+    neither may lose the other's spend or remove the other's temp file."""
+    import os
+    from zoneinfo import ZoneInfo
+
+    from outreach.services import budget
+
+    tz = ZoneInfo("Asia/Kolkata")
+    a = budget.DailyBudget("reoon_checks", 100, tz=tz, directory=tmp_path)
+    b = budget.DailyBudget("reoon_checks", 100, tz=tz, directory=tmp_path)
+    real_replace = os.replace
+    errors: list[BaseException] = []
+
+    def run_b() -> None:
+        try:
+            b.consume(2)
+        except BaseException as exc:  # surfaced by the assert below
+            errors.append(exc)
+
+    thread_b = threading.Thread(target=run_b)
+
+    def interleaved(src: Any, dst: Any) -> None:
+        if not thread_b.is_alive() and thread_b.ident is None:
+            thread_b.start()
+            thread_b.join(timeout=0.5)  # B finishes here unless it waits for A's lock
+        real_replace(src, dst)
+
+    monkeypatch.setattr(budget.os, "replace", interleaved)
+    a.consume(1)
+    thread_b.join(timeout=5)
+    assert errors == []
+    assert a.used() == b.used() == 3
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["reoon_checks.json"]
+
+
+def test_ci_cancels_superseded_runs_and_has_a_timeout() -> None:
+    """Review (Alex P2 x2): concurrency group with cancel-in-progress, and a job timeout."""
+    import yaml
+
+    ci = yaml.safe_load((SRC.parents[1] / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    conc = ci["concurrency"]
+    assert "github.ref" in conc["group"]
+    assert "cancel-in-progress" in conc
+    assert 0 < int(ci["jobs"]["test"]["timeout-minutes"]) <= 30
+
+
 def test_file_state_store_corrupt_utf8_raises_state_error(tmp_path: Path) -> None:
     from outreach.errors import StateError
     from outreach.services.statefile import FileStateStore

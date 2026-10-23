@@ -206,3 +206,21 @@ def test_build_worker_rejects_unknown_queue(monkeypatch: pytest.MonkeyPatch) -> 
     with ThreadPoolExecutor(1) as ex, pytest.raises(ValueError, match="unknown queue"):
         build_worker(object(), "bogus", load_config(REPO_CONFIG), env_with(monkeypatch),  # type: ignore[arg-type]
                      executor=ex)  # fmt: skip
+
+
+def test_founder_sequence_run_must_take_the_init_input() -> None:
+    """Review (Alex P2): FounderSequence.run keeps `inp` unused because the SDK rejects a
+    @workflow.run whose parameters differ from @workflow.init. Pins that SDK rule."""
+    import inspect
+
+    from outreach.workflows.founder_sequence import FounderSequence
+
+    init = list(inspect.signature(FounderSequence.__init__).parameters)
+    run = list(inspect.signature(FounderSequence.run).parameters)
+    assert init == run == ["self", "inp"]
+    import importlib
+    import sys
+
+    sys.modules.pop("tests.unit._workflow_without_run_input", None)
+    with pytest.raises(ValueError, match="parameters do not match"):
+        importlib.import_module("tests.unit._workflow_without_run_input")

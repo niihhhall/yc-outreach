@@ -91,8 +91,11 @@ class Fakes:
 
     def __init__(self, *, research_fail: int = 0, research_error_type: str | None = None,
                  send_blocks: dict[str, list[list[str]]] | None = None,
-                 batch: list[str] | None = None) -> None:  # fmt: skip
+                 batch: list[str] | None = None, lock_held: int = 0,
+                 stage_failed: dict[str, dict[str, str]] | None = None) -> None:  # fmt: skip
         self.calls: list[tuple[str, Any]] = []
+        self.lock_held = lock_held  # send_email raises LockHeldError this many times
+        self.stage_failed = stage_failed or {}  # stage -> founder id -> error (partial)
         self.research_fail = research_fail  # fail this many times (-1: always)
         self.research_error_type = research_error_type
         self.send_blocks = send_blocks or {}  # founder id -> queued block reason lists
@@ -116,13 +119,18 @@ class Fakes:
                     self.research_fail -= 1 if self.research_fail > 0 else 0
                     raise ApplicationError("research down", type=self.research_error_type)
                 founders = list(FOUNDERS) if name == ACT_PLAN else []
-                return StageOutcome(stage=name, ok=[company_id], founder_ids=founders)
+                return StageOutcome(stage=name, ok=[company_id], founder_ids=founders,
+                                    failed=dict(self.stage_failed.get(name, {})))  # fmt: skip
 
             return run
 
         @activity.defn(name=ACT_SEND_EMAIL)
         async def send(inp: SendInput) -> SendOutcome:
             self.calls.append((ACT_SEND_EMAIL, inp))
+            if self.lock_held:
+                self.lock_held -= 1
+                raise ApplicationError("send lock held", type="LockHeldError",
+                                       non_retryable=True)  # fmt: skip
             queued = self.send_blocks.get(inp.founder_id)
             if queued:
                 return SendOutcome(blocked={f"d-{inp.founder_id}": queued.pop(0)})
@@ -362,6 +370,70 @@ async def test_transient_block_retries_same_founder_next_day(wf_env: WorkflowEnv
     assert result.blocked == {"f2": ["suppressed"]}
     t = [datetime.fromisoformat(result.sent[f]) for f in ("f1", "f3")]
     assert t[1] - t[0] >= timedelta(days=1)
+
+
+async def test_reverify_skipped_retries_same_founder_later(wf_env: WorkflowEnvironment) -> None:
+    """Review (Greptile P1): the daily verification budget running out (reverify_skipped)
+    clears the next day; the approved founder must be retried, not dropped."""
+    fakes = Fakes(send_blocks={"f1": [["reverify_skipped"]]})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        result = await handle.result()
+    assert fakes.sends() == ["f1", "f1", "f2", "f3"]
+    assert set(result.sent) == set(FOUNDERS)
+    assert result.blocked == {}
+
+
+async def _lock_held_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: str
+                                ) -> tuple[SequenceState, datetime]:  # fmt: skip
+    """First send_email hits a held send lock; `reply` arrives during the lock wait."""
+    async with running(env, fakes) as queue:
+        handle = await start(env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        deadline = asyncio.get_running_loop().time() + 20
+        while fakes.sends() != ["f1"] or fakes.lock_held:
+            assert asyncio.get_running_loop().time() < deadline, fakes.calls
+            await asyncio.sleep(0.05)
+        await handle.signal(FounderSequence.reply, reply)
+        signaled = await env.get_current_time()
+        return await handle.result(), signaled
+
+
+@pytest.mark.parametrize("reply", ["unsubscribe", "interested"])
+async def test_stop_reply_during_lock_wait_sends_nothing(
+    wf_env: WorkflowEnvironment, reply: str
+) -> None:
+    """Review (Greptile P1, Alex P2): a stop reply while waiting out another run's send lock
+    must end the sequence; no further send_email attempt."""
+    fakes = Fakes(lock_held=1)
+    result, _ = await _lock_held_then_reply(wf_env, fakes, reply)
+    assert (result.status, result.stop_reason) == ("stopped", f"reply:{reply}")
+    assert fakes.sends() == ["f1"]  # only the attempt that hit the lock
+    assert result.sent == {}
+
+
+async def test_not_now_during_lock_wait_holds_the_retry(wf_env: WorkflowEnvironment) -> None:
+    """Review (Greptile P1): not_now during the lock wait pauses the retry for 30 days."""
+    fakes = Fakes(lock_held=1)
+    result, signaled = await _lock_held_then_reply(wf_env, fakes, "not_now")
+    assert result.status == "completed"
+    assert fakes.sends() == ["f1", *FOUNDERS]
+    assert datetime.fromisoformat(result.sent["f1"]) >= signaled + timedelta(days=30)
+
+
+async def test_partial_founder_failure_alerts_operator(wf_env: WorkflowEnvironment) -> None:
+    """Review (Greptile P1): founders still failing after the retries are surfaced."""
+    fakes = Fakes(stage_failed={"draft": {"f2": "VendorError: llm 503"}})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.terminate()
+    failed = [a for a in fakes.alerts() if a.kind == "stage_failed"]
+    assert len(failed) == 1
+    assert failed[0].detail == "draft failed for f2 (VendorError)"
 
 
 async def test_daily_batch_dedupes_children(wf_env: WorkflowEnvironment) -> None:
