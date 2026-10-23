@@ -326,3 +326,29 @@ def test_run_lock_does_not_remove_a_newer_runs_lock(tmp_path: Path) -> None:
     with lock.hold("send"):
         assert path.exists()
     assert not path.exists()  # own lock still removed on exit
+
+
+def test_run_lock_non_utf8_existing_lock_raises_lock_held(tmp_path: Path) -> None:
+    from outreach.errors import LockHeldError
+    from outreach.services.lockfile import FileRunLock
+
+    (tmp_path / "send.lock").write_bytes(b"\xff\xfe\x00junk")
+    with pytest.raises(LockHeldError, match="unknown"), FileRunLock(tmp_path).hold("send"):
+        pass
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_run_lock_failed_write_leaves_no_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool
+) -> None:
+    from outreach.services import lockfile
+
+    def bad_write(_fd: int, data: bytes) -> int:
+        if short:
+            return len(data) - 1
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(lockfile.os, "write", bad_write)
+    with pytest.raises(OSError), lockfile.FileRunLock(tmp_path).hold("send"):
+        pass
+    assert not (tmp_path / "send.lock").exists()

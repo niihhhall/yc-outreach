@@ -36,7 +36,7 @@ class FileRunLock:
         except FileExistsError:
             try:
                 held_by = " ".join(path.read_text(encoding="utf-8").split()) or "unknown"
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 held_by = "unknown"
             raise LockHeldError(
                 f"run lock {path} is held ({held_by}); if no run is active, check the "
@@ -45,12 +45,20 @@ class FileRunLock:
         # The token proves ownership: if the operator deleted a stale lock and a newer run
         # took it, this run must not remove the newer run's file on exit.
         token = f"token={secrets.token_hex(16)}"
+        started = datetime.now(UTC).isoformat()
+        data = f"pid={os.getpid()} started={started} {token}\n".encode()
         try:
-            try:
-                started = datetime.now(UTC).isoformat()
-                os.write(fd, f"pid={os.getpid()} started={started} {token}\n".encode())
-            finally:
-                os.close(fd)
+            written = os.write(fd, data)
+            if written != len(data):
+                raise OSError(f"short write to {path}")
+        except OSError:
+            # The file was created by this run but never got its token: remove it, or it
+            # would stay behind as a stale lock that blocks every later run.
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+        try:
             yield
         finally:
             try:
