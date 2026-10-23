@@ -16,7 +16,7 @@
 - [ ] 13 Run on 6 companies; review; send approved emails; log results · skill: crystallize
 
 ## Phase 2: production (20/day)
-- [ ] 14 AI Gateway routes + budget; switch LLM base URL
+- [x] 14 AI Gateway routes + budget; switch LLM base URL
 - [ ] 15 Temporal: namespace, `founder_sequence`, `daily_batch`, Schedule · R11 R13 · skill: temporal-developer
 - [ ] 16 Render worker (`pipeline` queue) wrapping actions as activities · skill: temporal-developer
 - [ ] 17 FastAPI webhooks + dashboard; secrets verified · R14

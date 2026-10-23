@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -30,6 +30,8 @@ from outreach.errors import ConfigError
 log = logging.getLogger(__name__)
 
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_GATEWAY_MODEL = re.compile(r"^(dynamic/[A-Za-z0-9][A-Za-z0-9_-]*|custom-[a-z0-9][a-z0-9-]*/\S+)$")
+FIREWORKS_BASE_URL: Final = "https://api.fireworks.ai/inference/v1"
 CHECKPOINT_TRIGGERS = frozenset({"captcha", "login_prompt", "unusual_activity"})
 STOP_REPLY_CLASSES = frozenset({"not_interested", "unsubscribe"})
 
@@ -93,6 +95,33 @@ class LLMConfig(_Strict):
     fallback_model: str | None = None  # used when a role's model is down or not found
 
 
+class GatewayCost(_Strict):
+    """USD per token, sent as the cf-aig-custom-cost header so gateway spend limits count."""
+
+    per_token_in: float = Field(ge=0)
+    per_token_out: float = Field(ge=0)
+
+
+class AIGatewayConfig(_Strict):
+    """Cloudflare AI Gateway (providers.llm = ai_gateway). Routes are made in the dashboard."""
+
+    routes: dict[ModelRole, NonEmpty]  # role -> `dynamic/<route>` or `custom-<slug>/<model>`
+    custom_cost: GatewayCost | None = None
+
+    @field_validator("routes")
+    @classmethod
+    def _routes(cls, value: dict[ModelRole, str]) -> dict[ModelRole, str]:
+        missing = [r.value for r in ModelRole if r not in value]
+        if missing:
+            raise ValueError(f"ai_gateway.routes missing roles: {missing}")
+        bad = [r.value for r, v in value.items() if not _GATEWAY_MODEL.match(v)]
+        if bad:
+            raise ValueError(
+                f"ai_gateway.routes for {bad} must be dynamic/<route> or custom-<slug>/<model>"
+            )
+        return value
+
+
 class SettingsConfig(_Strict):
     providers: ProvidersConfig
     models: dict[ModelRole, NonEmpty]
@@ -101,6 +130,7 @@ class SettingsConfig(_Strict):
     copy_: CopyConfig = Field(alias="copy")
     llm: LLMConfig = Field(default_factory=LLMConfig)
     yc_oss: YcOssConfig = Field(default_factory=YcOssConfig)
+    ai_gateway: AIGatewayConfig | None = None
 
     @field_validator("models")
     @classmethod
@@ -109,6 +139,12 @@ class SettingsConfig(_Strict):
         if missing:
             raise ValueError(f"models missing roles: {missing}")
         return value
+
+    @model_validator(mode="after")
+    def _gateway_section(self) -> Self:
+        if self.providers.llm == "ai_gateway" and self.ai_gateway is None:
+            raise ValueError("ai_gateway section is required when providers.llm is ai_gateway")
+        return self
 
 
 # ---------- guardrails.yaml ----------
@@ -216,7 +252,7 @@ class EnvSettings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
     )
 
-    LLM_BASE_URL: str = "https://api.fireworks.ai/inference/v1"
+    LLM_BASE_URL: str = FIREWORKS_BASE_URL  # P2: the AI Gateway /compat URL
     FIREWORKS_API_KEY: SecretStr | None = None
     CF_AIG_TOKEN: SecretStr | None = None
     TAVILY_API_KEY: SecretStr | None = None

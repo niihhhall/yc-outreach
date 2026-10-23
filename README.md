@@ -33,6 +33,7 @@ PR bot reviews (Greptile, Alex) are posted to the linked Linear issues by `.gith
 
 ## Swap a vendor
 Implement the adapter Protocol in `services/`, then set it in `config/settings.yaml`.
+LLM through Cloudflare AI Gateway (Phase 2): see `docs/ai-gateway.md`.
 
 ## Social plugin
 Off by default (`SOCIAL_ENABLED=false`). LinkedIn and X terms restrict automation; use at your own risk.

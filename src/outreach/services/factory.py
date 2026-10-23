@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import httpx
+
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.llm import LLM
 from outreach.adapters.lock import RunLock
@@ -11,6 +13,7 @@ from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
+from outreach.errors import ConfigError
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.airtable import AirtableStore
 from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
@@ -41,9 +44,27 @@ def build_store(cfg: AppConfig, env: EnvSettings) -> Store:
     return AirtableStore(env.value("AIRTABLE_TOKEN") or "", env.value("AIRTABLE_BASE_ID") or "")
 
 
-def build_llm(cfg: AppConfig, env: EnvSettings) -> LLM:
-    env.require("FIREWORKS_API_KEY")
+def build_llm(cfg: AppConfig, env: EnvSettings, *, client: httpx.Client | None = None) -> LLM:
+    """P1: Fireworks direct. P2 (`providers.llm: ai_gateway`): Cloudflare AI Gateway routes."""
     llm = cfg.settings.llm
+    if cfg.settings.providers.llm == "ai_gateway":
+        env.require("CF_AIG_TOKEN")
+        gw = cfg.settings.ai_gateway
+        if gw is None:
+            raise ConfigError("ai_gateway section is required when providers.llm is ai_gateway")
+        return OpenAICompatLLM(
+            base_url=env.LLM_BASE_URL,
+            api_key=None,  # the gateway uses the Fireworks key stored with BYOK
+            gateway_token=env.value("CF_AIG_TOKEN"),
+            models=gw.routes,
+            custom_cost=gw.custom_cost.model_dump() if gw.custom_cost else None,
+            timeout_s=llm.timeout_s,
+            max_retries=llm.max_retries,
+            default_max_tokens=llm.max_tokens,
+            fallback_model=None,  # each route owns its fallback (dashboard)
+            client=client,
+        )
+    env.require("FIREWORKS_API_KEY")
     return OpenAICompatLLM(
         base_url=env.LLM_BASE_URL,
         api_key=env.value("FIREWORKS_API_KEY"),
@@ -52,6 +73,7 @@ def build_llm(cfg: AppConfig, env: EnvSettings) -> LLM:
         max_retries=llm.max_retries,
         default_max_tokens=llm.max_tokens,
         fallback_model=llm.fallback_model,
+        client=client,
     )
 
 

@@ -1,5 +1,5 @@
 providers:
-  llm: fireworks          # p2: ai_gateway
+  llm: fireworks          # p2: ai_gateway (see docs/ai-gateway.md)
   researcher: [tavily, exa]
   email_finder: [published, pattern, getprospect_csv, exa_agent]
   verifier: [reoon, millionverifier]
@@ -22,7 +22,14 @@ llm:
   timeout_s: 60
   max_retries: 3
   max_tokens: 4096
-  fallback_model: accounts/fireworks/models/glm-5p3-flash   # used if a role's model is down or not found
+  fallback_model: accounts/fireworks/models/glm-5p3-flash   # used if a role's model is down or not found (P1 only)
+ai_gateway:               # used only when providers.llm = ai_gateway (P2); routes are made in the dashboard
+  routes:                 # role -> dynamic route name, sent as `model` to the gateway /compat endpoint
+    brain-fast: dynamic/brain-fast
+    brain-cheap: dynamic/brain-cheap
+    brain-vision: dynamic/brain-vision
+    brain-writer: dynamic/brain-writer
+  custom_cost: null       # optional {per_token_in: <usd>, per_token_out: <usd>} -> cf-aig-custom-cost header
 limits:                   # free-tier budgets per day
   tavily_credits: 32
   reoon_checks: 20
