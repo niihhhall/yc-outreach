@@ -280,3 +280,32 @@ def test_social_step_is_a_stub() -> None:
     assert ENV.run(SocialActivities().social_step, SocialInput("recC", "recF")) == (
         "not_implemented"
     )
+
+
+def test_notifier_lazy_init_builds_once_across_threads(
+    cfg: AppConfig, env: EnvSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Activities run on a thread pool; parallel alert_operator calls must share one notifier.
+    import threading
+    import time
+
+    from outreach.services import factory as factory_mod
+
+    built: list[FakeNotifier] = []
+
+    def slow_build(_env: EnvSettings) -> FakeNotifier:
+        time.sleep(0.05)  # widen the check-then-act window
+        n = FakeNotifier()
+        built.append(n)
+        return n
+
+    monkeypatch.setattr(factory_mod, "build_notifier", slow_build)
+    a = acts(cfg, env, InMemoryStore())
+    got: list[object] = []
+    threads = [threading.Thread(target=lambda: got.append(a.notifier())) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(built) == 1
+    assert all(n is built[0] for n in got)

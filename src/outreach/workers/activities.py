@@ -240,9 +240,11 @@ class PipelineActivities:
         )  # fmt: skip
 
     def notifier(self) -> Notifier:
-        if self._notifier is None:
-            self._notifier = factory.build_notifier(self._env)
-        return self._notifier
+        # Activities run on a thread pool: guard the lazy init like store().
+        with self._store_lock:
+            if self._notifier is None:
+                self._notifier = factory.build_notifier(self._env)
+            return self._notifier
 
     # ---------- activities ----------
 
