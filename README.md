@@ -192,6 +192,7 @@ uv run mypy
 uv run pytest -m "not live and not temporal"   # unit tests, no network
 uv run pytest -m "temporal and not live"       # workflows on the Temporal time-skipping server
 uv run pytest -m live                          # real vendors; needs .env and a scratch Airtable base
+uv run python scripts/codemap.py               # regenerate .kiro/steering/codemap.md (a unit test fails if stale)
 ```
 
 Every change ships as a pull request reviewed by two AI reviewers (Greptile and Alex) plus CI.
