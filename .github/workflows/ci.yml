@@ -36,7 +36,7 @@ jobs:
       # The workflow tests run first in their own step: they pass only if the test server was
       # really downloaded and started, so their success is the proof the cache is good.
       - id: temporal-tests
-        run: uv run pytest -m "not live" tests/unit/test_temporal_workflows.py
+        run: uv run pytest -m "temporal and not live"
         env:
           TEMPORAL_TESTS_REQUIRED: "1"   # CI fails instead of skipping the workflow tests
       # Saved even if later tests fail or the run is cancelled, but never a failed download.
@@ -45,4 +45,6 @@ jobs:
         with:
           path: ~/.cache/temporal-test-server
           key: temporal-test-server-${{ runner.os }}-${{ hashFiles('uv.lock') }}
-      - run: uv run pytest -m "not live" --ignore=tests/unit/test_temporal_workflows.py
+      # always(): a failed workflow test must not hide the rest of the suite (job still fails).
+      - if: always()
+        run: uv run pytest -m "not live and not temporal"
