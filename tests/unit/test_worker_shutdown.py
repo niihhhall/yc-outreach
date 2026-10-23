@@ -65,6 +65,42 @@ def test_serve_reraises_fatal_worker_error() -> None:
     assert asyncio.run(main()) == set()
 
 
+class SlowCancelWorker(FakeWorker):
+    """run() needs a few loop turns to unwind after cancellation (like worker.run())."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unwound = False
+
+    async def run(self) -> None:
+        try:
+            await self._done.wait()
+        except asyncio.CancelledError:
+            for _ in range(5):  # more loop turns than serve's own cleanup takes
+                await asyncio.sleep(0)
+            self.unwound = True
+            raise
+
+
+def test_serve_awaits_cancelled_run_task() -> None:
+    """Cancelling serve() must consume the run task's cancellation before re-raising."""
+
+    async def main() -> tuple[SlowCancelWorker, set[asyncio.Task[Any]]]:
+        fake = SlowCancelWorker()
+        task = asyncio.ensure_future(serve(fake, asyncio.Event()))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert fake.unwound  # checked before any extra loop turn
+        pending = {t for t in asyncio.all_tasks() if t is not asyncio.current_task()}
+        return fake, pending
+
+    fake, pending = asyncio.run(main())
+    assert fake.unwound
+    assert pending == set()
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_sigterm_sets_stop_event_and_restores_handler(sig: signal.Signals) -> None:
     before = signal.getsignal(sig)

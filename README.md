@@ -168,7 +168,7 @@ Phase 2 turns the CLI into a durable daily process on [Temporal](https://tempora
 
 ```bash
 uv run outreach worker --queue pipeline   # needs TEMPORAL_* plus the provider keys (fails fast, names only)
-uv run outreach worker --check            # env + Temporal connectivity smoke test, exit 0/1
+uv run outreach worker --check            # env + Temporal connectivity smoke test, exit 0/1/2
 uv run outreach schedule apply            # create or update the daily schedule
 ```
 

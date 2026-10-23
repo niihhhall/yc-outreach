@@ -706,7 +706,7 @@ def worker(
     ] = "pipeline",
     check: Annotated[
         bool,
-        typer.Option("--check", help="Check env + Temporal connectivity, then exit 0/1."),
+        typer.Option("--check", help="Check env + Temporal connectivity, then exit 0/1/2."),
     ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
@@ -741,6 +741,8 @@ def worker(
     except TEMPORAL_CLIENT_ERRORS as exc:  # type name only: never the address detail or key
         _fail(f"{action} failed: {type(exc).__name__}", 1)
     except KeyboardInterrupt:  # Ctrl+C before the signal handlers are installed
+        if check:  # nothing was verified: never report success
+            _fail("worker check interrupted", 1)
         print("worker stopped")
         return
     if check:

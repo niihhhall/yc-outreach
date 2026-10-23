@@ -619,6 +619,34 @@ def test_worker_check_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     assert FAKE_KEY not in result.output
 
 
+def test_worker_check_interrupted_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, KeyboardInterrupt())
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG])
+    assert result.exit_code == 1, result.output
+    assert "worker check interrupted" in result.output
+    assert "worker check ok" not in result.output
+    assert "worker stopped" not in result.output
+
+
+def test_worker_interrupted_before_start_exits_0(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch, KeyboardInterrupt())
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "worker stopped" in result.output
+
+
+def test_worker_help_lists_check_exit_codes() -> None:
+    result = runner.invoke(cli.app, ["worker", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "exit 0/1/2" in result.output
+
+
 def test_worker_check_connect_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from outreach.workers.client import TemporalConnectError
 

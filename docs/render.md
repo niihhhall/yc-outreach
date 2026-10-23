@@ -30,7 +30,7 @@ Keep `numInstances: 1`. Do not scale up: the send lock is a file on the instance
 1. Service > Manual Deploy > Deploy latest commit.
 2. When the log shows `worker_started`, run once from a laptop with the same `TEMPORAL_*` env: `uv run outreach schedule apply`.
 
-Smoke test (laptop, or the service Shell): `uv run outreach worker --check` prints `worker check ok: queue=pipeline namespace=...` and exits 0, or exits 1 (`worker check failed: <type>`) or 2 (missing env). It proves the env and that Temporal Cloud is reachable; a wrong API key may only fail when the worker starts polling.
+Smoke test (laptop, or the service Shell): `uv run outreach worker --check` prints `worker check ok: queue=pipeline namespace=...` and exits 0, or exits 1 (`worker check failed: <type>`) or 2 (missing env). Ctrl+C during the check exits 1 (`worker check interrupted`). It proves the env and that Temporal Cloud is reachable; a wrong API key may only fail when the worker starts polling.
 
 ## 5. Logs
 

@@ -97,7 +97,11 @@ async def serve(worker: Runnable, stop: asyncio.Event, received: Sequence[str] =
     try:
         done, _ = await asyncio.wait({run_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
     except BaseException:
+        # Cancelling worker.run() makes the SDK shut the worker down; wait for that and
+        # consume its outcome so nothing is left pending, then re-raise the original.
         run_task.cancel()
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await run_task
         raise
     finally:
         stop_task.cancel()
