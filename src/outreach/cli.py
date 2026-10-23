@@ -704,27 +704,47 @@ def worker(
     queue: Annotated[
         str, typer.Option("--queue", help="Task queue to poll: pipeline or social.")
     ] = "pipeline",
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Check env + Temporal connectivity, then exit 0/1."),
+    ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
-    """Run a Temporal worker until stopped (T16 deploys it on Render)."""
+    """Run a Temporal worker until SIGTERM / Ctrl+C (Render: see docs/render.md).
+    JSON logs go to stdout. Missing env vars fail fast (exit 2, names only)."""
     import asyncio
 
-    from outreach.workers.worker import QUEUES, run_worker
+    from outreach.workers import worker as worker_mod
+    from outreach.workers.client import TEMPORAL_CLIENT_ERRORS
+    from outreach.workers.preflight import check_worker_env
 
-    if queue not in QUEUES:
-        _fail(f"unknown queue {queue!r}: use one of {', '.join(QUEUES)}", 2)
+    if queue not in worker_mod.QUEUES:
+        _fail(f"unknown queue {queue!r}: use one of {', '.join(worker_mod.QUEUES)}", 2)
     cfg, env = _load(config_dir)
-    _require_temporal_env(env)
-
-    async def main() -> None:
-        await run_worker(await get_temporal_client(env), queue, cfg, env)
-
+    setup_logging(stream="stdout")
     try:
-        asyncio.run(main())
+        check_worker_env(queue, cfg, env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
-    except KeyboardInterrupt:
+
+    async def main() -> str:
+        client = await get_temporal_client(env)
+        if not check:
+            await worker_mod.run_worker(client, queue, cfg, env)
+        return str(client.namespace)
+
+    action = "worker check" if check else "worker"
+    try:
+        namespace = asyncio.run(main())
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+    except TEMPORAL_CLIENT_ERRORS as exc:  # type name only: never the address detail or key
+        _fail(f"{action} failed: {type(exc).__name__}", 1)
+    except KeyboardInterrupt:  # Ctrl+C before the signal handlers are installed
         print("worker stopped")
+        return
+    if check:
+        print(f"worker check ok: queue={queue} namespace={namespace}")
 
 
 @schedule_app.command("apply")
@@ -732,6 +752,7 @@ def schedule_apply(config_dir: ConfigDirOpt = None) -> None:
     """Create or update the daily_batch Schedule (sequence.schedule_time, guardrails tz)."""
     import asyncio
 
+    from outreach.workers.client import TEMPORAL_CLIENT_ERRORS
     from outreach.workers.schedule import apply_schedule
     from outreach.workflows.contract import SCHEDULE_ID
 
@@ -745,7 +766,7 @@ def schedule_apply(config_dir: ConfigDirOpt = None) -> None:
         result = asyncio.run(main())
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
-    except Exception as exc:  # connection / RPC failures (type only: never the key)
+    except TEMPORAL_CLIENT_ERRORS as exc:  # connection / RPC failures (type only: never the key)
         _fail(f"schedule apply failed: {type(exc).__name__}", 1)
     print(f"schedule {SCHEDULE_ID} {result}: {cfg.settings.sequence.schedule_time} "
           f"{cfg.guardrails.timezone}")  # fmt: skip
