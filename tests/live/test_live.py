@@ -13,6 +13,7 @@ from outreach.adapters.llm import Message
 from outreach.config import FIREWORKS_BASE_URL, EnvSettings, load_config
 from outreach.domain import ModelRole, RecordKind, Stage, SuppressionReason, suppression_for
 from outreach.services.airtable import AirtableStore
+from outreach.services.factory import build_llm
 from outreach.services.openai_compat import OpenAICompatLLM
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
@@ -102,11 +103,17 @@ def test_ai_gateway_json_per_role(role: ModelRole) -> None:
         pytest.skip("LLM_BASE_URL is not an AI Gateway /compat URL")
     cfg = load_config(REPO_CONFIG)
     assert cfg.settings.ai_gateway is not None
-    llm = OpenAICompatLLM(
-        base_url=ENV.LLM_BASE_URL,
-        api_key=None,
-        gateway_token=ENV.value("CF_AIG_TOKEN"),
-        models=cfg.settings.ai_gateway.routes,
+    # Build exactly like production (custom_cost, timeouts, retries, max_tokens), so this
+    # check proves the gateway accepts every header the app sends.
+    gateway_cfg = cfg.model_copy(
+        update={
+            "settings": cfg.settings.model_copy(
+                update={
+                    "providers": cfg.settings.providers.model_copy(update={"llm": "ai_gateway"})
+                }
+            )
+        }
     )
+    llm = build_llm(gateway_cfg, ENV)
     res = llm.complete_json(role, [{"role": "user", "content": 'Return {"ok": true}.'}], Echo)
     assert res.value.ok is True
