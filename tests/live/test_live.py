@@ -10,9 +10,10 @@ import pytest
 from pydantic import BaseModel
 
 from outreach.adapters.llm import Message
-from outreach.config import EnvSettings, load_config
+from outreach.config import FIREWORKS_BASE_URL, EnvSettings, load_config
 from outreach.domain import ModelRole, RecordKind, Stage, SuppressionReason, suppression_for
 from outreach.services.airtable import AirtableStore
+from outreach.services.factory import build_llm
 from outreach.services.openai_compat import OpenAICompatLLM
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
@@ -73,7 +74,7 @@ def test_llm_json_per_role(role: ModelRole) -> None:
     _need("FIREWORKS_API_KEY")
     cfg = load_config(REPO_CONFIG)
     llm = OpenAICompatLLM(
-        base_url=ENV.LLM_BASE_URL,
+        base_url=FIREWORKS_BASE_URL,  # direct, even when .env points LLM_BASE_URL at the gateway
         api_key=ENV.value("FIREWORKS_API_KEY"),
         models=cfg.settings.models,
     )
@@ -88,7 +89,31 @@ def test_llm_fallback_model_works() -> None:
     assert fallback
     models = dict.fromkeys(ModelRole, fallback)
     llm = OpenAICompatLLM(
-        base_url=ENV.LLM_BASE_URL, api_key=ENV.value("FIREWORKS_API_KEY"), models=models
+        base_url=FIREWORKS_BASE_URL, api_key=ENV.value("FIREWORKS_API_KEY"), models=models
     )
     msgs: list[Message] = [{"role": "user", "content": 'Return {"ok": true}.'}]
     assert llm.complete_json(ModelRole.BRAIN_FAST, msgs, Echo).value.ok is True
+
+
+@pytest.mark.parametrize("role", list(ModelRole))
+def test_ai_gateway_json_per_role(role: ModelRole) -> None:
+    """Smoke test for the Phase 2 gateway routes. Needs CF_AIG_TOKEN + a /compat LLM_BASE_URL."""
+    _need("CF_AIG_TOKEN")
+    if not ENV.LLM_BASE_URL.rstrip("/").endswith("/compat"):
+        pytest.skip("LLM_BASE_URL is not an AI Gateway /compat URL")
+    cfg = load_config(REPO_CONFIG)
+    assert cfg.settings.ai_gateway is not None
+    # Build exactly like production (custom_cost, timeouts, retries, max_tokens), so this
+    # check proves the gateway accepts every header the app sends.
+    gateway_cfg = cfg.model_copy(
+        update={
+            "settings": cfg.settings.model_copy(
+                update={
+                    "providers": cfg.settings.providers.model_copy(update={"llm": "ai_gateway"})
+                }
+            )
+        }
+    )
+    llm = build_llm(gateway_cfg, ENV)
+    res = llm.complete_json(role, [{"role": "user", "content": 'Return {"ok": true}.'}], Echo)
+    assert res.value.ok is True

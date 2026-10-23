@@ -73,6 +73,58 @@ def test_settings_fail_fast(config_dir: Path, key: str, value: Any) -> None:
         load_config(config_dir)
 
 
+def test_repo_settings_have_gateway_routes() -> None:
+    settings = load_config(REPO_CONFIG).settings
+    assert settings.providers.llm == "fireworks"  # Phase 1 default unchanged
+    assert settings.ai_gateway is not None
+    assert settings.ai_gateway.routes == {r: f"dynamic/{r.value}" for r in ModelRole}
+    assert settings.ai_gateway.custom_cost is None
+
+
+def test_gateway_section_required(config_dir: Path) -> None:
+    edit_yaml(config_dir / "settings.yaml", **{"providers.llm": "ai_gateway", "ai_gateway": ...})
+    with pytest.raises(ConfigError, match="ai_gateway"):
+        load_config(config_dir)
+
+
+def test_gateway_selected_loads(config_dir: Path) -> None:
+    edit_yaml(config_dir / "settings.yaml", **{"providers.llm": "ai_gateway"})
+    assert load_config(config_dir).settings.providers.llm == "ai_gateway"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("ai_gateway.routes.brain-vision", ...),
+        ("ai_gateway.routes.brain-fast", ""),
+        ("ai_gateway.routes.brain-fast", "accounts/fireworks/models/x"),
+        ("ai_gateway.routes.brain-fast", "dynamic/"),
+        ("ai_gateway.custom_cost", {"per_token_in": -1.0, "per_token_out": 1e-07}),
+        ("ai_gateway.custom_cost", {"per_token_in": 1e-07}),
+        ("ai_gateway.unknown", 1),
+    ],
+)
+def test_gateway_config_fails_fast(config_dir: Path, key: str, value: Any) -> None:
+    edit_yaml(config_dir / "settings.yaml", **{key: value})
+    with pytest.raises(ConfigError, match=r"settings\.yaml"):
+        load_config(config_dir)
+
+
+def test_gateway_route_formats_accepted(config_dir: Path) -> None:
+    edit_yaml(
+        config_dir / "settings.yaml",
+        **{
+            "ai_gateway.routes.brain-fast": "custom-fireworks/accounts/fireworks/models/x",
+            "ai_gateway.custom_cost": {"per_token_in": 1e-07, "per_token_out": 2e-07},
+        },
+    )
+    gw = load_config(config_dir).settings.ai_gateway
+    assert gw is not None
+    assert gw.routes[ModelRole.BRAIN_FAST] == "custom-fireworks/accounts/fireworks/models/x"
+    assert gw.custom_cost is not None
+    assert gw.custom_cost.per_token_out == 2e-07
+
+
 def test_missing_file_and_bad_yaml(tmp_path: Path, config_dir: Path) -> None:
     with pytest.raises(ConfigError, match="not found"):
         load_config(tmp_path / "nope")
