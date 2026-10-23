@@ -241,7 +241,7 @@ def test_get_tracker_wires_classifier_and_alerts(monkeypatch: pytest.MonkeyPatch
     changes = {"providers.replies": "jev", "providers.store": "memory"}
     edit_yaml(cfg_dir / "settings.yaml", **changes)
     cfg = load_config(cfg_dir)
-    env = web_env(monkeypatch, TYPESAFE_API_KEY="ts-synthetic-key-0123")
+    env = web_env(monkeypatch, TYPESAFE_API_KEY="dummy")
     t = cli.get_tracker(cfg, env, with_inbox=True)
     assert isinstance(t._classifier, JevReplyClassifier)
     assert t._alert_classes == frozenset({"interested", "referral", "human"})
@@ -322,3 +322,11 @@ def test_webhook_default_config_has_no_classifier(monkeypatch: pytest.MonkeyPatc
                      signaler=FakeSignaler(), inbox=WebInbox(), state=InMemoryStateStore(),
                      now=lambda: NOW)  # fmt: skip
     assert app.state.deps.tracker._classifier is None
+
+
+def test_return_date_uses_the_latest_date_and_leap_day() -> None:
+    today = date(2026, 6, 1)
+    text = "Out of office from 2026-10-22 until 2026-11-02"
+    assert return_date(text, today) == date(2026, 11, 2)
+    assert return_date("away from Oct 22 until Nov 2", today) == date(2026, 11, 2)
+    assert return_date("back Feb 29", today) == date(2028, 2, 29)

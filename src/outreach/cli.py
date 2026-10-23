@@ -505,7 +505,8 @@ def gate(
 
 def company_status(store: Store) -> list[dict[str, Any]]:
     """One row per company: stage, founders, sendable emails, drafts by gate result, approved,
-    sent, and waiting_pass / waiting_human (not approved, not sent: what notify asks about)."""
+    sent, and waiting_pass / waiting_human / waiting_unchecked (not approved, not sent: what
+    notify asks about)."""
     rows = []
     # Bounded reads: suppressions and drafts once each, founders once per company.
     suppressions = store.list_suppressions()
@@ -530,10 +531,12 @@ def company_status(store: Store) -> list[dict[str, Any]]:
             "founders": len(founders), "emails": sendable, "drafts": len(drafts),
             "pass": sum(1 for d in drafts if d.gate_result is GateResult.PASS),
             "human": sum(1 for d in drafts if d.gate_result is GateResult.HUMAN),
+            "unchecked": sum(1 for d in drafts if d.gate_result is GateResult.UNCHECKED),
             "approved": sum(1 for d in drafts if d.approved and d.sent_at is None),
             "sent": sum(1 for d in drafts if d.sent_at is not None),
             "waiting_pass": sum(1 for d in waiting if d.gate_result is GateResult.PASS),
             "waiting_human": sum(1 for d in waiting if d.gate_result is GateResult.HUMAN),
+            "waiting_unchecked": sum(1 for d in waiting if d.gate_result is GateResult.UNCHECKED),
         })  # fmt: skip
     return rows
 
@@ -675,9 +678,10 @@ def notify(config_dir: ConfigDirOpt = None) -> None:
     cfg, env = _load(config_dir)
     try:
         rows = company_status(get_store(cfg, env))
-        waiting = [r for r in rows if r["waiting_pass"] + r["waiting_human"]]
+        review = {r["id"]: r["waiting_human"] + r["waiting_unchecked"] for r in rows}
+        waiting = [r for r in rows if r["waiting_pass"] + review[r["id"]]]
         lines = ["Drafts waiting for approval (Airtable > drafts, tick `approved`):"]
-        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {r['waiting_human']} need review"
+        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {review[r['id']]} need review"
                   for r in waiting]  # fmt: skip
         if not waiting:
             lines = ["No drafts waiting for approval."]

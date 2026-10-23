@@ -146,24 +146,25 @@ _MONTH_DAY: Final = re.compile(
 
 def return_date(text: str, today: date) -> date | None:
     """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D"
-    (November 2nd; the next one on or after `today`). Anything else -> None."""
-    m = _ISO_DATE.search(text)
-    if m:
+    (November 2nd; the next one on or after `today`). With several dates (a departure and a
+    return) the latest wins, so we never contact early. Anything else -> None."""
+    found: list[date] = []
+    for m in _ISO_DATE.finditer(text):
         try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            found.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
         except ValueError:
-            return None
-    m = _MONTH_DAY.search(text)
-    if m:
+            continue
+    for m in _MONTH_DAY.finditer(text):
         month, day = _MONTHS[m.group(1).lower()[:3]], int(m.group(2))
-        for year in (today.year, today.year + 1):
+        for year in range(today.year, today.year + 9):  # Feb 29 may need the next leap year
             try:
-                found = date(year, month, day)
+                candidate = date(year, month, day)
             except ValueError:
-                return None
-            if found >= today:
-                return found
-    return None
+                continue
+            if candidate >= today:
+                found.append(candidate)
+                break
+    return max(found) if found else None
 
 
 def address_of(header: str) -> str:

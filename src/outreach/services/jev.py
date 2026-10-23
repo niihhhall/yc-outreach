@@ -90,7 +90,8 @@ class JevClient:
         self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
         self._client = client or httpx.Client(timeout=httpx.Timeout(timeout_s, connect=5.0))
         self._policy = RetryPolicy(max_retries=max_retries, cap=5.0)
-        self._sleep = sleep
+        # Retry-After can be hours: never hold the caller (a webhook lock) longer than the cap.
+        self._sleep = lambda delay: sleep(min(delay, self._policy.cap))
 
     def ask(
         self, state: Mapping[str, Any], questions: Mapping[str, Mapping[str, Any]]
