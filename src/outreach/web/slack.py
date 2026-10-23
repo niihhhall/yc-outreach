@@ -1,0 +1,92 @@
+"""POST /webhooks/slack: Slack interactivity for the approval alert's Approve button.
+
+Verified with the signing secret (v0 HMAC over the raw body, 5 minute window) before the
+body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may approve (403 otherwise).
+The click sends the `approve` signal to the company's founder_sequence; drafts.approved in
+Airtable is still required by the Sender, so the button never sends anything on its own.
+Slack does not retry interactivity: a failed signal answers 503 and the operator presses
+again (`approve` is idempotent).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Final
+from urllib.parse import parse_qs
+
+from fastapi import APIRouter, Request
+from starlette.responses import JSONResponse
+
+from outreach.adapters.mailer import APPROVE_ACTION_ID
+from outreach.log import log_context
+from outreach.web.body import read_limited_body
+from outreach.web.deps import get_deps
+from outreach.web.responses import reply
+from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
+from outreach.web.signals import SignalError, SignalResult
+from outreach.web.signing import verify_slack
+from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
+
+log = logging.getLogger(__name__)
+router = APIRouter()
+
+RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _payload(body: bytes) -> dict[str, Any] | None:
+    """The `payload` JSON object of a form-encoded interactivity request, or None."""
+    try:
+        form = parse_qs(body.decode("utf-8"), strict_parsing=False, max_num_fields=20)
+        (raw,) = form["payload"]
+        data = json.loads(raw)
+    except (UnicodeDecodeError, ValueError, KeyError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@router.post("/webhooks/slack")
+async def slack_webhook(request: Request) -> JSONResponse:
+    deps = get_deps(request)
+    body = await read_limited_body(request, BODY_LIMITS["slack"])
+    h = request.headers
+    if not verify_slack(deps.settings.slack_secret.get_secret_value(),
+                        h.get("x-slack-request-timestamp"), h.get("x-slack-signature"), body,
+                        deps.unix()):  # fmt: skip
+        log.warning("webhook_rejected", extra={"source": "slack"})
+        return reply(401)
+    data = _payload(body)
+    if data is None:
+        log.warning("webhook_bad_payload", extra={"source": "slack"})
+        return reply(400)
+    actions = data.get("actions")
+    action = next((a for a in actions if isinstance(a, dict)
+                   and a.get("action_id") == APPROVE_ACTION_ID), None) if isinstance(
+        actions, list) else None  # fmt: skip
+    if data.get("type") != "block_actions" or action is None:
+        log.info("webhook_ignored", extra={"source": "slack"})
+        return reply(200)
+    user = data.get("user")
+    user_id = user.get("id") if isinstance(user, dict) else None
+    allowed = isinstance(user_id, str) and user_id in deps.settings.approver_ids
+    log.info("slack_approve_click", extra={"approver_allowed": allowed})  # never the user id
+    if not allowed:
+        return reply(403)
+    company_id = action.get("value")
+    if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
+        log.warning("webhook_bad_payload", extra={"source": "slack"})
+        return reply(400)
+    workflow_id = founder_sequence_id(company_id)
+    with log_context(company_id=company_id, stage="approve", workflow_id=workflow_id):
+        try:
+            result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
+                                                timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
+        except SignalError as exc:
+            log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
+            return reply(503)
+        if result is SignalResult.NO_WORKFLOW:
+            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+        else:
+            log.info("signal_sent", extra={"signal": SIGNAL_APPROVE})
+    return reply(200)

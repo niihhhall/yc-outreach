@@ -1,13 +1,13 @@
 # Render: the pipeline worker (Phase 2)
 
-One Render background worker runs `outreach worker --queue pipeline` (both workflows and the pipeline activities). It is defined in the Blueprint file `render.yaml` at the repo root. The social worker never runs on Render.
+One Render background worker runs `outreach worker --queue pipeline` (both workflows and the pipeline activities). It is defined in the Blueprint file `render.yaml` at the repo root. The social worker never runs on Render. The same Blueprint also defines the web service `outreach-web` (webhooks and dashboard): its steps are in [docs/web.md](web.md).
 
 Prerequisites: a Temporal Cloud namespace and API key (`docs/temporal.md` sections 1 and 2). Pick a Temporal region near Render `singapore`.
 
 ## 1. Create the Blueprint
 
 1. Render Dashboard > New > Blueprint.
-2. Connect the GitHub repo `niihhhall/yc-outreach`, branch `main`. Render reads `render.yaml` and shows one service: `outreach-pipeline-worker` (background worker, plan `0.5c-512mb`, region `singapore`).
+2. Connect the GitHub repo `niihhhall/yc-outreach`, branch `main`. Render reads `render.yaml` and shows two services: `outreach-pipeline-worker` (background worker, plan `0.5c-512mb`, region `singapore`) and `outreach-web` (web service, see [docs/web.md](web.md)).
 3. The region cannot be changed later.
 
 What the Blueprint sets: native Python runtime (Python 3.12 from `.python-version`, uv `0.13.4` via `UV_VERSION`), build `uv sync --frozen --no-dev`, start `uv run --frozen --no-dev outreach worker --queue pipeline`, 1 instance, auto-deploy off, 150 s between SIGTERM and SIGKILL. No Dockerfile: the native runtime supports uv.
@@ -20,6 +20,8 @@ Every secret in `render.yaml` is `sync: false`: the file has names only. Render 
 - Optional (stages degrade or a later phase uses them): every other name, for example `TAVILY_API_KEY`, `EXA_API_KEY`, finder keys, `SLACK_BOT_TOKEN`, `SLACK_APPROVAL_CHANNEL`. Without Slack the notifier writes to the log.
 
 Later Blueprint syncs ignore `sync: false` entries. A secret added after creation must be set by hand: service > Environment > Add Environment Variable. Change values there too, never in `render.yaml`.
+
+`WEBHOOK_SECRET` (the Context.dev monitor secret) moved to `outreach-web` with the other webhook secrets; the worker never read it. If it is still set on the worker from an earlier Blueprint, deleting it there is harmless.
 
 ## 3. Scale: one instance
 

@@ -26,7 +26,7 @@ from outreach.actions.gate import Gate
 from outreach.actions.research import Research
 from outreach.actions.send import Sender
 from outreach.adapters.llm import LLM
-from outreach.adapters.mailer import Notifier
+from outreach.adapters.mailer import ApprovalNotifier, Notifier
 from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings
@@ -50,6 +50,7 @@ from outreach.workflows.contract import (
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
     ACT_VERIFY,
+    ALERT_APPROVAL_NEEDED,
     BATCH_CANDIDATE_WINDOW,
     ERR_SEND_STOPPED,
     ERR_STAGE_FAILED,
@@ -360,7 +361,12 @@ class PipelineActivities:
                 parts.append(f"founder {inp.founder_id}")
             if inp.detail:
                 parts.append(inp.detail)
-            self.notifier().post(" | ".join(parts))
+            text = " | ".join(parts)
+            notifier = self.notifier()
+            if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, ApprovalNotifier):
+                notifier.post_approval(text, inp.company_id)  # Slack: Approve sends button
+            else:
+                notifier.post(text)
 
     def all(self) -> list[Callable[..., Any]]:
         return [

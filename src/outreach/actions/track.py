@@ -15,6 +15,9 @@ sync (idempotent, keyed by the inbox message id in events.payload_ref):
 Effects run before the event is recorded, so a failed effect is retried next sync.
 Reply text is classified in memory and never stored or logged.
 
+ingest / ingest_bounce (Phase 2 webhook, outreach.web): the same rules for one pushed
+message, with targeted Store lookups instead of a full scan; sync stays the backstop.
+
 Scan window (inbox listed oldest first, capped per sync): a cursor in the StateStore
 (`inbox_cursor`: inbox, `after` = newest message time processed, `resume` = that sync was
 capped) moves the start forward so successive syncs read all mail. A capped sync resumes
@@ -41,9 +44,9 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, Literal
 
-from outreach.adapters.mailer import InboxMessage, InboxReader
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxReader
 from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
@@ -68,6 +71,8 @@ CURSOR_KEY: Final = "inbox_cursor"
 CURSOR_OVERLAP: Final = timedelta(hours=24)  # after a complete sync: re-read late-listed mail
 RESUME_OVERLAP: Final = timedelta(seconds=1)  # after a capped sync: timestamp ties
 SEND_SLACK: Final = timedelta(minutes=5)  # before the earliest send; future-cursor tolerance
+INGEST_REFERENCES: Final = 10  # webhook path: newest References ids looked up
+BOUNCE_EVENT_PREFIX: Final = "agentmail-event:"  # payload_ref of a webhook bounce event
 
 
 def _parse_time(timestamp: object) -> datetime | None:
@@ -96,6 +101,33 @@ class SyncReport:
     unmatched: int = 0
     review: int = 0  # unverified bounce / opt-out naming a founder: error event, no effect
     incomplete: bool = False  # the inbox scan stopped early: re-run sync
+
+
+TriageKind = Literal["reply", "bounce", "review", "unmatched", "own", "seen"]
+
+
+@dataclass(frozen=True)
+class Triage:
+    """What one message did: ids and the class only (never text)."""
+
+    kind: TriageKind
+    founder_id: str | None = None
+    company_id: str | None = None
+    reply_class: str | None = None
+    stop: bool = False  # a stop class: every identity of the founder is suppressed
+
+
+@dataclass
+class _Index:
+    by_msg: dict[str, Founder]  # our sent message id -> founder
+    by_email: dict[str, Founder]  # contacted founder address (lowercase) -> founder
+    seen: set[str]  # payload_refs already recorded (sync only)
+
+
+def _stop_reason(cls: str) -> SuppressionReason:
+    if cls == "unsubscribe":
+        return SuppressionReason.UNSUBSCRIBE
+    return SuppressionReason.NOT_INTERESTED
 
 
 def _cited(ids: Iterable[str], by_msg: Mapping[str, Founder]) -> str | None:
@@ -230,17 +262,178 @@ class Tracker:
         report.review += 1
         log.warning("reply_needs_review", extra={"founder_id": founder.id, "stage": "triage"})
 
-    def _bounce(self, founder: Founder, m: InboxMessage, cited: str, report: SyncReport) -> None:
-        # effects first, event last: a failed effect leaves no event, so the next
-        # sync sees the message as new and retries. Each effect is idempotent.
+    def _invalidate(self, founder: Founder) -> None:
+        """Bounce effects (idempotent): email_status invalid + suppression on every identity."""
         if founder.email_status is not EmailStatus.INVALID:
             founder.email_status = EmailStatus.INVALID
             self._store.update_founder(founder)
         self._stop(founder, SuppressionReason.BOUNCE)
+
+    def _bounce(self, founder: Founder, payload_ref: str, at: datetime, cited: str,
+                report: SyncReport) -> None:  # fmt: skip
+        # effects first, event last: a failed effect leaves no event, so the next
+        # sync sees the message as new and retries. Each effect is idempotent.
+        self._invalidate(founder)
         self._store.add_event(Event(founder_id=founder.id, type=EventType.BOUNCE,
-                                    payload_ref=m.message_id, sent_message_id=cited,
-                                    at=self._at(m.timestamp)))  # fmt: skip
+                                    payload_ref=payload_ref, sent_message_id=cited,
+                                    at=at))  # fmt: skip
         report.bounces += 1
+
+    def _process(
+        self, m: InboxMessage, idx: _Index, report: SyncReport,
+        get_body: Callable[[str], InboxMessageBody],
+    ) -> Triage:  # fmt: skip
+        """The reply/bounce rules for one new message (not ours, not seen). Effects before
+        the event row, so a failure part way is retried with nothing lost."""
+        by_msg, by_email = idx.by_msg, idx.by_email
+        sender = address_of(m.sender)
+        # thread match (in_reply_to / references cite our message) is trusted
+        thread = _cited((m.in_reply_to or "", *m.references), by_msg)
+        from_founder = by_email.get(sender)  # From can be forged: never destructive
+        looks_bounce = is_bounce(m.sender, m.subject)
+        body = None
+        if looks_bounce or thread or from_founder:  # a candidate: read the full text
+            body = get_body(m.message_id)
+            text = reply_text(m.subject, body.text, self._cfg.compliance.unsubscribe_text)
+        else:
+            text = f"{m.subject or ''}\n{m.preview}"
+        if looks_bounce and body is not None:
+            dsn = is_dsn_sender(m.sender) or is_dsn_content(body.content_type)
+            full = body.full_text or body.text  # the cited id may sit in a DSN part
+            in_text = next((mid for mid in by_msg if cites(full, mid)), None)
+            cited = thread or _cited(body.references, by_msg) or in_text
+            if dsn and cited:
+                owner = by_msg[cited]
+                self._bounce(owner, m.message_id, self._at(m.timestamp), cited, report)
+                return Triage("bounce", owner.id, owner.company_id)
+            # unverified bounce-looking mail outside our thread. A stop class from the
+            # founder's own address still suppresses (fail-safe); else review only.
+            own_stop = bool(from_founder) and reply_policy(
+                classify_reply(text), self._cfg) == "stop"  # fmt: skip
+            if thread is None and not own_stop:
+                raw = f"{m.subject or ''}\n{m.preview}\n{full}"
+                named = from_founder or _named(raw, by_email)
+                if named is None:
+                    report.unmatched += 1
+                    return Triage("unmatched")
+                self._review(named, m, report)
+                return Triage("review", named.id, named.company_id)
+        founder = by_msg[thread] if thread else from_founder
+        cls = classify_reply(text)
+        stop = reply_policy(cls, self._cfg) == "stop"
+        if founder is None:
+            named = _named(text, by_email) if stop else None
+            if named is None:
+                report.unmatched += 1
+                return Triage("unmatched")
+            self._review(named, m, report)  # opt-out from a stranger naming a founder
+            return Triage("review", named.id, named.company_id)
+        if stop:  # effect before the event (retry-safe)
+            self._stop(founder, _stop_reason(cls))
+            report.suppressed += 1
+        self._store.add_event(Event(founder_id=founder.id, type=EventType.REPLY,
+                                    reply_class=cls, payload_ref=m.message_id,
+                                    sent_message_id=thread,
+                                    at=self._at(m.timestamp)))  # fmt: skip
+        report.replies[cls] += 1
+        log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
+                                          "stage": "triage"})  # fmt: skip
+        return Triage("reply", founder.id, founder.company_id, cls, stop)
+
+    # ---------- webhook path (one message at a time, targeted lookups) ----------
+
+    def _contacted_email(self, founder: Founder) -> bool:
+        """The founder has an email draft that was sent or claimed (may have been sent)."""
+        if founder.id is None:
+            return False
+        return any(d.channel is Channel.EMAIL and (d.sent_at or d.send_attempt_at)
+                   for d in self._store.list_drafts(founder_id=founder.id))  # fmt: skip
+
+    def _founder_or_none(self, founder_id: str) -> Founder | None:
+        try:
+            return self._store.get_founder(founder_id)
+        except NotFoundError:
+            log.warning("sent_draft_founder_missing",
+                        extra={"founder_id": founder_id, "stage": "triage"})  # fmt: skip
+            return None
+
+    def _sent_draft(self, message_id: str) -> Draft | None:
+        """Our sent draft with this message id, or None (also for ids no draft could have)."""
+        try:
+            d = self._store.find_draft_by_message_id(message_id)
+        except ValueError:
+            return None
+        return d if d is not None and d.sent_at is not None and d.message_id else None
+
+    def _webhook_index(self, m: InboxMessage, sender: str) -> _Index:
+        by_msg: dict[str, Founder] = {}
+        ids = [m.in_reply_to or "", *m.references[-INGEST_REFERENCES:]]
+        for mid in dict.fromkeys(i for i in ids if i):
+            d = self._sent_draft(mid)
+            f = self._founder_or_none(d.founder_id) if d is not None else None
+            if f is not None and f.id:
+                by_msg[mid] = f
+        by_email = {f.email.lower(): f for f in by_msg.values() if f.email}
+        if "@" in sender:
+            for f in self._store.find_founders_by_email(sender):
+                if f.id and f.email and self._contacted_email(f):
+                    by_email.setdefault(f.email.lower(), f)
+        return _Index(by_msg=by_msg, by_email=by_email, seen=set())
+
+    def _stored(
+        self, founders: Iterable[Founder], payload_ref: str
+    ) -> tuple[Founder, Event] | None:
+        """The founder + event already recorded for `payload_ref`, if any."""
+        for f in {f.id: f for f in founders if f.id}.values():
+            for e in self._store.list_events(f.id or ""):
+                if e.payload_ref == payload_ref:
+                    return f, e
+        return None
+
+    def ingest(self, m: InboxMessage, get_body: Callable[[str], InboxMessageBody]) -> Triage:
+        """One inbox message pushed by the AgentMail webhook: same rules as sync, but only
+        the drafts and founders the message points at are read (in_reply_to, the last
+        references, the From address). A stranger's opt-out that only names a founder in
+        its text is left to `sync-replies` (the backstop). A message already recorded
+        returns kind `seen` with its stored class; a stop class is re-applied (fail-safe)."""
+        sender = address_of(m.sender)
+        if sender == self._sender:
+            return Triage("own")
+        idx = self._webhook_index(m, sender)
+        founders = [*idx.by_msg.values(), *idx.by_email.values()]
+        stored = self._stored(founders, m.message_id)
+        if stored is not None:
+            f, e = stored
+            cls = e.reply_class
+            stop = e.type is EventType.REPLY and cls is not None and reply_policy(
+                cls, self._cfg) == "stop"  # fmt: skip
+            if stop and cls is not None:
+                self._stop(f, _stop_reason(cls))
+            elif e.type is EventType.BOUNCE:
+                self._invalidate(f)
+            kind_cls = cls if e.type is EventType.REPLY else None
+            return Triage("seen", f.id, f.company_id, kind_cls, stop)
+        return self._process(m, idx, SyncReport(), get_body)
+
+    def ingest_bounce(self, event_id: str, sent_message_id: str, recipients: Iterable[str],
+                      at: datetime | None = None) -> Triage:  # fmt: skip
+        """AgentMail message.bounced (a signed event): marks the founder invalid and
+        suppresses every identity, only when the bounced recipient is the address of the
+        founder who owns the draft sent as `sent_message_id`."""
+        d = self._sent_draft(sent_message_id)
+        founder = self._founder_or_none(d.founder_id) if d is not None else None
+        if founder is None or not founder.email:
+            return Triage("unmatched")
+        bounced = {address_of(r) for r in recipients if r}
+        if founder.email.lower() not in bounced:
+            return Triage("unmatched")
+        payload_ref = BOUNCE_EVENT_PREFIX + event_id
+        if payload_ref in self._seen(founder.id or ""):
+            self._invalidate(founder)  # idempotent re-check, never a second event
+            return Triage("seen", founder.id, founder.company_id)
+        self._bounce(founder, payload_ref, at or self._now(), sent_message_id, SyncReport())
+        log.info("bounce_recorded", extra={"founder_id": founder.id, "stage": "triage"})
+        return Triage("bounce", founder.id, founder.company_id)
 
     def sync(self, *, full_rescan: bool = False) -> SyncReport:
         """Read new inbox mail (see the scan window above). `full_rescan` ignores the
@@ -257,6 +450,7 @@ class Tracker:
         seen: set[str] = set()
         for fid in {f.id for _, f in contacted if f.id}:
             seen |= self._seen(fid)
+        idx = _Index(by_msg=by_msg, by_email=by_email, seen=seen)
         times = (d.sent_at or d.send_attempt_at for d, _ in contacted)
         earliest = min(t for t in times if t is not None) - SEND_SLACK
         cursor = None if full_rescan else self._load_cursor()
@@ -276,61 +470,10 @@ class Tracker:
             sender = address_of(m.sender)
             if sender == self._sender:
                 continue  # our own outgoing message
-            if m.message_id in seen:
+            if m.message_id in idx.seen:
                 report.skipped_seen += 1
                 continue
-            # thread match (in_reply_to / references cite our message) is trusted
-            thread = _cited((m.in_reply_to or "", *m.references), by_msg)
-            from_founder = by_email.get(sender)  # From can be forged: never destructive
-            looks_bounce = is_bounce(m.sender, m.subject)
-            body = None
-            if looks_bounce or thread or from_founder:  # a candidate: read the full text
-                body = self._inbox.get_message(m.message_id)
-                text = reply_text(m.subject, body.text, self._cfg.compliance.unsubscribe_text)
-            else:
-                text = f"{m.subject or ''}\n{m.preview}"
-            if looks_bounce and body is not None:
-                dsn = is_dsn_sender(m.sender) or is_dsn_content(body.content_type)
-                full = body.full_text or body.text  # the cited id may sit in a DSN part
-                in_text = next((mid for mid in by_msg if cites(full, mid)), None)
-                cited = thread or _cited(body.references, by_msg) or in_text
-                if dsn and cited:
-                    self._bounce(by_msg[cited], m, cited, report)
-                    continue
-                # unverified bounce-looking mail outside our thread. A stop class from the
-                # founder's own address still suppresses (fail-safe); else review only.
-                own_stop = bool(from_founder) and reply_policy(
-                    classify_reply(text), self._cfg) == "stop"  # fmt: skip
-                if thread is None and not own_stop:
-                    raw = f"{m.subject or ''}\n{m.preview}\n{full}"
-                    named = from_founder or _named(raw, by_email)
-                    if named is None:
-                        report.unmatched += 1
-                    else:
-                        self._review(named, m, report)
-                    continue
-            founder = by_msg[thread] if thread else from_founder
-            cls = classify_reply(text)
-            stop = reply_policy(cls, self._cfg) == "stop"
-            if founder is None:
-                named = _named(text, by_email) if stop else None
-                if named is None:
-                    report.unmatched += 1
-                else:
-                    self._review(named, m, report)  # opt-out from a stranger naming a founder
-                continue
-            if stop:  # effect before the event (retry-safe)
-                reason = (SuppressionReason.UNSUBSCRIBE if cls == "unsubscribe"
-                          else SuppressionReason.NOT_INTERESTED)  # fmt: skip
-                self._stop(founder, reason)
-                report.suppressed += 1
-            self._store.add_event(Event(founder_id=founder.id, type=EventType.REPLY,
-                                        reply_class=cls, payload_ref=m.message_id,
-                                        sent_message_id=thread,
-                                        at=self._at(m.timestamp)))  # fmt: skip
-            report.replies[cls] += 1
-            log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
-                                              "stage": "triage"})  # fmt: skip
+            self._process(m, idx, report, self._inbox.get_message)
         self._advance(cursor, frontier, scan.complete, ordered)  # only after every message
         return report
 

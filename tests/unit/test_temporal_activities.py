@@ -309,3 +309,29 @@ def test_notifier_lazy_init_builds_once_across_threads(
         t.join()
     assert len(built) == 1
     assert all(n is built[0] for n in got)
+
+
+class FakeApprovalNotifier(FakeNotifier):
+    def __init__(self) -> None:
+        super().__init__()
+        self.approvals: list[tuple[str, str]] = []
+
+    def post_approval(self, text: str, company_id: str) -> None:
+        self.approvals.append((text, company_id))
+
+
+def test_alert_approval_needed_uses_the_button(cfg: AppConfig, env: EnvSettings) -> None:
+    n = FakeApprovalNotifier()
+    a = acts(cfg, env, InMemoryStore(), notifier=n)
+    ENV.run(a.alert_operator, AlertInput("approval_needed", "recC", detail="drafts gated"))
+    assert n.approvals == [("[approval_needed] company recC | drafts gated", "recC")]
+    assert n.posts == []
+    ENV.run(a.alert_operator, AlertInput("reply", "recC", "recF", "reply interested"))
+    assert n.posts == ["[reply] company recC | founder recF | reply interested"]
+
+
+def test_alert_approval_needed_plain_notifier_posts(cfg: AppConfig, env: EnvSettings) -> None:
+    n = FakeNotifier()
+    ENV.run(acts(cfg, env, InMemoryStore(), notifier=n).alert_operator,
+            AlertInput("approval_needed", "recC"))  # fmt: skip
+    assert n.posts == ["[approval_needed] company recC"]

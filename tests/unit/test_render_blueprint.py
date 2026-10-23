@@ -1,5 +1,6 @@
-"""render.yaml (Render Blueprint, https://render.com/docs/blueprint-spec): one pipeline worker,
-secrets only as `sync: false` names, shutdown delay covers the worker's graceful timeout."""
+"""render.yaml (Render Blueprint, https://render.com/docs/blueprint-spec): one pipeline worker
+and one web service, secrets only as `sync: false` names, shutdown delay covers the worker's
+graceful timeout."""
 
 from __future__ import annotations
 
@@ -13,13 +14,25 @@ from outreach.workers.worker import GRACEFUL_SHUTDOWN
 
 REPO = Path(__file__).resolve().parents[2]
 NON_SECRETS = {"OUTREACH_CONFIG_DIR": "config", "SOCIAL_ENABLED": "false", "UV_VERSION": "0.13.4"}
+WEB_ONLY = {"AGENTMAIL_WEBHOOK_SECRET", "SLACK_SIGNING_SECRET", "SLACK_APPROVER_IDS",
+            "DASHBOARD_USER", "DASHBOARD_PASSWORD", "WEBHOOK_SECRET"}  # fmt: skip
+WEB_SHARED = {"TEMPORAL_ADDRESS", "TEMPORAL_NAMESPACE", "TEMPORAL_API_KEY", "AIRTABLE_TOKEN",
+              "AIRTABLE_BASE_ID", "AGENTMAIL_API_KEY", "AGENTMAIL_INBOX"}  # fmt: skip
+
+
+def _services() -> dict[str, dict[str, Any]]:
+    blueprint = yaml.safe_load((REPO / "render.yaml").read_text("utf-8"))
+    services = blueprint["services"]
+    assert len(services) == 2
+    return {s["name"]: s for s in services}
 
 
 def _service() -> dict[str, Any]:
-    blueprint = yaml.safe_load((REPO / "render.yaml").read_text("utf-8"))
-    (service,) = blueprint["services"]
-    assert isinstance(service, dict)
-    return service
+    return _services()["outreach-pipeline-worker"]
+
+
+def _web() -> dict[str, Any]:
+    return _services()["outreach-web"]
 
 
 def _env_example_names() -> list[str]:
@@ -41,7 +54,7 @@ def test_one_pipeline_worker() -> None:
 
 def test_every_env_example_secret_is_sync_false() -> None:
     by_key = {e["key"]: e for e in _service()["envVars"]}
-    secrets = [n for n in _env_example_names() if n not in NON_SECRETS]
+    secrets = [n for n in _env_example_names() if n not in set(NON_SECRETS) | WEB_ONLY]
     assert len(secrets) > 20
     for name in secrets:
         assert by_key[name]["sync"] is False, name
@@ -53,7 +66,37 @@ def test_only_non_secrets_have_values() -> None:
     keys = [e["key"] for e in entries]
     assert len(keys) == len(set(keys))
     assert {e["key"]: e["value"] for e in entries if "value" in e} == NON_SECRETS
-    assert set(keys) == set(_env_example_names()) | {"UV_VERSION"}
+    assert set(keys) == (set(_env_example_names()) - WEB_ONLY) | {"UV_VERSION"}
+
+
+def test_web_service() -> None:
+    s = _web()
+    assert s["type"] == "web"
+    assert s["runtime"] == "python"
+    assert s["plan"] == "starter"
+    assert s["region"] == "singapore"
+    assert s["branch"] == "main"
+    assert s["autoDeployTrigger"] == "off"
+    assert s["numInstances"] == 1
+    assert s["healthCheckPath"] == "/healthz"
+    assert s["buildCommand"] == "uv sync --frozen --no-dev"
+    assert s["startCommand"] == "uv run --frozen --no-dev outreach web"
+    assert not {"env", "autoDeploy"} & s.keys()
+    entries = s["envVars"]
+    keys = [e["key"] for e in entries]
+    assert len(keys) == len(set(keys))
+    assert set(keys) == set(NON_SECRETS) | WEB_SHARED | WEB_ONLY
+    assert {e["key"]: e["value"] for e in entries if "value" in e} == NON_SECRETS
+    for e in entries:
+        if e["key"] not in NON_SECRETS:
+            assert e["sync"] is False, e["key"]
+            assert "value" not in e, e["key"]
+
+
+def test_every_env_example_name_is_on_a_service() -> None:
+    keys = {e["key"] for s in _services().values() for e in s["envVars"]}
+    assert set(_env_example_names()) <= keys
+    assert set(_env_example_names()) >= WEB_ONLY
 
 
 def test_shutdown_delay_covers_graceful_timeout() -> None:

@@ -197,3 +197,15 @@ def test_no_field_shadows_basemodel_attributes() -> None:
     for model in (Company, Founder, Draft, Event, Suppression, StageResult):
         assert issubclass(model, BaseModel)
         assert not reserved & set(model.model_fields), model
+
+
+@pytest.mark.parametrize(
+    ("email", "masked"),
+    [("ada@example.com", "a***@example.com"), ("Ada.Lovelace@Example.COM", "A***@example.com"),
+     ("a@example.com", "*@example.com"), (None, "-"), ("", "-"), ("not-an-email", "-"),
+     ("@example.com", "-"), ("a@b@c", "-")],
+)  # fmt: skip
+def test_mask_email(email: str | None, masked: str) -> None:
+    from outreach.domain.email import mask_email
+
+    assert mask_email(email) == masked

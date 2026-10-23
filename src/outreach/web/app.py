@@ -1,0 +1,106 @@
+"""App factory for the webhooks + dashboard service (`outreach web`, docs/web.md).
+
+create_app reads every secret first and raises ConfigError (names only) when one is missing
+or malformed, so the service refuses to start without them. Routes reach their
+dependencies through app.state.deps (tests inject fakes). The request log carries method,
+route, status and duration only: never headers, query strings or bodies. Any unhandled
+error is answered 500 `{"ok": false}` with only its type logged.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+
+from fastapi import FastAPI, Request
+from starlette.responses import JSONResponse, Response
+
+from outreach.actions.track import Tracker
+from outreach.adapters.mailer import InboxReader
+from outreach.adapters.state import StateStore
+from outreach.adapters.store import Store
+from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.services import factory
+from outreach.web import agentmail, contextdev, dashboard, slack
+from outreach.web.body import PayloadTooLargeError
+from outreach.web.dedupe import ProcessedEvents
+from outreach.web.deps import WebDeps
+from outreach.web.responses import reply
+from outreach.web.settings import WebSettings
+from outreach.web.signals import Signaler, TemporalSignaler
+from outreach.workers.client import TemporalSettings
+
+log = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def create_app(
+    cfg: AppConfig | None = None,
+    env: EnvSettings | None = None,
+    *,
+    store: Store | None = None,
+    signaler: Signaler | None = None,
+    inbox: InboxReader | None = None,
+    state: StateStore | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> FastAPI:
+    env = env or EnvSettings()
+    cfg = cfg or load_config(env.OUTREACH_CONFIG_DIR)
+    settings = WebSettings.from_env(env)  # ConfigError: refuse to start
+    temporal = TemporalSettings.from_env(env)
+    store = store or factory.build_store(cfg, env)
+    inbox = inbox or factory.build_inbox(env)
+    state = state or factory.build_state_store()
+    signaler = signaler or TemporalSignaler(temporal)
+    clock = now or _now
+
+    def unix() -> float:
+        return clock().timestamp()
+
+    deps = WebDeps(
+        settings=settings, cfg=cfg, store=store, inbox=inbox, signaler=signaler, state=state,
+        now=clock,
+        tracker=Tracker(store, inbox, cfg.guardrails, sender_address=settings.inbox, now=clock),
+        dedupe_agentmail=ProcessedEvents(state, "webhook_dedupe_agentmail", unix),
+        dedupe_contextdev=ProcessedEvents(state, "webhook_dedupe_contextdev", unix),
+    )  # fmt: skip
+
+    app = FastAPI(title="outreach", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.deps = deps
+
+    @app.middleware("http")
+    async def request_log(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        started = time.monotonic()
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # never a traceback with request data, never detail
+            log.error("request_failed", extra={"error": type(exc).__name__})
+            response = reply(500)
+        route = request.scope.get("route")
+        log.info("request", extra={
+            "method": request.method,
+            "route": getattr(route, "path", "unmatched"),
+            "status": response.status_code,
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+        })  # fmt: skip
+        return response
+
+    @app.exception_handler(PayloadTooLargeError)
+    async def too_large(_request: Request, _exc: PayloadTooLargeError) -> JSONResponse:
+        log.warning("request_too_large")
+        return reply(413)
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    for router in (agentmail.router, slack.router, contextdev.router, dashboard.router):
+        app.include_router(router)
+    return app

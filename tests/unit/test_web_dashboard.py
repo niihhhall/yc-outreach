@@ -1,0 +1,103 @@
+"""GET /dashboard: Basic auth, masked emails, escaped output, today's drafts only."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import timedelta
+from typing import Any
+
+import pytest
+
+from outreach.config import load_config
+from outreach.domain import Channel, GateResult
+from outreach.services.memory_store import InMemoryStore
+from outreach.web import auth
+from tests.conftest import REPO_CONFIG, SENDER, make_company, make_draft, make_founder
+from tests.unit.web_helpers import DASH_PASSWORD, DASH_USER, NOW, Web, basic, web_env
+
+XSS = "<script>alert(1)</script>\"'"
+BODY = "Hi Ada, the secret draft body text."
+
+
+def seeded() -> InMemoryStore:
+    store = InMemoryStore()
+    c = store.create_company(make_company(name="Evil " + XSS))
+    assert c.id is not None
+    f = store.create_founder(make_founder(id=None, company_id=c.id, email="ada@example.com"))
+    assert f.id is not None
+    store.create_draft(make_draft(id=None, founder_id=f.id, subject="Hello " + XSS, body=BODY,
+                                  gate_result=GateResult.HUMAN, approved=False,
+                                  gate_notes="word_count, " + XSS))  # fmt: skip
+    store.create_draft(make_draft(id=None, founder_id=f.id, channel=Channel.LI_NOTE,
+                                  subject=None, body="note", sent_at=NOW - timedelta(hours=1),
+                                  sent_from=SENDER))  # fmt: skip
+    yesterday = make_draft(id=None, founder_id=f.id, channel=Channel.X_DM, subject=None,
+                           body="yesterday", sent_at=NOW - timedelta(days=1), sent_from=SENDER,
+                           gate_notes="sent-yesterday-marker")  # fmt: skip
+    store.create_draft(yesterday)
+    store.create_draft(make_draft(id=None, founder_id="recORPHAN00000001", body="orphan"))
+    return store
+
+
+@pytest.fixture
+def web(monkeypatch: pytest.MonkeyPatch) -> Web:
+    return Web(load_config(REPO_CONFIG), web_env(monkeypatch), store=seeded())
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [None, basic(DASH_USER, "wrong-password-0000000"), basic("someone", DASH_PASSWORD),
+     "Basic !!!notbase64", "Basic " + "b3BlcmF0b3I=", f"Bearer {DASH_PASSWORD}", "Basic "],
+    ids=["none", "wrong-password", "wrong-user", "bad-base64", "no-colon", "bearer", "empty"],
+)  # fmt: skip
+def test_unauthorized_is_401(web: Web, authorization: str | None) -> None:
+    headers = {"Authorization": authorization} if authorization else {}
+    resp = web.client.get("/dashboard", headers=headers)
+    assert resp.status_code == 401
+    assert resp.headers["WWW-Authenticate"].startswith("Basic ")
+    assert "Example" not in resp.text
+
+
+def test_authorized_page_masks_and_escapes(web: Web) -> None:
+    resp = web.client.get("/dashboard", headers={"Authorization": basic(DASH_USER, DASH_PASSWORD)})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    page = resp.text
+    assert "ada@example.com" not in page
+    assert "a***@example.com" in page
+    assert "<script>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#x27;" in page
+    assert BODY not in page
+    assert "li_note" in page  # sent today
+    assert "sent-yesterday-marker" not in page  # sent yesterday
+    assert "orphan" not in page
+    h = resp.headers
+    assert h["Content-Security-Policy"] == "default-src 'none'; style-src 'unsafe-inline'"
+    assert (h["X-Content-Type-Options"], h["X-Frame-Options"], h["Cache-Control"]) == (
+        "nosniff", "DENY", "no-store")  # fmt: skip
+
+
+def test_addresses_in_free_text_are_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryStore()
+    f = store.create_founder(make_founder(id=None))
+    assert f.id is not None
+    store.create_draft(make_draft(id=None, founder_id=f.id, approved=False,
+                                  gate_notes="ask bob.smith@example.org"))  # fmt: skip
+    web = Web(load_config(REPO_CONFIG), web_env(monkeypatch), store=store)
+    auth_header = {"Authorization": basic(DASH_USER, DASH_PASSWORD)}
+    page = web.client.get("/dashboard", headers=auth_header).text
+    assert "bob.smith@example.org" not in page
+    assert "b***@example.org" in page
+
+
+def test_compare_digest_is_used(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    real = secrets.compare_digest
+
+    def spy(a: Any, b: Any) -> bool:
+        calls.append(1)
+        return real(a, b)
+
+    monkeypatch.setattr(auth.secrets, "compare_digest", spy)
+    web.client.get("/dashboard", headers={"Authorization": basic("x", "y")})
+    assert len(calls) == 2  # user and password, both always compared

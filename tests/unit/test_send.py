@@ -18,7 +18,7 @@ from outreach.adapters.mailer import SentMessage
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, Confidence, EmailStatus, GateResult, Stage, SuppressionReason
 from outreach.domain.models import suppression_for
-from outreach.errors import ConfigError, LockHeldError, VendorError
+from outreach.errors import AuthError, ConfigError, LockHeldError, VendorError
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
@@ -672,3 +672,25 @@ def test_google_doh_txt() -> None:
     out = GoogleDoh(client=httpx.Client(transport=httpx.MockTransport(rec))).txt("example.com")
     assert out == ["v=spf1 include:x.example ~all"]
     assert rec.requests[0].url.params["type"] == "TXT"
+
+
+def test_slack_post_approval_has_button() -> None:
+    rec = Recorder(httpx.Response(200, json={"ok": True}))
+    client = httpx.Client(transport=httpx.MockTransport(rec))
+    SlackNotifier("xoxb-test", "C123", client=client).post_approval("[approval_needed] x", "recC1")
+    body = rec.body()
+    assert body["channel"] == "C123"
+    assert body["text"] == "[approval_needed] x"
+    section, actions = body["blocks"]
+    assert section["type"] == "section"
+    (button,) = actions["elements"]
+    assert (button["action_id"], button["value"], button["style"]) == (
+        "approve_sequence", "recC1", "primary")  # fmt: skip
+    assert {"title", "text", "confirm", "deny"} <= button["confirm"].keys()
+
+
+def test_slack_post_approval_maps_errors() -> None:
+    rec = Recorder(httpx.Response(200, json={"ok": False, "error": "invalid_auth"}))
+    client = httpx.Client(transport=httpx.MockTransport(rec))
+    with pytest.raises(AuthError):
+        SlackNotifier("xoxb-test", "C123", client=client).post_approval("t", "recC1")

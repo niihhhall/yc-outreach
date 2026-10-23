@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Final, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,17 @@ class DnsResolver(Protocol):
 
 class Notifier(Protocol):
     def post(self, text: str) -> None: ...
+
+
+# Slack button on the approval alert; outreach.web sends the `approve` signal on a click.
+APPROVE_ACTION_ID: Final = "approve_sequence"
+
+
+@runtime_checkable
+class ApprovalNotifier(Notifier, Protocol):
+    """A notifier that can post the approval alert with an Approve button."""
+
+    def post_approval(self, text: str, company_id: str) -> None: ...
 
 
 @dataclass(frozen=True)

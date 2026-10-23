@@ -383,3 +383,27 @@ def test_blank_ui_rows_are_skipped_not_fatal() -> None:
     ]}  # fmt: skip
     companies = store_with(Recorder(ok(rows))).list_companies()
     assert [c.name for c in companies] == ["A"]
+
+
+def test_find_draft_by_message_id_formula() -> None:
+    draft = {"id": "recDRAFT000000001", "fields": {"founder_id": "recFOUNDER0000001",
+                                                   "channel": "email", "body": "Hi"}}  # fmt: skip
+    rec = Recorder(ok({"records": [draft]}), ok({"records": []}))
+    store = store_with(rec)
+    hit = store.find_draft_by_message_id("<a'b\\c@x>")
+    assert hit is not None
+    assert hit.id == "recDRAFT000000001"
+    assert rec.param("filterByFormula", 0) == "{message_id}='<a\\'b\\\\c@x>'"
+    assert store.find_draft_by_message_id("<none@x>") is None
+    with pytest.raises(ValueError, match="message id"):
+        store.find_draft_by_message_id("")
+    with pytest.raises(ValueError, match="message id"):
+        store.find_draft_by_message_id("x" * 999)
+
+
+def test_find_founders_by_email_formula() -> None:
+    row = founder_rec(name="Ada Example", company_id="recCOMPANY0000001", email="ada@example.com")
+    rec = Recorder(ok({"records": [row]}))
+    found = store_with(rec).find_founders_by_email(" Ada@Example.com ")
+    assert [f.id for f in found] == ["recFOUNDER0000001"]
+    assert rec.param("filterByFormula") == "LOWER(TRIM({email}))='ada@example.com'"
