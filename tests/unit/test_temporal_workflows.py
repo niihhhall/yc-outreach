@@ -1,0 +1,404 @@
+"""founder_sequence + daily_batch on the Temporal time-skipping test server, with fake activities.
+
+The server binary is downloaded once into TEMPORAL_TEST_SERVER_DIR (default
+~/.cache/temporal-test-server) or taken from TEMPORAL_TEST_SERVER_PATH. When it cannot be
+started (offline, no cached binary) these tests skip with the reason, unless
+TEMPORAL_TESTS_REQUIRED=1 (CI), which turns that into a failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import os
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from temporalio import activity
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError, WorkflowHandle
+from temporalio.exceptions import ApplicationError
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer, Worker
+
+from outreach.config import load_config
+from outreach.workflows.contract import (
+    ACT_ALERT,
+    ACT_EMAIL_FIND,
+    ACT_LOAD_SETTINGS,
+    ACT_PLAN,
+    ACT_RESEARCH,
+    ACT_SELECT_BATCH,
+    ACT_SEND_EMAIL,
+    ACT_SOCIAL_STEP,
+    PIPELINE_STAGES,
+    SOCIAL_QUEUE,
+    AlertInput,
+    BatchPlan,
+    BatchResult,
+    DailyBatchInput,
+    FounderSequenceInput,
+    SendInput,
+    SendOutcome,
+    SequenceSettings,
+    SequenceState,
+    SocialInput,
+    StageOutcome,
+    founder_sequence_id,
+)
+from outreach.workflows.daily_batch import DailyBatch
+from outreach.workflows.founder_sequence import FounderSequence
+from tests.conftest import REPO_CONFIG
+from tests.unit.test_temporal_contract import env_with
+
+pytestmark = [pytest.mark.temporal, pytest.mark.asyncio(loop_scope="module")]
+
+SETTINGS = SequenceSettings(social_enabled=False, founder_gap_days=1, not_now_pause_days=30,
+                            stop_classes=("not_interested", "unsubscribe"),
+                            pause_classes=("not_now",))  # fmt: skip
+FOUNDERS = ["f1", "f2", "f3"]
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def wf_env() -> AsyncIterator[WorkflowEnvironment]:
+    dest = Path(os.environ.get("TEMPORAL_TEST_SERVER_DIR")
+                or Path.home() / ".cache" / "temporal-test-server")  # fmt: skip
+    dest.mkdir(parents=True, exist_ok=True)  # the SDK download fails if it is missing
+    existing = os.environ.get("TEMPORAL_TEST_SERVER_PATH") or None
+    try:
+        env = await WorkflowEnvironment.start_time_skipping(
+            download_dest_dir=str(dest), test_server_existing_path=existing
+        )
+    except RuntimeError as exc:
+        if os.environ.get("TEMPORAL_TESTS_REQUIRED") == "1":
+            raise
+        pytest.skip(f"Temporal test server unavailable: {exc}. Set TEMPORAL_TEST_SERVER_PATH "
+                    "or allow the one-time download")  # fmt: skip
+    try:
+        yield env
+    finally:
+        await env.shutdown()
+
+
+class Fakes:
+    """Fake activities under the real names; every call is recorded (name, arg)."""
+
+    def __init__(self, *, research_fail: int = 0, research_error_type: str | None = None,
+                 send_blocks: dict[str, list[list[str]]] | None = None,
+                 batch: list[str] | None = None) -> None:  # fmt: skip
+        self.calls: list[tuple[str, Any]] = []
+        self.research_fail = research_fail  # fail this many times (-1: always)
+        self.research_error_type = research_error_type
+        self.send_blocks = send_blocks or {}  # founder id -> queued block reason lists
+        self.batch = batch or []
+
+    def names(self) -> list[str]:
+        return [n for n, _ in self.calls]
+
+    def sends(self) -> list[str]:
+        return [a.founder_id for n, a in self.calls if n == ACT_SEND_EMAIL]
+
+    def alerts(self) -> list[AlertInput]:
+        return [a for n, a in self.calls if n == ACT_ALERT]
+
+    def pipeline(self) -> list[Callable[..., Awaitable[Any]]]:
+        def stage(name: str) -> Callable[..., Awaitable[StageOutcome]]:
+            @activity.defn(name=name)
+            async def run(company_id: str) -> StageOutcome:
+                self.calls.append((name, company_id))
+                if name == ACT_RESEARCH and self.research_fail:
+                    self.research_fail -= 1 if self.research_fail > 0 else 0
+                    raise ApplicationError("research down", type=self.research_error_type)
+                founders = list(FOUNDERS) if name == ACT_PLAN else []
+                return StageOutcome(stage=name, ok=[company_id], founder_ids=founders)
+
+            return run
+
+        @activity.defn(name=ACT_SEND_EMAIL)
+        async def send(inp: SendInput) -> SendOutcome:
+            self.calls.append((ACT_SEND_EMAIL, inp))
+            queued = self.send_blocks.get(inp.founder_id)
+            if queued:
+                return SendOutcome(blocked={f"d-{inp.founder_id}": queued.pop(0)})
+            return SendOutcome(sent=[f"d-{inp.founder_id}"])
+
+        @activity.defn(name=ACT_ALERT)
+        async def alert(inp: AlertInput) -> None:
+            self.calls.append((ACT_ALERT, inp))
+
+        @activity.defn(name=ACT_LOAD_SETTINGS)
+        async def load() -> SequenceSettings:
+            self.calls.append((ACT_LOAD_SETTINGS, None))
+            return SETTINGS
+
+        @activity.defn(name=ACT_SELECT_BATCH)
+        async def select(limit: int | None) -> BatchPlan:
+            self.calls.append((ACT_SELECT_BATCH, limit))
+            return BatchPlan(company_ids=list(self.batch), settings=SETTINGS)
+
+        return [*(stage(n) for n in PIPELINE_STAGES), send, alert, load, select]
+
+    def social(self) -> list[Callable[..., Awaitable[Any]]]:
+        @activity.defn(name=ACT_SOCIAL_STEP)
+        async def social(inp: SocialInput) -> str:
+            self.calls.append((ACT_SOCIAL_STEP, inp))
+            return "not_implemented"
+
+        return [social]
+
+
+@asynccontextmanager
+async def running(env: WorkflowEnvironment, fakes: Fakes, *, social: bool = False
+                  ) -> AsyncIterator[str]:  # fmt: skip
+    queue = f"test-{uuid.uuid4()}"
+    workers = [Worker(env.client, task_queue=queue, workflows=[FounderSequence, DailyBatch],
+                      activities=fakes.pipeline())]  # fmt: skip
+    if social:
+        workers.append(Worker(env.client, task_queue=SOCIAL_QUEUE, activities=fakes.social()))
+    for w in workers:
+        await w.__aenter__()
+    try:
+        yield queue
+    finally:
+        for w in reversed(workers):
+            await w.__aexit__(None, None, None)
+
+
+async def start(env: WorkflowEnvironment, queue: str, settings: SequenceSettings | None = SETTINGS,
+                company_id: str | None = None) -> WorkflowHandle[Any, SequenceState]:  # fmt: skip
+    cid = company_id or f"rec{uuid.uuid4().hex[:10]}"
+    return await env.client.start_workflow(
+        FounderSequence.run, FounderSequenceInput(cid, settings),
+        id=founder_sequence_id(cid), task_queue=queue,
+    )  # fmt: skip
+
+
+async def until(handle: WorkflowHandle[Any, Any], check: Callable[[SequenceState], bool],
+                timeout: float = 20.0) -> SequenceState:  # fmt: skip
+    """Poll the `state` query (real time: the server only skips time while awaiting result)."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        state: SequenceState = await handle.query(FounderSequence.state)
+        if check(state):
+            return state
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"state never matched: {state}")
+        await asyncio.sleep(0.05)
+
+
+def _times(state: SequenceState) -> list[datetime]:
+    return [datetime.fromisoformat(state.sent[f]) for f in FOUNDERS if f in state.sent]
+
+
+async def test_approve_sends_in_pitch_order_one_day_apart(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        state = await until(handle, lambda s: s.status == "awaiting_approval")
+        assert fakes.names()[:7] == list(PIPELINE_STAGES)
+        assert fakes.sends() == []
+        assert state.founder_ids == FOUNDERS
+        await handle.signal(FounderSequence.approve)
+        result = await handle.result()
+    assert result.status == "completed"
+    assert fakes.sends() == FOUNDERS
+    t = _times(result)
+    assert all(b - a >= timedelta(days=1) for a, b in itertools.pairwise(t))
+    assert ACT_SOCIAL_STEP not in fakes.names()
+    assert [a.kind for a in fakes.alerts()] == ["approval_needed"]
+    assert fakes.names().count(ACT_RESEARCH) == 1
+
+
+async def test_manual_start_loads_settings(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue, settings=None)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.reply, "unsubscribe")
+        result = await handle.result()
+    assert fakes.names()[0] == ACT_LOAD_SETTINGS
+    assert (result.status, result.stop_reason) == ("stopped", "reply:unsubscribe")
+
+
+async def test_social_step_runs_only_when_enabled(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    social = SequenceSettings(**{**SETTINGS.__dict__, "social_enabled": True})
+    async with running(wf_env, fakes, social=True) as queue:
+        handle = await start(wf_env, queue, settings=social)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        result = await handle.result()
+    assert result.status == "completed"
+    assert [a.founder_id for n, a in fakes.calls if n == ACT_SOCIAL_STEP] == FOUNDERS
+
+
+async def _first_send_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: str
+                                 ) -> SequenceState:  # fmt: skip
+    async with running(env, fakes) as queue:
+        handle = await start(env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
+        await handle.signal(FounderSequence.reply, reply)
+        return await handle.result()
+
+
+@pytest.mark.parametrize("reply", ["not_interested", "unsubscribe"])
+async def test_stop_classes_stop_all(wf_env: WorkflowEnvironment, reply: str) -> None:
+    fakes = Fakes()
+    result = await _first_send_then_reply(wf_env, fakes, reply)
+    assert (result.status, result.stop_reason) == ("stopped", f"reply:{reply}")
+    assert fakes.sends() == ["f1"]
+    assert [a.kind for a in fakes.alerts()] == ["approval_needed"]  # no reply alert
+
+
+@pytest.mark.parametrize("reply", ["interested", "referral"])
+async def test_interested_stops_and_alerts(wf_env: WorkflowEnvironment, reply: str) -> None:
+    fakes = Fakes()
+    result = await _first_send_then_reply(wf_env, fakes, reply)
+    assert result.status == "stopped"
+    assert fakes.sends() == ["f1"]
+    replies = [a for a in fakes.alerts() if a.kind == "reply"]
+    assert len(replies) == 1
+    assert reply in replies[0].detail
+
+
+async def test_other_reply_classes_are_ignored(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    result = await _first_send_then_reply(wf_env, fakes, "auto_reply")
+    assert (result.status, result.last_reply_class) == ("completed", "auto_reply")
+    assert fakes.sends() == FOUNDERS
+
+
+async def test_not_now_pauses_30_days(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
+        await handle.signal(FounderSequence.reply, "not_now")
+        signaled = await wf_env.get_current_time()
+        await wf_env.sleep(timedelta(days=2))
+        state = await until(handle, lambda s: s.status == "paused")
+        assert fakes.sends() == ["f1"]
+        assert state.paused_until is not None
+        until_at = datetime.fromisoformat(state.paused_until)
+        assert abs(until_at - (signaled + timedelta(days=30))) < timedelta(minutes=1)
+        await wf_env.sleep(timedelta(days=29))
+        await until(handle, lambda s: len(s.sent) >= 2)
+        result = await handle.result()
+    assert result.status == "completed"
+    assert fakes.sends() == FOUNDERS
+    assert datetime.fromisoformat(result.sent["f2"]) >= until_at
+
+
+async def test_stop_before_approval_sends_nothing(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.reply, "unsubscribe")
+        result = await handle.result()
+    assert result.status == "stopped"
+    assert fakes.sends() == []
+
+
+async def test_non_retryable_error_fails_without_retry(wf_env: WorkflowEnvironment) -> None:
+    # type only: RETRY_POLICY.non_retryable_error_types makes AuthError final
+    fakes = Fakes(research_fail=-1, research_error_type="AuthError")
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    assert fakes.names().count(ACT_RESEARCH) == 1
+    assert ACT_EMAIL_FIND not in fakes.names()
+    (alert,) = fakes.alerts()
+    assert alert.kind == "stage_failed"
+    assert "AuthError" in alert.detail
+
+
+async def test_retry_policy_three_attempts(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes(research_fail=-1)
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    assert fakes.names().count(ACT_RESEARCH) == 3
+    flaky = Fakes(research_fail=2)
+    async with running(wf_env, flaky) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.terminate()
+    assert flaky.names().count(ACT_RESEARCH) == 3
+    assert ACT_EMAIL_FIND in flaky.names()
+
+
+async def test_transient_block_retries_same_founder_next_day(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes(send_blocks={"f1": [["company_already_emailed_today"]], "f2": [["suppressed"]]})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.approve)
+        result = await handle.result()
+    assert fakes.sends() == ["f1", "f1", "f2", "f3"]
+    assert set(result.sent) == {"f1", "f3"}
+    assert result.blocked == {"f2": ["suppressed"]}
+    t = [datetime.fromisoformat(result.sent[f]) for f in ("f1", "f3")]
+    assert t[1] - t[0] >= timedelta(days=1)
+
+
+async def test_daily_batch_dedupes_children(wf_env: WorkflowEnvironment) -> None:
+    c1, c2 = f"recA{uuid.uuid4().hex[:8]}", f"recB{uuid.uuid4().hex[:8]}"
+    fakes = Fakes(batch=[c1, c2, c1])
+    async with running(wf_env, fakes) as queue:
+        first: BatchResult = await wf_env.client.execute_workflow(
+            DailyBatch.run, DailyBatchInput(), id=f"daily-batch-{uuid.uuid4()}", task_queue=queue
+        )
+        second: BatchResult = await wf_env.client.execute_workflow(
+            DailyBatch.run, DailyBatchInput(limit=3), id=f"daily-batch-{uuid.uuid4()}",
+            task_queue=queue)  # fmt: skip
+        child = wf_env.client.get_workflow_handle(founder_sequence_id(c1))
+        await until(child, lambda s: s.status == "awaiting_approval")
+        desc = await child.describe()
+        for cid in (c1, c2):
+            await wf_env.client.get_workflow_handle(founder_sequence_id(cid)).terminate()
+    assert (first.started, first.already_started) == ([c1, c2], [])
+    assert (second.started, second.already_started) == ([], [c1, c2])
+    assert desc.status is WorkflowExecutionStatus.RUNNING  # ABANDON: outlives the batch
+    assert fakes.names().count(ACT_RESEARCH) == 2  # one sequence per company, not three
+
+
+async def test_replay_is_deterministic(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes(batch=[])
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.reply, "not_now")
+        await handle.signal(FounderSequence.approve)
+        await handle.result()
+        batch = await wf_env.client.start_workflow(
+            DailyBatch.run, DailyBatchInput(), id=f"daily-batch-{uuid.uuid4()}", task_queue=queue
+        )
+        await batch.result()
+    replayer = Replayer(workflows=[FounderSequence, DailyBatch])
+    for h in (handle, batch):
+        await replayer.replay_workflow(await h.fetch_history())
+
+
+async def test_real_worker_passes_sandbox(
+    wf_env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.workers.worker import build_worker
+
+    client: Client = wf_env.client
+    cfg, env = load_config(REPO_CONFIG), env_with(monkeypatch)
+    with ThreadPoolExecutor(2) as ex:
+        for queue in ("pipeline", "social"):
+            build_worker(client, queue, cfg, env, executor=ex)  # validates both workflows

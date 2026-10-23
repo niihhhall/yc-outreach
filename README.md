@@ -16,13 +16,21 @@ Agent pipeline: YC company URLs → founders, verified emails, briefs, and outre
 
 Stages one at a time: `intake`, `research`, `emails`, `brief`, `draft --company-id ID`, `gate --company-id ID`. Then `status`, `notify` (approval summary), `send --approved [--dry-run]`, `sync-replies` (replies, bounces, opt-outs) and `report` (results by company, role and copy source). `outreach run [--input urls.txt] [--draft]` does every stage in one go, including YC URLs you paste into the Airtable `companies.yc_url` column (the row is filled in place). It never sends.
 
+## Phase 2 (Temporal)
+`founder_sequence` per company (pipeline stages, operator approval, one founder a day, reply signals) started daily by `daily_batch` at 19:00 Asia/Kolkata. Setup, env vars and signals: `docs/temporal.md`.
+```
+uv run outreach worker --queue pipeline   # needs TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, TEMPORAL_API_KEY
+uv run outreach schedule apply            # create or update the daily-batch Schedule
+```
+
 ## Develop
 ```
 uv sync
 uv run pre-commit install          # gitleaks + ruff on every commit
 uv run ruff check . && uv run ruff format --check .
 uv run mypy src scripts
-uv run pytest -m "not live"        # unit tests, no network
+uv run pytest -m "not live"        # unit tests, no network (temporal tests download the test server once)
+uv run pytest -m temporal          # workflow tests on the Temporal time-skipping server
 uv run pytest -m live              # real vendors; needs .env and a scratch Airtable base
 ```
 

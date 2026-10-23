@@ -298,6 +298,24 @@ def test_domain_imports_only_stdlib_pydantic_domain() -> None:
             assert ok, (path, name)
 
 
+def test_workflows_import_only_stdlib_temporalio_contract() -> None:
+    """Keeps config, env, httpx, services, actions and adapters out of the workflow sandbox."""
+    import sys
+
+    paths = list((SRC / "workflows").rglob("*.py"))
+    assert {p.name for p in paths} >= {"contract.py", "founder_sequence.py", "daily_batch.py"}
+    for path in paths:
+        for name in _imports(path):
+            top = name.split(".")[0]
+            ok = (
+                top in sys.stdlib_module_names
+                or top == "temporalio"
+                or name.startswith("outreach.workflows")
+                or name == "__future__"
+            )
+            assert ok, (path, name)
+
+
 def test_file_state_store_corrupt_utf8_raises_state_error(tmp_path: Path) -> None:
     from outreach.errors import StateError
     from outreach.services.statefile import FileStateStore

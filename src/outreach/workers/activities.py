@@ -1,0 +1,353 @@
+"""Temporal activities: thin wrappers, one existing action call each (all I/O lives here).
+
+Actions stay vendor-free and unchanged; this module builds them with services.factory, the
+same way the CLI does, sharing one Store per worker. Each new action object is built per
+call (some keep per-run state), the store is shared. Every finished stage is still skipped
+by its idempotency key `record_id:stage`, so a retried activity never repeats work.
+Activities return ids and reason codes only (history lives on Temporal Cloud).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+from temporalio import activity
+from temporalio.exceptions import ApplicationError
+
+from outreach.actions.brief import BriefAndPlan
+from outreach.actions.draft import Drafter
+from outreach.actions.email_waterfall import EmailWaterfall
+from outreach.actions.gate import Gate
+from outreach.actions.research import Research
+from outreach.actions.send import Sender
+from outreach.adapters.llm import LLM
+from outreach.adapters.mailer import Notifier
+from outreach.adapters.research import Researcher
+from outreach.adapters.store import Store
+from outreach.config import AppConfig, EnvSettings
+from outreach.domain.enums import Stage
+from outreach.domain.models import StageResult
+from outreach.domain.stages import is_done
+from outreach.errors import ConfigError, OutreachError
+from outreach.log import log_context
+from outreach.services import factory
+from outreach.workers.errors import to_application_error
+from outreach.workflows.contract import (
+    ACT_ALERT,
+    ACT_BRIEF,
+    ACT_DRAFT,
+    ACT_EMAIL_FIND,
+    ACT_GATE,
+    ACT_LOAD_SETTINGS,
+    ACT_PLAN,
+    ACT_RESEARCH,
+    ACT_SELECT_BATCH,
+    ACT_SEND_EMAIL,
+    ACT_SOCIAL_STEP,
+    ACT_VERIFY,
+    ERR_SEND_STOPPED,
+    ERR_STAGE_FAILED,
+    ERR_STAGE_PENDING,
+    NON_RETRYABLE_TYPES,
+    AlertInput,
+    BatchPlan,
+    SendInput,
+    SendOutcome,
+    SequenceSettings,
+    SocialInput,
+    StageOutcome,
+)
+
+log = logging.getLogger(__name__)
+
+_EMAIL = re.compile(r"\S+@\S+")
+_MAX_ERROR = 300
+# A founder-stage failure of one of these types never gets better on retry.
+_FATAL_TYPES = frozenset({*NON_RETRYABLE_TYPES, "ConfigError", "LLMParseError"})
+
+
+def _short(error: str | None) -> str:
+    """Error text safe for workflow history: emails redacted, length capped."""
+    return _EMAIL.sub("[email]", error or "error")[:_MAX_ERROR]
+
+
+def _workflow_id() -> str | None:
+    try:
+        return activity.info().workflow_id
+    except RuntimeError:  # called outside an activity (plain unit tests)
+        return None
+
+
+@contextmanager
+def _context(stage: str, company_id: str | None, founder_id: str | None = None) -> Iterator[None]:
+    """JSON log context + exception mapping for one activity call."""
+    with log_context(company_id=company_id, founder_id=founder_id, stage=stage,
+                     workflow_id=_workflow_id()):  # fmt: skip
+        try:
+            yield
+        except OutreachError as exc:
+            log.error("activity_failed", extra={"error": type(exc).__name__})
+            raise to_application_error(exc) from exc
+
+
+def _company_outcome(stage: str, company_id: str, res: StageResult) -> StageOutcome:
+    """Company stage: a failed result is retryable (a finished stage is skipped on retry)."""
+    if not res.ok:
+        raise ApplicationError(f"{stage} failed: {_short(res.error)}", type=ERR_STAGE_FAILED)
+    out = StageOutcome(stage=stage)
+    (out.skipped if res.data.get("skipped") else out.ok).append(company_id)
+    return out
+
+
+def _founder_outcome(stage: str, results: Mapping[str, StageResult]) -> StageOutcome:
+    """Founder stage: partial failures are returned; all founders failing raises."""
+    out = StageOutcome(stage=stage)
+    for rid, res in results.items():
+        if not res.ok:
+            out.failed[rid] = _short(res.error)
+        elif res.data.get("skipped"):
+            out.skipped.append(rid)
+        else:
+            out.ok.append(rid)
+    if out.failed and not out.ok and not out.skipped:
+        kinds = {e.split(":", 1)[0].strip() for e in out.failed.values()}
+        fatal = len(kinds) == 1 and next(iter(kinds)) in _FATAL_TYPES
+        raise ApplicationError(
+            f"{stage} failed for all {len(out.failed)} founder(s): {sorted(kinds)}",
+            type=next(iter(kinds)) if fatal else ERR_STAGE_FAILED,
+            non_retryable=fatal,
+        )
+    return out
+
+
+class PipelineActivities:
+    """Activities on queue `pipeline`. Unset builders use services.factory like the CLI."""
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        env: EnvSettings,
+        *,
+        store: Store | None = None,
+        research: Callable[[Store], Research] | None = None,
+        waterfall: Callable[[Store], EmailWaterfall] | None = None,
+        brief: Callable[[Store], BriefAndPlan] | None = None,
+        drafter: Callable[[Store], Drafter] | None = None,
+        gate: Callable[[Store], Gate] | None = None,
+        sender: Callable[[Store], Sender] | None = None,
+        notifier: Notifier | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._env = env
+        self._store = store
+        self._store_lock = threading.Lock()
+        self._research = research or self._build_research
+        self._waterfall = waterfall or self._build_waterfall
+        self._brief = brief or self._build_brief
+        self._drafter = drafter or self._build_drafter
+        self._gate = gate or self._build_gate
+        self._sender = sender or self._build_sender
+        self._notifier = notifier
+
+    # ---------- builders (same wiring as cli.get_*) ----------
+
+    def store(self) -> Store:
+        with self._store_lock:
+            if self._store is None:
+                self._store = factory.build_store(self._cfg, self._env)
+            return self._store
+
+    def _build_research(self, store: Store) -> Research:
+        cfg, env = self._cfg, self._env
+        researcher: Researcher | None = None
+        llm: LLM | None = None
+        try:
+            researcher, llm = factory.build_researcher(cfg, env), factory.build_llm(cfg, env)
+        except ConfigError as exc:
+            log.warning("website_facts_disabled", extra={"error": str(exc)})
+            researcher = llm = None
+        return Research(store, factory.build_directory(cfg), factory.build_page_reader(cfg),
+                        researcher, llm)  # fmt: skip
+
+    def _build_waterfall(self, store: Store) -> EmailWaterfall:
+        cfg, env = self._cfg, self._env
+        verifier, _ = factory.build_verifier(cfg, env)
+        researcher: Researcher | None
+        try:
+            researcher = factory.build_researcher(cfg, env)
+        except ConfigError:
+            researcher = None
+        fetchers, searchers, _ = factory.build_email_sources(cfg, env)
+        finders, _ = factory.build_finders(cfg, env)
+        guess = factory.build_guess_verifier(cfg, env)
+        return EmailWaterfall(
+            store, verifier, researcher, finders, fallback_fetchers=fetchers,
+            searchers=searchers, guess=guess is not None, guess_verifier=guess,
+        )  # fmt: skip
+
+    def _build_brief(self, store: Store) -> BriefAndPlan:
+        return BriefAndPlan(store, factory.build_llm(self._cfg, self._env))
+
+    def _build_drafter(self, store: Store) -> Drafter:
+        cfg = self._cfg
+        return Drafter(store, factory.build_llm(cfg, self._env), cfg.settings.copy_, cfg.playbook)
+
+    def _build_gate(self, store: Store) -> Gate:
+        cfg = self._cfg
+        llm: LLM | None
+        try:
+            llm = factory.build_llm(cfg, self._env)
+        except ConfigError:
+            llm = None
+        return Gate(store, llm, cfg.settings.copy_, cfg.playbook)
+
+    def _build_sender(self, store: Store) -> Sender:
+        """A real send always needs the verifier (ConfigError when its key is missing)."""
+        cfg, env = self._cfg, self._env
+        verifier, warnings = factory.build_verifier(cfg, env)
+        return Sender(
+            store, factory.build_mailer(env), cfg.guardrails,
+            sender_name=cfg.settings.copy_.sender_name, verifier=verifier,
+            dns=factory.build_dns(), lock=factory.build_run_lock(), warnings=warnings,
+        )  # fmt: skip
+
+    def notifier(self) -> Notifier:
+        if self._notifier is None:
+            self._notifier = factory.build_notifier(self._env)
+        return self._notifier
+
+    # ---------- activities ----------
+
+    @activity.defn(name=ACT_LOAD_SETTINGS)
+    def load_sequence_settings(self) -> SequenceSettings:
+        seq, g = self._cfg.settings.sequence, self._cfg.guardrails
+        return SequenceSettings(
+            social_enabled=bool(self._env.SOCIAL_ENABLED),
+            founder_gap_days=seq.founder_gap_days,
+            not_now_pause_days=seq.not_now_pause_days,
+            stop_classes=tuple(g.stop_contact_on_reply),
+            pause_classes=tuple(g.pause_on_reply),
+        )
+
+    @activity.defn(name=ACT_SELECT_BATCH)
+    def select_batch(self, limit: int | None) -> BatchPlan:
+        """Companies waiting at stage intake, at most sequence.companies_per_day."""
+        cap = self._cfg.settings.sequence.companies_per_day
+        n = cap if limit is None else max(0, min(limit, cap))
+        with _context(ACT_SELECT_BATCH, None):
+            ids = [c.id for c in self.store().list_companies(Stage.INTAKE) if c.id][:n]
+        log.info("batch_selected", extra={"count": len(ids)})
+        return BatchPlan(company_ids=ids, settings=self.load_sequence_settings())
+
+    @activity.defn(name=ACT_RESEARCH)
+    def research(self, company_id: str) -> StageOutcome:
+        with _context(ACT_RESEARCH, company_id):
+            store = self.store()
+            res = self._research(store).research_company(company_id)
+            return _company_outcome(ACT_RESEARCH, company_id, res)
+
+    @activity.defn(name=ACT_EMAIL_FIND)
+    def email_find(self, company_id: str) -> StageOutcome:
+        """The waterfall finds and verifies in one pass (founder stage -> verify)."""
+        with _context(ACT_EMAIL_FIND, company_id):
+            store = self.store()
+            return _founder_outcome(ACT_EMAIL_FIND, self._waterfall(store).run([company_id]))
+
+    @activity.defn(name=ACT_VERIFY)
+    def verify(self, company_id: str) -> StageOutcome:
+        """Read-only: every founder of the company finished the lookup (stage verify)."""
+        with _context(ACT_VERIFY, company_id):
+            founders = [f for f in self.store().list_founders(company_id) if f.id]
+            pending = [f.id for f in founders if f.id and not is_done(f.stage, Stage.VERIFY)]
+            if pending:
+                raise ApplicationError(
+                    f"{len(pending)} of {len(founders)} founder(s) not verified",
+                    type=ERR_STAGE_PENDING, non_retryable=True,
+                )  # fmt: skip
+            return StageOutcome(stage=ACT_VERIFY, skipped=[f.id for f in founders if f.id])
+
+    @activity.defn(name=ACT_BRIEF)
+    def brief(self, company_id: str) -> StageOutcome:
+        with _context(ACT_BRIEF, company_id):
+            store = self.store()
+            res = self._brief(store).brief_company(company_id)
+            return _company_outcome(ACT_BRIEF, company_id, res)
+
+    @activity.defn(name=ACT_PLAN)
+    def plan(self, company_id: str) -> StageOutcome:
+        """Pitch order: founder ids by pitch_rank (also when plan was done earlier)."""
+        with _context(ACT_PLAN, company_id):
+            store = self.store()
+            res = self._brief(store).plan_company(company_id)
+            out = _company_outcome(ACT_PLAN, company_id, res)
+            founders = sorted((f for f in store.list_founders(company_id) if f.id),
+                              key=lambda f: f.pitch_rank or 99)  # fmt: skip
+            out.founder_ids = [f.id for f in founders if f.id]
+            return out
+
+    @activity.defn(name=ACT_DRAFT)
+    def draft(self, company_id: str) -> StageOutcome:
+        with _context(ACT_DRAFT, company_id):
+            store = self.store()
+            return _founder_outcome(ACT_DRAFT, self._drafter(store).run([company_id]))
+
+    @activity.defn(name=ACT_GATE)
+    def gate(self, company_id: str) -> StageOutcome:
+        with _context(ACT_GATE, company_id):
+            store = self.store()
+            return _founder_outcome(ACT_GATE, self._gate(store).run([company_id]))
+
+    @activity.defn(name=ACT_SEND_EMAIL)
+    def send_email(self, inp: SendInput) -> SendOutcome:
+        """Sender stays the authority: approval, gate, caps, one founder per company per day,
+        suppression re-check, re-verify and the durable claim all run inside Sender.run."""
+        with _context("send", inp.company_id, inp.founder_id):
+            report = self._sender(self.store()).run(founder_ids=[inp.founder_id])
+            if report.error:
+                log.error("send_stopped", extra={"sent": len(report.sent)})
+                raise ApplicationError(
+                    f"send stopped after {len(report.sent)} sent: "
+                    f"{_short(report.error.split(':', 1)[0])}",
+                    type=ERR_SEND_STOPPED, non_retryable=True,
+                )  # fmt: skip
+            log.info("send_done", extra={"sent": len(report.sent),
+                                         "blocked": len(report.blocked)})  # fmt: skip
+            return SendOutcome(sent=list(report.sent), blocked=dict(report.blocked),
+                               unresolved=list(report.unresolved))  # fmt: skip
+
+    @activity.defn(name=ACT_ALERT)
+    def alert_operator(self, inp: AlertInput) -> None:
+        """Ids, kind and reason codes only: never names, emails or bodies."""
+        with _context("alert", inp.company_id, inp.founder_id):
+            parts = [f"[{inp.kind}] company {inp.company_id}"]
+            if inp.founder_id:
+                parts.append(f"founder {inp.founder_id}")
+            if inp.detail:
+                parts.append(inp.detail)
+            self.notifier().post(" | ".join(parts))
+
+    def all(self) -> list[Callable[..., Any]]:
+        return [
+            self.load_sequence_settings, self.select_batch, self.research, self.email_find,
+            self.verify, self.brief, self.plan, self.draft, self.gate, self.send_email,
+            self.alert_operator,
+        ]  # fmt: skip
+
+
+class SocialActivities:
+    """Activities on queue `social` (opt-in InstaBox worker)."""
+
+    @activity.defn(name=ACT_SOCIAL_STEP)
+    def social_step(self, inp: SocialInput) -> str:
+        """Stub: T20 builds the LinkedIn/X step. It never contacts anyone."""
+        with _context(ACT_SOCIAL_STEP, inp.company_id, inp.founder_id):
+            log.info("social_step_stub")
+            return "not_implemented"
+
+    def all(self) -> list[Callable[..., Any]]:
+        return [self.social_step]

@@ -28,12 +28,13 @@ after each claim. Every row of one local day is at or after local midnight, whic
 sync-replies does not take the `send` lock: suppressions are add-only and are re-read right
 before the claim, and the lock is non-blocking, so sharing it would make sync-replies fail
 (and opt-outs wait) whenever a send run is in progress. Phase 2 serializes via Temporal.
+Phase 2 calls run(founder_ids=[id]) per founder; every check above still applies.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
@@ -130,13 +131,18 @@ class Sender:
         self._lock = lock
         self._now = now
 
-    def _queue(self) -> tuple[list[tuple[Draft, Founder]], list[Draft]]:
-        """Approved unsent email drafts in pitch order, plus drafts whose founder is gone."""
+    def _queue(
+        self, founder_ids: Collection[str] | None = None
+    ) -> tuple[list[tuple[Draft, Founder]], list[Draft]]:
+        """Approved unsent email drafts in pitch order, plus drafts whose founder is gone.
+        With `founder_ids`, only drafts of those founders (counters still read every row)."""
         drafts = self._store.list_drafts(approved=True, sent=False)
         rows: list[tuple[Draft, Founder]] = []
         orphans: list[Draft] = []
         for d in drafts:
             if d.channel is not Channel.EMAIL:
+                continue
+            if founder_ids is not None and d.founder_id not in founder_ids:
                 continue
             try:
                 rows.append((d, self._store.get_founder(d.founder_id)))
@@ -173,15 +179,18 @@ class Sender:
             body = f"{body}\n\n{self._sender_name}"
         return compose_email_body(body, self._cfg.compliance)
 
-    def run(self, *, dry_run: bool = False) -> SendReport:
+    def run(
+        self, *, dry_run: bool = False, founder_ids: Collection[str] | None = None
+    ) -> SendReport:
         """Real runs hold the `send` run lock across selection, caps and sending (raises
-        LockHeldError when another run holds it). Dry runs change nothing and do not lock."""
+        LockHeldError when another run holds it). Dry runs change nothing and do not lock.
+        `founder_ids` limits the queue to those founders' drafts; every check still applies."""
         if dry_run:
-            return self._run(dry_run=True)
+            return self._run(dry_run=True, founder_ids=founder_ids)
         with self._lock.hold("send"):
-            return self._run(dry_run=False)
+            return self._run(dry_run=False, founder_ids=founder_ids)
 
-    def _run(self, *, dry_run: bool) -> SendReport:
+    def _run(self, *, dry_run: bool, founder_ids: Collection[str] | None = None) -> SendReport:
         report = SendReport(warnings=list(self._setup_warnings))
         if dry_run and self._verifier is None:
             report.warnings.append("no_verifier: a real send will block")
@@ -192,7 +201,7 @@ class Sender:
             report.domain_problems = ["bad_sender_address"]
         else:
             report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
-        queue, orphans = self._queue()
+        queue, orphans = self._queue(founder_ids)
         for d in orphans:
             report.blocked[d.id or "?"] = ["founder_not_found"]
         if report.domain_problems:  # dry runs too: a preview must match a real run

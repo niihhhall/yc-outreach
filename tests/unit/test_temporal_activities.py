@@ -1,0 +1,231 @@
+"""Activities in temporalio's ActivityEnvironment (no server), with fakes. Synthetic data only."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from temporalio import activity
+from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
+
+from outreach.actions.brief import BriefAndPlan
+from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.domain import Stage, StageResult
+from outreach.errors import AuthError
+from outreach.guardrails import reply_policy
+from outreach.services.memory_store import InMemoryStore
+from outreach.workers.activities import PipelineActivities, SocialActivities
+from outreach.workflows.contract import (
+    PIPELINE_ACTIVITIES,
+    SOCIAL_ACTIVITIES,
+    AlertInput,
+    SendInput,
+    SocialInput,
+)
+from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_founder
+from tests.unit.test_send import FakeMailer, sender, setup
+from tests.unit.test_temporal_contract import env_with
+
+ENV = ActivityEnvironment()
+
+
+class FakeStage:
+    """Stands in for Research / BriefAndPlan / Drafter / Gate / EmailWaterfall."""
+
+    def __init__(self, result: StageResult | Exception, per_founder: dict[str, Any] | None = None):
+        self.result = result
+        self.per_founder = per_founder or {}
+        self.calls: list[Any] = []
+
+    def _go(self, arg: Any) -> StageResult:
+        self.calls.append(arg)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    research_company = brief_company = plan_company = _go
+
+    def run(self, ids: list[str]) -> dict[str, StageResult]:
+        self.calls.append(ids)
+        return self.per_founder
+
+
+class FakeNotifier:
+    def __init__(self) -> None:
+        self.posts: list[str] = []
+
+    def post(self, text: str) -> None:
+        self.posts.append(text)
+
+
+def acts(cfg: AppConfig, env: EnvSettings, store: InMemoryStore, **kw: Any) -> PipelineActivities:
+    return PipelineActivities(cfg, env, store=store, **kw)
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> EnvSettings:
+    return env_with(monkeypatch)
+
+
+@pytest.fixture
+def cfg() -> AppConfig:
+    return load_config(REPO_CONFIG)
+
+
+def _company_with_founders(store: InMemoryStore, n: int, stage: Stage = Stage.VERIFY) -> str:
+    c = store.create_company(make_company(stage=Stage.BRIEF))
+    assert c.id is not None
+    titles = ["CTO", "Founder & CEO", "COO"]
+    for i in range(n):
+        store.create_founder(make_founder(id=None, company_id=c.id, name=f"Ada{i} Example",
+                                          title=titles[i % 3], email=f"ada{i}@example.com",
+                                          stage=stage))  # fmt: skip
+    return c.id
+
+
+def test_registry_matches_contract(cfg: AppConfig, env: EnvSettings) -> None:
+    pipe = {activity._Definition.must_from_callable(f).name
+            for f in acts(cfg, env, InMemoryStore()).all()}  # fmt: skip
+    assert pipe == set(PIPELINE_ACTIVITIES)
+    social = {activity._Definition.must_from_callable(f).name for f in SocialActivities().all()}
+    assert social == set(SOCIAL_ACTIVITIES)
+
+
+@pytest.mark.parametrize("social", [False, True])
+def test_load_settings_agree_with_reply_policy(
+    cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, social: bool
+) -> None:
+    env = env_with(monkeypatch, **({"SOCIAL_ENABLED": "true"} if social else {}))
+    s = ENV.run(acts(cfg, env, InMemoryStore()).load_sequence_settings)
+    assert s.social_enabled is social
+    assert (s.founder_gap_days, s.not_now_pause_days) == (1, 30)
+    for cls in ("interested", "not_now", "referral", "not_interested", "unsubscribe",
+                "auto_reply", "human"):  # fmt: skip
+        policy = reply_policy(cls, cfg.guardrails)
+        assert (cls in s.stop_classes) is (policy == "stop")
+        assert (cls in s.pause_classes) is (policy == "pause")
+
+
+def test_select_batch_caps_and_limit(config_dir: Path, env: EnvSettings) -> None:
+    edit_yaml(config_dir / "settings.yaml", **{"sequence.companies_per_day": 2})
+    cfg = load_config(config_dir)
+    store = InMemoryStore()
+    ids = []
+    for i in range(4):
+        c = store.create_company(make_company(
+            yc_url=f"https://www.ycombinator.com/companies/c{i}", stage=Stage.INTAKE))  # fmt: skip
+        ids.append(c.id)
+    store.create_company(make_company(yc_url="https://www.ycombinator.com/companies/done",
+                                      stage=Stage.RESEARCH))  # fmt: skip
+    a = acts(cfg, env, store)
+    assert ENV.run(a.select_batch, None).company_ids == ids[:2]
+    assert ENV.run(a.select_batch, 1).company_ids == ids[:1]
+    assert ENV.run(a.select_batch, 50).company_ids == ids[:2]
+
+
+def test_plan_returns_pitch_order_also_when_done(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    cid = _company_with_founders(store, 3)
+    a = acts(cfg, env, store, brief=lambda s: BriefAndPlan(s, None))  # type: ignore[arg-type]
+    first = ENV.run(a.plan, cid)
+    ranked = sorted(store.list_founders(cid), key=lambda f: f.pitch_rank or 99)
+    assert first.founder_ids == [f.id for f in ranked]
+    assert first.ok == [cid]
+    again = ENV.run(a.plan, cid)
+    assert (again.skipped, again.founder_ids) == ([cid], first.founder_ids)
+
+
+def test_verify_pending_is_non_retryable(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    cid = _company_with_founders(store, 2, stage=Stage.RESEARCH)
+    with pytest.raises(ApplicationError) as info:
+        ENV.run(acts(cfg, env, store).verify, cid)
+    assert (info.value.type, info.value.non_retryable) == ("StagePending", True)
+    ok = _company_with_founders(store, 1)
+    assert len(ENV.run(acts(cfg, env, store).verify, ok).skipped) == 1
+
+
+def test_auth_error_maps_to_non_retryable(cfg: AppConfig, env: EnvSettings) -> None:
+    a = acts(cfg, env, InMemoryStore(), research=lambda s: FakeStage(AuthError("401")))
+    with pytest.raises(ApplicationError) as info:
+        ENV.run(a.research, "recC")
+    assert (info.value.type, info.value.non_retryable) == ("AuthError", True)
+
+
+def test_failed_company_stage_is_retryable(cfg: AppConfig, env: EnvSettings) -> None:
+    fake = FakeStage(StageResult(ok=False, error="tavily down for ada@example.com"))
+    with pytest.raises(ApplicationError) as info:
+        ENV.run(acts(cfg, env, InMemoryStore(), research=lambda s: fake).research, "recC")
+    assert (info.value.type, info.value.non_retryable) == ("StageFailed", False)
+    assert "@" not in info.value.message
+
+
+def test_founder_stage_partial_and_total_failure(cfg: AppConfig, env: EnvSettings) -> None:
+    partial = FakeStage(StageResult(ok=True), {
+        "f1": StageResult(ok=True), "f2": StageResult(ok=False, error="VendorError: x"),
+        "f3": StageResult(ok=True, data={"skipped": True}),
+    })  # fmt: skip
+    out = ENV.run(acts(cfg, env, InMemoryStore(), drafter=lambda s: partial).draft, "recC")
+    assert (out.ok, out.skipped, list(out.failed)) == (["f1"], ["f3"], ["f2"])
+    assert partial.calls == [["recC"]]
+    dead = FakeStage(StageResult(ok=True), {"f1": StageResult(ok=False, error="AuthError: 401")})
+    with pytest.raises(ApplicationError) as info:
+        ENV.run(acts(cfg, env, InMemoryStore(), gate=lambda s: dead).gate, "recC")
+    assert (info.value.type, info.value.non_retryable) == ("AuthError", True)
+
+
+def test_send_email_only_that_founder(sendable_config: AppConfig, env: EnvSettings) -> None:
+    gcfg = sendable_config.guardrails
+    store, (d1, d2) = setup(gcfg, n_founders=2, same_company=False)
+    f2 = store.get_draft(d2).founder_id
+    mailer = FakeMailer()
+    a = acts(sendable_config, env, store, sender=lambda s: sender(store, gcfg, mailer))
+    out = ENV.run(a.send_email, SendInput("recC", f2))
+    assert out.sent == [d2]
+    assert store.get_draft(d1).sent_at is None
+    assert len(mailer.sent) == 1
+
+
+def test_send_email_unapproved_is_blocked(sendable_config: AppConfig, env: EnvSettings) -> None:
+    gcfg = sendable_config.guardrails
+    store, (did,) = setup(gcfg)
+    d = store.get_draft(did)
+    d.approved = False
+    store.update_draft(d)
+    # an unapproved draft is not even queued: nothing sent, nothing claimed
+    a = acts(sendable_config, env, store, sender=lambda s: sender(store, gcfg))
+    out = ENV.run(a.send_email, SendInput("recC", d.founder_id))
+    assert out.sent == []
+    assert store.get_draft(did).send_attempt_at is None
+
+
+def test_send_email_mailer_failure_stops(sendable_config: AppConfig, env: EnvSettings) -> None:
+    gcfg = sendable_config.guardrails
+    store, (did,) = setup(gcfg)
+    fid = store.get_draft(did).founder_id
+    a = acts(sendable_config, env, store,
+             sender=lambda s: sender(store, gcfg, FakeMailer(fail=True)))  # fmt: skip
+    with pytest.raises(ApplicationError) as info:
+        ENV.run(a.send_email, SendInput("recC", fid))
+    assert (info.value.type, info.value.non_retryable) == ("SendStopped", True)
+    assert store.get_draft(did).send_attempt_at is not None  # claim stays: unresolved
+    retry = acts(sendable_config, env, store, sender=lambda s: sender(store, gcfg))
+    again = ENV.run(retry.send_email, SendInput("recC", fid))
+    assert again.sent == []
+    assert again.unresolved == [did]
+    assert "send_attempt_unresolved" in again.blocked[did]
+
+
+def test_alert_posts_ids_only(cfg: AppConfig, env: EnvSettings) -> None:
+    n = FakeNotifier()
+    ENV.run(acts(cfg, env, InMemoryStore(), notifier=n).alert_operator,
+            AlertInput("reply", "recC", "recF", "reply interested"))  # fmt: skip
+    assert n.posts == ["[reply] company recC | founder recF | reply interested"]
+
+
+def test_social_step_is_a_stub() -> None:
+    assert ENV.run(SocialActivities().social_step, SocialInput("recC", "recF")) == (
+        "not_implemented"
+    )

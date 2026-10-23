@@ -33,10 +33,13 @@ Five tables, created by hand; field names are exact (snake_case). `id` = Airtabl
 - `data.retention_days` (default 90): founder personal data older than this is deleted; suppressions are exempt. Enforcement job comes later.
 
 ## Phase 2 workflows (Temporal)
-- `daily_batch` (Schedule, 19:00 Asia/Kolkata): picks N companies → starts `founder_sequence` per company.
-- `founder_sequence(company_id)`: activities intake … gate → wait signal `approve` → for each founder by pitch_rank: send email (queue `pipeline`), enqueue social (queue `social`) → timer 1 day → next founder; signal `reply` → stop/pause per class.
-- Queues: `pipeline` (Render worker), `social` (InstaBox, opt-in).
-- Activity defaults: start_to_close 120s, retry max 3, backoff 2.0, non-retryable: AuthError, GuardrailError, CheckpointError.
+Code: `src/outreach/workflows/` (deterministic; imports only stdlib, temporalio and `contract.py`), `src/outreach/workers/` (activities, client, schedule, worker). Ops: `docs/temporal.md`.
+- `daily_batch` (Schedule `daily-batch`, `sequence.schedule_time` 19:00 in `guardrails.timezone`, overlap skip; made by `outreach schedule apply`): activity `select_batch` picks up to `sequence.companies_per_day` companies at stage intake and returns the sequence settings → starts child `founder_sequence` per company, id `founder-sequence-<company_id>`, REJECT_DUPLICATE (a second start for the same company is refused, counted `already_started`) + ABANDON (children outlive the batch).
+- `founder_sequence(company_id)`: activities research → email_find → verify → brief → plan → draft → gate on queue `pipeline` (email_find runs the waterfall, which finds and verifies in one pass; verify is a read-only check that every founder reached stage verify; plan returns founder ids in pitch order) → alert `approval_needed` → wait signal `approve` (in addition to `drafts.approved`, never instead) → for each founder in pitch order: hold while paused → `send_email` (Sender.run for that founder: every send guardrail still decides) → `social_step` on queue `social` only when `SOCIAL_ENABLED` (stub until T20) → wait `sequence.founder_gap_days` (ends early on stop). A transient block (`company_already_emailed_today`, `domain_cap`) retries the same founder after the gap, at most 3 times. A send store/mailer error fails the run with an alert (never a retry loop).
+- Signal `reply(class)`: classes in `stop_contact_on_reply` (not_interested, unsubscribe) → stop all; `pause_on_reply` (not_now) → pause `sequence.not_now_pause_days` (30); interested, referral → stop + alert; other classes ignored. Query `state` returns status, stage, founders, sends, blocks, pause and stop reason (ids only).
+- Config-driven values (social flag, reply classes, gap and pause days) come from an activity or the workflow input, so they are in history; the workflow never reads env or files.
+- Queues: `pipeline` (Render worker: `outreach worker --queue pipeline`), `social` (InstaBox, opt-in).
+- Activity defaults: start_to_close 120s, retry max 3, backoff 2.0, non-retryable: AuthError, GuardrailError, CheckpointError. Our exceptions map to ApplicationError with type = class name (`workers/errors.py`); idempotency key `record_id:stage` stays the source of truth inside activities.
 
 ## Web (P2, FastAPI on Render)
 `POST /webhooks/agentmail|contextdev|slack` → verify secret → Temporal signal. `GET /dashboard` → today's drafts.

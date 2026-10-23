@@ -10,6 +10,7 @@ dependencies = [
     "pydantic==2.14.1",
     "pydantic-settings==2.16.1",
     "pyyaml==6.0.3",
+    "temporalio==1.34.0",
     "typer==0.27.3",
     "tzdata==2026.5",
 ]
@@ -29,6 +30,7 @@ dev = [
     "mypy==2.4.0",
     "pre-commit==4.7.0",
     "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
     "ruff==0.17.1",
     "types-pyyaml==6.0.12.20260906",
 ]
@@ -61,4 +63,8 @@ warn_required_dynamic_aliases = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers -ra"
-markers = ["live: hits a real vendor API; needs env keys"]
+markers = [
+    "live: hits a real vendor API; needs env keys",
+    "temporal: needs the Temporal time-skipping test server (downloaded once, cached)",
+]
+asyncio_default_fixture_loop_scope = "function"

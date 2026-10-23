@@ -386,3 +386,57 @@ def test_write_review_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "Summary: (none)" in text
     assert "## -. Ada Example (founder)" in text
     assert "None" not in text
+
+
+# ---------- Phase 2: worker + schedule ----------
+
+
+def _no_temporal_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in EnvSettings.model_fields:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)  # no .env file
+
+
+def test_help_lists_temporal_commands() -> None:
+    result = runner.invoke(cli.app, ["--help"])
+    assert "worker" in result.output
+    assert "schedule" in result.output
+
+
+def test_worker_rejects_unknown_queue() -> None:
+    result = runner.invoke(cli.app, ["worker", "--queue", "bogus", *CFG])
+    assert result.exit_code == 2
+    assert "unknown queue" in result.output
+
+
+@pytest.mark.parametrize("cmd", [["worker", "--queue", "pipeline"], ["schedule", "apply"]])
+def test_temporal_commands_need_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cmd: list[str]
+) -> None:
+    _no_temporal_env(monkeypatch, tmp_path)
+    result = runner.invoke(cli.app, [*cmd, *CFG])
+    assert result.exit_code == 2
+    assert ("missing environment variables: TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, "
+            "TEMPORAL_API_KEY") in result.output  # fmt: skip
+
+
+def test_schedule_apply_prints_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _no_temporal_env(monkeypatch, tmp_path)
+    for k, v in {"TEMPORAL_ADDRESS": "ns.acct.tmprl.cloud:7233", "TEMPORAL_NAMESPACE": "ns.acct",
+                 "TEMPORAL_API_KEY": "tmprl-fake-key"}.items():  # fmt: skip
+        monkeypatch.setenv(k, v)
+
+    async def fake_client(_env: EnvSettings) -> object:
+        return object()
+
+    async def fake_apply(_client: object, _cfg: AppConfig) -> str:
+        return "created"
+
+    from outreach.workers import schedule
+
+    monkeypatch.setattr(cli, "get_temporal_client", fake_client)
+    monkeypatch.setattr(schedule, "apply_schedule", fake_apply)
+    result = runner.invoke(cli.app, ["schedule", "apply", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "schedule daily-batch created: 19:00 Asia/Kolkata" in result.output
+    assert "tmprl-fake-key" not in result.output

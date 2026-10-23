@@ -81,6 +81,30 @@ def test_repo_settings_have_gateway_routes() -> None:
     assert settings.ai_gateway.custom_cost is None
 
 
+def test_sequence_defaults_when_section_absent(config_dir: Path) -> None:
+    edit_yaml(config_dir / "settings.yaml", sequence=...)
+    seq = load_config(config_dir).settings.sequence
+    assert (seq.companies_per_day, seq.founder_gap_days) == (5, 1)
+    assert (seq.not_now_pause_days, seq.schedule_time) == (30, "19:00")
+    assert load_config(REPO_CONFIG).settings.sequence.schedule_time == "19:00"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("sequence.companies_per_day", 21),
+        ("sequence.companies_per_day", 0),
+        ("sequence.founder_gap_days", 0),
+        ("sequence.not_now_pause_days", 0),
+        ("sequence.schedule_time", "7pm"),
+    ],
+)
+def test_sequence_fails_fast(config_dir: Path, key: str, value: Any) -> None:
+    edit_yaml(config_dir / "settings.yaml", **{key: value})
+    with pytest.raises(ConfigError, match=r"settings\.yaml"):
+        load_config(config_dir)
+
+
 def test_gateway_section_required(config_dir: Path) -> None:
     edit_yaml(config_dir / "settings.yaml", **{"providers.llm": "ai_gateway", "ai_gateway": ...})
     with pytest.raises(ConfigError, match="ai_gateway"):

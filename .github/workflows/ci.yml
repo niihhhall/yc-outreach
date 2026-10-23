@@ -19,4 +19,11 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
+      # Temporal time-skipping test server (about 60 MB), downloaded once per lockfile
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/temporal-test-server
+          key: temporal-test-server-${{ runner.os }}-${{ hashFiles('uv.lock') }}
       - run: uv run pytest -m "not live"
+        env:
+          TEMPORAL_TESTS_REQUIRED: "1"   # CI fails instead of skipping the workflow tests
