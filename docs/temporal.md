@@ -29,9 +29,11 @@ Sequence settings live in `config/settings.yaml` under `sequence:` (`companies_p
 ## 4. Run the worker
 
 ```
-uv run outreach worker --queue pipeline   # workflows + pipeline activities (T16 deploys this on Render)
+uv run outreach worker --queue pipeline   # workflows + pipeline activities (on Render: docs/render.md)
 uv run outreach worker --queue social     # only on the InstaBox, only with SOCIAL_ENABLED=true (T20)
 ```
+
+Deploying the `pipeline` worker on Render (Blueprint, secrets, logs, rollback): [docs/render.md](render.md). The worker checks its env at start (missing names, exit 2), logs JSON to stdout, and on SIGTERM stops polling and gives running activities 120 s to finish.
 
 Run one `pipeline` worker: the send lock is a file in the worker's working directory. If another send holds it, the workflow waits 10 minutes and tries again (up to 6 times).
 

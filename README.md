@@ -167,9 +167,12 @@ Phase 2 turns the CLI into a durable daily process on [Temporal](https://tempora
 - **Reply signals** decide what happens next: unsubscribe or not interested stops everything, "not now" pauses 30 days, interested or a referral stops and alerts you.
 
 ```bash
-uv run outreach worker --queue pipeline   # needs TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, TEMPORAL_API_KEY
+uv run outreach worker --queue pipeline   # needs TEMPORAL_* plus the provider keys (fails fast, names only)
+uv run outreach worker --check            # env + Temporal connectivity smoke test, exit 0/1
 uv run outreach schedule apply            # create or update the daily schedule
 ```
+
+The pipeline worker runs on Render from the Blueprint `render.yaml`: see [docs/render.md](docs/render.md).
 
 | Status | Item |
 |---|---|
