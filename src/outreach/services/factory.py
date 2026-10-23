@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 
 from outreach.adapters.email import EmailFinder, Verifier
+from outreach.adapters.judge import Judge, ReplyClassifier
 from outreach.adapters.llm import LLM
 from outreach.adapters.lock import RunLock
 from outreach.adapters.mailer import DnsResolver, InboxReader, Mailer, Notifier
@@ -21,6 +24,7 @@ from outreach.services.budget import DailyBudget
 from outreach.services.exa import ExaSearch
 from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFinder
 from outreach.services.getprospect import GetProspectCsv
+from outreach.services.jev import JevClient, JevGate, JevReplyClassifier, UnavailableJudge
 from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
 from outreach.services.notify import GoogleDoh, SlackNotifier, StdoutNotifier
@@ -35,6 +39,8 @@ from outreach.services.verifiers import (
 )
 from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
+
+log = logging.getLogger(__name__)
 
 
 def build_store(cfg: AppConfig, env: EnvSettings) -> Store:
@@ -191,6 +197,53 @@ def build_notifier(env: EnvSettings) -> Notifier:
     if env.value("SLACK_BOT_TOKEN") and env.value("SLACK_APPROVAL_CHANNEL"):
         return SlackNotifier(env.value("SLACK_BOT_TOKEN"), env.value("SLACK_APPROVAL_CHANNEL"))
     return StdoutNotifier()
+
+
+def _jev_client(cfg: AppConfig, env: EnvSettings, client: httpx.Client | None) -> JevClient:
+    jev = cfg.settings.jev
+    return JevClient(env.value("TYPESAFE_API_KEY"), model=jev.model, timeout_s=jev.timeout_s,
+                     client=client)  # fmt: skip
+
+
+def build_judge(
+    cfg: AppConfig, env: EnvSettings, *, client: httpx.Client | None = None
+) -> Judge | None:
+    """None for `providers.gate: rules` (default). `jev` without TYPESAFE_API_KEY degrades
+    to UnavailableJudge: every rules pass becomes `unchecked`, never `pass`, never a crash."""
+    if cfg.settings.providers.gate != "jev":
+        return None
+    if env.value("TYPESAFE_API_KEY") is None:
+        log.warning("jev_key_missing", extra={"stage": "gate"})
+        return UnavailableJudge()
+    return JevGate(_jev_client(cfg, env, client))
+
+
+def build_reply_classifier(
+    cfg: AppConfig, env: EnvSettings, *, client: httpx.Client | None = None
+) -> ReplyClassifier | None:
+    """None for `providers.replies: rules` (default), and for `jev` without the key
+    (replies keep the keyword rules result)."""
+    if cfg.settings.providers.replies != "jev":
+        return None
+    if env.value("TYPESAFE_API_KEY") is None:
+        log.warning("jev_key_missing", extra={"stage": "triage"})
+        return None
+    return JevReplyClassifier(_jev_client(cfg, env, client))
+
+
+def jev_warnings(cfg: AppConfig, env: EnvSettings) -> list[str]:
+    """check-config: Jev selected without TYPESAFE_API_KEY (names only, never values)."""
+    if env.value("TYPESAFE_API_KEY") is not None:
+        return []
+    providers = cfg.settings.providers
+    out = []
+    if providers.gate == "jev":
+        out.append("providers.gate is jev but TYPESAFE_API_KEY is not set: drafts that pass "
+                   "the rules will be unchecked (human queue)")  # fmt: skip
+    if providers.replies == "jev":
+        out.append("providers.replies is jev but TYPESAFE_API_KEY is not set: replies use "
+                   "the keyword rules only")  # fmt: skip
+    return out
 
 
 def build_researcher(cfg: AppConfig, env: EnvSettings) -> Researcher:

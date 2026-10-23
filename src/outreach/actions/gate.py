@@ -1,8 +1,11 @@
-"""Stage gate (R8), P1 rules only (no Jev).
+"""Stage gate (R8): P1 rules, plus the opt-in P2 Jev check (providers.gate: jev).
 
 Per draft: check -> pass -> gate_result=pass.
 Fail -> rewrite ONCE with the failed checks listed (brain-writer) -> re-check ->
 pass, or gate_result=human with the reasons in `gate_notes`.
+With a judge: only a rules pass is asked to Jev (one call). Every question p >= threshold
+-> pass; a low p (`jev:<question>`), error, timeout or missing key (`jev_unavailable`)
+-> gate_result=unchecked (human queue). A rules failure is never overridden.
 Placeholder-only failures are not rewritten (the operator must fill settings.copy).
 The gate never approves anything: `approved` stays false until the operator sets it.
 """
@@ -16,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from outreach.actions.copy_select import resolve_copy
 from outreach.actions.runner import run_stage
+from outreach.adapters.judge import Judge
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.config import CopyConfig, PlaybookConfig
@@ -25,6 +29,7 @@ from outreach.domain.gate import (
     CAPS,
     SUBJECT_MAX_WORDS,
     check_draft,
+    decide_jev,
     describe,
 )
 from outreach.domain.models import Company, Draft, Founder, StageResult
@@ -35,6 +40,8 @@ from outreach.errors import LLMParseError, OutreachError
 log = logging.getLogger(__name__)
 
 NOT_REWRITABLE: Final = frozenset({"placeholder"})
+JEV_UNAVAILABLE: Final = "jev_unavailable"
+JEV_MIN_THRESHOLD: Final = 0.8  # same floor as settings.jev.gate_threshold
 
 SYSTEM: Final = """You fix one outreach message so it passes every check listed.
 Keep the meaning, the opening fact, the gift link, the trial line ("free 2 week trial, stop if
@@ -58,11 +65,18 @@ class Gate:
         llm: LLM | None,
         defaults: CopyConfig,
         playbook: PlaybookConfig | None = None,
+        *,
+        judge: Judge | None = None,
+        jev_threshold: float = 0.8,
     ) -> None:
+        """`judge` set (providers.gate: jev): drafts that pass the rules are also asked to
+        Jev; only every p >= `jev_threshold` passes, anything else is `unchecked`."""
         self._store = store
         self._llm = llm
         self._defaults = defaults
         self._playbook = playbook or PlaybookConfig()
+        self._judge = judge
+        self._jev_threshold = max(jev_threshold, JEV_MIN_THRESHOLD)  # never looser
 
     @property
     def store(self) -> Store:
@@ -111,6 +125,25 @@ class Gate:
         except LLMParseError:
             return None
 
+    def _judge_draft(
+        self, judge: Judge, d: Draft, company: Company, founder: Founder
+    ) -> tuple[str, ...]:
+        """One Jev call after the rules passed. Empty = pass. Any failure or a p below the
+        threshold -> reason codes (question ids or `jev_unavailable`), never draft text."""
+        copy = resolve_copy(founder, company, self._playbook, self._defaults)
+        try:
+            verdict = judge.judge_draft(
+                channel=d.channel.value, subject=d.subject, body=d.body,
+                facts=[f.text for f in company.facts],
+                copy_values=[v for v in (copy.offer, copy.proof, copy.gift_url) if v],
+            )  # fmt: skip
+        except Exception as exc:  # any doubt -> human queue, never pass
+            log.warning("jev_gate_unchecked", extra={"error": type(exc).__name__,
+                                                     "founder_id": founder.id})  # fmt: skip
+            return (JEV_UNAVAILABLE,)
+        failed = decide_jev(dict(verdict.probabilities), self._jev_threshold)
+        return tuple(f"jev:{q}" for q in failed)
+
     def gate_draft(
         self, d: Draft, company: Company, founder: Founder
     ) -> tuple[GateResult, tuple[str, ...], bool]:
@@ -124,7 +157,13 @@ class Gate:
                     d.subject = sanitize_dashes(fixed.subject.strip())
                 rewritten = True
                 reasons = self._check(d, company, founder)
-        d.gate_result = GateResult.PASS if not reasons else GateResult.HUMAN
+        if reasons:  # a rules failure is final: Jev is never asked and never overrides it
+            d.gate_result = GateResult.HUMAN
+        elif self._judge is not None:
+            reasons = self._judge_draft(self._judge, d, company, founder)
+            d.gate_result = GateResult.UNCHECKED if reasons else GateResult.PASS
+        else:
+            d.gate_result = GateResult.PASS
         d.gate_notes = ", ".join(reasons) if reasons else None
         d.approved = False  # the gate never approves
         self._store.update_draft(d)

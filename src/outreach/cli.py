@@ -73,8 +73,8 @@ def get_store(cfg: AppConfig, env: EnvSettings) -> Store:
 @app.command("check-config")
 def check_config(config_dir: ConfigDirOpt = None) -> None:
     """Validate config/*.yaml and print warnings."""
-    cfg, _ = _load(config_dir)
-    for w in cfg.warnings:
+    cfg, env = _load(config_dir)
+    for w in [*cfg.warnings, *factory.jev_warnings(cfg, env)]:
         print(f"warning: {w}")
     print("config ok")
 
@@ -99,7 +99,8 @@ def get_pipeline(cfg: AppConfig, env: EnvSettings) -> tuple[Pipeline, list[str]]
         warnings.append(f"brief/draft/gate off: {exc}")
     brief = BriefAndPlan(store, llm) if llm else None
     drafter = Drafter(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
-    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook, judge=factory.build_judge(cfg, env),
+                jev_threshold=cfg.settings.jev.gate_threshold) if llm else None  # fmt: skip
     intake = Intake(store, factory.build_directory(cfg), factory.build_page_reader(cfg), llm)
     return Pipeline(store, intake, research, emails, brief, drafter, gate), warnings
 
@@ -451,7 +452,9 @@ def get_gate(cfg: AppConfig, env: EnvSettings) -> Gate:
         llm = factory.build_llm(cfg, env)
     except ConfigError:
         llm = None
-    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook)
+    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook,
+                judge=factory.build_judge(cfg, env),
+                jev_threshold=cfg.settings.jev.gate_threshold)  # fmt: skip
 
 
 @app.command()
@@ -609,11 +612,18 @@ def send(
 
 
 def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracker:
-    """Seam for tests."""
+    """Seam for tests. sync-replies alerts interested, referral and human replies."""
     inbox = factory.build_inbox(env) if with_inbox else None
     sender = env.value("AGENTMAIL_INBOX") or ""
     return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender,
-                   state=factory.build_state_store())  # fmt: skip
+                   state=factory.build_state_store(),
+                   classifier=factory.build_reply_classifier(cfg, env) if with_inbox else None,
+                   min_confidence=cfg.settings.jev.reply_min_confidence,
+                   notifier=factory.build_notifier(env) if with_inbox else None,
+                   alert_classes=SYNC_ALERT_CLASSES)  # fmt: skip
+
+
+SYNC_ALERT_CLASSES = ("interested", "referral", "human")
 
 
 @app.command("sync-replies")

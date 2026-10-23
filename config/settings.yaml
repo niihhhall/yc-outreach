@@ -6,7 +6,8 @@ providers:
   mailer: agentmail
   store: airtable         # or: memory (dry run, nothing persisted)
   notifier: slack
-  gate: rules             # p2: jev
+  gate: rules             # p2: jev (rules run first and stay authoritative; docs/jev.md)
+  replies: rules          # p2: jev (keyword opt-outs always win; docs/jev.md)
   company_directory: yc_oss   # https://github.com/yc-oss/api (daily snapshot of public YC companies)
 yc_oss:
   cache_dir: data/yc-oss  # git-ignored
@@ -44,6 +45,11 @@ sequence:                 # P2 Temporal (docs/temporal.md); batch size ramps in 
   founder_gap_days: 1       # wait between founders of one company
   not_now_pause_days: 30    # reply "not_now" pauses the sequence this long
   schedule_time: "19:00"    # daily_batch Schedule, in guardrails.timezone (Asia/Kolkata)
+jev:                      # used only when providers.gate or providers.replies = jev (TYPESAFE_API_KEY)
+  gate_threshold: 0.8       # every draft-gate question must reach this p (min 0.8)
+  reply_min_confidence: 0.6 # Jev reply class below this confidence -> human (min 0.6)
+  timeout_s: 10             # one call; error or timeout -> unchecked / rules result
+  model: jev-latest
 copy:
   sender_name: "Nihal Mishra"
   # Global fallbacks only. Prefer config/playbook.yaml (per role) and Airtable overrides.

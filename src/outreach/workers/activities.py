@@ -228,7 +228,9 @@ class PipelineActivities:
             llm = factory.build_llm(cfg, self._env)
         except ConfigError:
             llm = None
-        return Gate(store, llm, cfg.settings.copy_, cfg.playbook)
+        return Gate(store, llm, cfg.settings.copy_, cfg.playbook,
+                    judge=factory.build_judge(cfg, self._env),
+                    jev_threshold=cfg.settings.jev.gate_threshold)  # fmt: skip
 
     def _build_sender(self, store: Store) -> Sender:
         """A real send always needs the verifier (ConfigError when its key is missing)."""

@@ -61,7 +61,8 @@ class ProvidersConfig(_Strict):
     mailer: NonEmpty
     store: Literal["airtable", "memory"]
     notifier: NonEmpty
-    gate: NonEmpty
+    gate: Literal["rules", "jev"]
+    replies: Literal["rules", "jev"] = "rules"  # reply triage: keyword rules, or rules + Jev
     company_directory: Literal["yc_oss"] = "yc_oss"
 
 
@@ -131,6 +132,16 @@ class SequenceConfig(_Strict):
     schedule_time: HHMM = "19:00"  # daily_batch start, in guardrails.timezone
 
 
+class JevConfig(_Strict):
+    """Jev (TypeSafe) gate + reply triage (P2, docs/jev.md). The bounds are safety floors:
+    YAML may tighten them, never loosen them."""
+
+    gate_threshold: float = Field(default=0.8, ge=0.8, le=1.0)  # every Noul p must reach it
+    reply_min_confidence: float = Field(default=0.6, ge=0.6, le=1.0)  # below -> `human`
+    timeout_s: float = Field(default=10.0, gt=0, le=60)
+    model: NonEmpty = "jev-latest"
+
+
 class SettingsConfig(_Strict):
     providers: ProvidersConfig
     models: dict[ModelRole, NonEmpty]
@@ -141,6 +152,7 @@ class SettingsConfig(_Strict):
     yc_oss: YcOssConfig = Field(default_factory=YcOssConfig)
     ai_gateway: AIGatewayConfig | None = None
     sequence: SequenceConfig = Field(default_factory=SequenceConfig)
+    jev: JevConfig = Field(default_factory=JevConfig)
 
     @field_validator("models")
     @classmethod
