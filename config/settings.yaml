@@ -39,6 +39,11 @@ limits:                   # free-tier budgets per day
   hunter_credits: 5         # free plan 50/month
   getprospect_credits: 10   # charged only for a valid find
   guess_checks: 30          # MillionVerifier calls for catch-all probes + pattern guesses
+sequence:                 # P2 Temporal (docs/temporal.md); batch size ramps in T21
+  companies_per_day: 5      # daily_batch starts at most this many founder_sequence runs (max 20)
+  founder_gap_days: 1       # wait between founders of one company
+  not_now_pause_days: 30    # reply "not_now" pauses the sequence this long
+  schedule_time: "19:00"    # daily_batch Schedule, in guardrails.timezone (Asia/Kolkata)
 copy:
   sender_name: "Nihal Mishra"
   # Global fallbacks only. Prefer config/playbook.yaml (per role) and Airtable overrides.

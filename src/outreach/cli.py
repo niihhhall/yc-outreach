@@ -676,6 +676,81 @@ def notify(config_dir: ConfigDirOpt = None) -> None:
         _fail(f"notify failed: {type(exc).__name__}: {exc}", 1)
 
 
+# ---------- Phase 2: Temporal (docs/temporal.md) ----------
+
+schedule_app = typer.Typer(no_args_is_help=True, help="Temporal Schedules (Phase 2).")
+app.add_typer(schedule_app, name="schedule")
+
+
+async def get_temporal_client(env: EnvSettings) -> Any:
+    """Seam for tests. Temporal Cloud: API key + TLS from TEMPORAL_* env (ConfigError if
+    missing). Imported lazily so Phase 1 commands never load the Temporal SDK."""
+    from outreach.workers.client import TemporalSettings, connect
+
+    return await connect(TemporalSettings.from_env(env))
+
+
+def _require_temporal_env(env: EnvSettings) -> None:
+    from outreach.workers.client import TEMPORAL_ENV
+
+    try:
+        env.require(*TEMPORAL_ENV)
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+
+
+@app.command()
+def worker(
+    queue: Annotated[
+        str, typer.Option("--queue", help="Task queue to poll: pipeline or social.")
+    ] = "pipeline",
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Run a Temporal worker until stopped (T16 deploys it on Render)."""
+    import asyncio
+
+    from outreach.workers.worker import QUEUES, run_worker
+
+    if queue not in QUEUES:
+        _fail(f"unknown queue {queue!r}: use one of {', '.join(QUEUES)}", 2)
+    cfg, env = _load(config_dir)
+    _require_temporal_env(env)
+
+    async def main() -> None:
+        await run_worker(await get_temporal_client(env), queue, cfg, env)
+
+    try:
+        asyncio.run(main())
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+    except KeyboardInterrupt:
+        print("worker stopped")
+
+
+@schedule_app.command("apply")
+def schedule_apply(config_dir: ConfigDirOpt = None) -> None:
+    """Create or update the daily_batch Schedule (sequence.schedule_time, guardrails tz)."""
+    import asyncio
+
+    from outreach.workers.schedule import apply_schedule
+    from outreach.workflows.contract import SCHEDULE_ID
+
+    cfg, env = _load(config_dir)
+    _require_temporal_env(env)
+
+    async def main() -> str:
+        return await apply_schedule(await get_temporal_client(env), cfg)
+
+    try:
+        result = asyncio.run(main())
+    except ConfigError as exc:
+        _fail(f"config error: {exc}", 2)
+    except Exception as exc:  # connection / RPC failures (type only: never the key)
+        _fail(f"schedule apply failed: {type(exc).__name__}", 1)
+    print(f"schedule {SCHEDULE_ID} {result}: {cfg.settings.sequence.schedule_time} "
+          f"{cfg.guardrails.timezone}")  # fmt: skip
+
+
 @app.command()
 def suppress(
     reason: Annotated[SuppressionReason, typer.Option("--reason", help="Why contact stops.")],

@@ -122,6 +122,15 @@ class AIGatewayConfig(_Strict):
         return value
 
 
+class SequenceConfig(_Strict):
+    """Phase 2 Temporal sequence (daily_batch + founder_sequence). Ramp in T21."""
+
+    companies_per_day: int = Field(default=5, ge=1, le=20)
+    founder_gap_days: int = Field(default=1, ge=1, le=7)
+    not_now_pause_days: int = Field(default=30, ge=1, le=365)
+    schedule_time: HHMM = "19:00"  # daily_batch start, in guardrails.timezone
+
+
 class SettingsConfig(_Strict):
     providers: ProvidersConfig
     models: dict[ModelRole, NonEmpty]
@@ -131,6 +140,7 @@ class SettingsConfig(_Strict):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     yc_oss: YcOssConfig = Field(default_factory=YcOssConfig)
     ai_gateway: AIGatewayConfig | None = None
+    sequence: SequenceConfig = Field(default_factory=SequenceConfig)
 
     @field_validator("models")
     @classmethod

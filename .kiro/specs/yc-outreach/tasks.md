@@ -17,7 +17,7 @@
 
 ## Phase 2: production (20/day)
 - [x] 14 AI Gateway routes + budget; switch LLM base URL
-- [ ] 15 Temporal: namespace, `founder_sequence`, `daily_batch`, Schedule · R11 R13 · skill: temporal-developer
+- [x] 15 Temporal: namespace, `founder_sequence`, `daily_batch`, Schedule · R11 R13 · skill: temporal-developer
 - [ ] 16 Render worker (`pipeline` queue) wrapping actions as activities · skill: temporal-developer
 - [ ] 17 FastAPI webhooks + dashboard; secrets verified · R14
 - [ ] 18 Jev gate + reply triage · R8 R11 · skills: draft-gate, reply-triage

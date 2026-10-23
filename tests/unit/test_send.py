@@ -278,6 +278,37 @@ def test_bad_sender_address_reported(gcfg: GuardrailsConfig) -> None:
     assert mailer.sent == []
 
 
+# ---------- founder filter (Phase 2: one founder per activity call) ----------
+
+
+def test_founder_filter_sends_only_that_founder(gcfg: GuardrailsConfig) -> None:
+    store, (d1, d2) = setup(gcfg, n_founders=2, same_company=False)
+    f2 = store.get_draft(d2).founder_id
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run(founder_ids=[f2])
+    assert report.sent == [d2]
+    assert d1 not in report.blocked
+    assert store.get_draft(d1).sent_at is None
+    assert [m["to"] for m in mailer.sent] == ["ada1@example.com"]
+
+
+def test_founder_filter_still_counts_every_row(gcfg: GuardrailsConfig) -> None:
+    store, (d1, d2) = setup(gcfg, n_founders=2)  # same company
+    assert sender(store, gcfg).run(founder_ids=[store.get_draft(d1).founder_id]).sent == [d1]
+    f2 = store.get_draft(d2).founder_id
+    report = sender(store, gcfg).run(founder_ids=[f2])
+    assert report.sent == []
+    assert "company_already_emailed_today" in report.blocked[d2]
+
+
+def test_founder_filter_empty_sends_nothing(gcfg: GuardrailsConfig) -> None:
+    store, (did,) = setup(gcfg)
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run(founder_ids=[])
+    assert (report.sent, report.blocked, mailer.sent) == ([], {}, [])
+    assert store.get_draft(did).sent_at is None
+
+
 def test_mailer_error_stops_the_run(gcfg: GuardrailsConfig) -> None:
     store, (first, _) = setup(gcfg, n_founders=2, same_company=False)
     report = sender(store, gcfg, FakeMailer(fail=True)).run()
