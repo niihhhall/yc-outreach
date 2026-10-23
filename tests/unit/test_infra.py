@@ -349,6 +349,9 @@ def test_run_lock_failed_write_leaves_no_stale_lock(
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(lockfile.os, "write", bad_write)
-    with pytest.raises(OSError), lockfile.FileRunLock(tmp_path).hold("send"):
+    with (
+        pytest.raises(OSError, match=r"short write|No space left"),
+        lockfile.FileRunLock(tmp_path).hold("send"),
+    ):
         pass
     assert not (tmp_path / "send.lock").exists()
