@@ -132,8 +132,9 @@ def run(
         print(f"warning: {w}")
     i = result.intake
     print(f"intake:   {len(i.created)} new, {len(i.duplicates)} duplicate, "
-          f"{len(i.invalid) + len(i.not_found)} skipped, {len(i.errors)} errors")  # fmt: skip
-    for item in i.duplicates + i.invalid + i.not_found + i.errors:
+          f"{len(i.invalid) + len(i.not_found) + len(i.unresolved)} skipped, "
+          f"{len(i.errors)} errors")  # fmt: skip
+    for item in i.duplicates + i.invalid + i.not_found + i.unresolved + i.errors:
         print(f"          {item}")
     for stage, c in result.stages.items():
         label = f"{stage}:"

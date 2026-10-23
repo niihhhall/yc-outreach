@@ -34,7 +34,7 @@ class FileStateStore:
             return path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise StateError(f"could not read {path}: {type(exc).__name__}") from exc
 
     def put(self, key: str, value: str) -> None:

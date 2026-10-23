@@ -58,6 +58,21 @@ def test_run_command_uses_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert missing.exit_code == 2
 
 
+def test_run_summary_counts_and_lists_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.intake import IntakeReport
+    from outreach.actions.pipeline import RunReport
+
+    class FakePipeline:
+        def run(self, _lines: list[str], *, pasted: bool, draft: bool) -> RunReport:
+            return RunReport(intake=IntakeReport(invalid=["bad-line"], unresolved=["Acme Co"]))
+
+    monkeypatch.setattr(cli, "get_pipeline", lambda _c, _e: (FakePipeline(), []))
+    result = runner.invoke(cli.app, ["run", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "0 new, 0 duplicate, 2 skipped, 0 errors" in result.output
+    assert "          Acme Co" in result.output
+
+
 def test_memory_store_pipeline_shares_one_store(
     monkeypatch: pytest.MonkeyPatch, config_dir: Path
 ) -> None:

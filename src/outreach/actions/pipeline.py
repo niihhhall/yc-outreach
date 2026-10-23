@@ -13,7 +13,6 @@ Nothing is ever sent: sending stays `outreach send --approved`.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -26,8 +25,6 @@ from outreach.actions.research import Research
 from outreach.adapters.store import Store
 from outreach.domain.enums import Stage
 from outreach.domain.models import StageResult
-
-log = logging.getLogger(__name__)
 
 
 def _count(results: Iterable[StageResult]) -> dict[str, int]:

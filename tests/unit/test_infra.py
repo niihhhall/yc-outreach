@@ -296,3 +296,33 @@ def test_domain_imports_only_stdlib_pydantic_domain() -> None:
                 or name == "__future__"
             )
             assert ok, (path, name)
+
+
+def test_file_state_store_corrupt_utf8_raises_state_error(tmp_path: Path) -> None:
+    from outreach.errors import StateError
+    from outreach.services.statefile import FileStateStore
+
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "inbox_cursor.json").write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(StateError, match="UnicodeDecodeError"):
+        FileStateStore(tmp_path / "state").get("inbox_cursor")
+
+
+def test_run_lock_does_not_remove_a_newer_runs_lock(tmp_path: Path) -> None:
+    # Operator deletes a stale lock while run A is still alive; run B takes the lock.
+    # When A exits it must leave B's lock in place, or a third run could start.
+    from outreach.errors import LockHeldError
+    from outreach.services.lockfile import FileRunLock
+
+    lock = FileRunLock(tmp_path)
+    path = tmp_path / "send.lock"
+    with lock.hold("send"):
+        path.unlink()
+        path.write_text("pid=999 started=x token=run-b\n", encoding="utf-8")
+    assert path.read_text(encoding="utf-8") == "pid=999 started=x token=run-b\n"
+    with pytest.raises(LockHeldError), lock.hold("send"):
+        pass
+    path.unlink()
+    with lock.hold("send"):
+        assert path.exists()
+    assert not path.exists()  # own lock still removed on exit

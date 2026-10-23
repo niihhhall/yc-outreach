@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -41,12 +42,20 @@ class FileRunLock:
                 f"run lock {path} is held ({held_by}); if no run is active, check the "
                 "AgentMail sent folder for unresolved drafts, then delete the file"
             ) from None
+        # The token proves ownership: if the operator deleted a stale lock and a newer run
+        # took it, this run must not remove the newer run's file on exit.
+        token = f"token={secrets.token_hex(16)}"
         try:
             try:
                 started = datetime.now(UTC).isoformat()
-                os.write(fd, f"pid={os.getpid()} started={started}\n".encode())
+                os.write(fd, f"pid={os.getpid()} started={started} {token}\n".encode())
             finally:
                 os.close(fd)
             yield
         finally:
-            path.unlink(missing_ok=True)
+            try:
+                owned = token in path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                owned = False
+            if owned:
+                path.unlink(missing_ok=True)
