@@ -25,7 +25,7 @@ Generated from GitHub Actions + Pull Request APIs.
 
 ## Builds (GitHub Actions)
 
-169 total workflow runs across two workflows.
+169 total workflow runs across two workflows. The counts below cover only the latest 100 runs at snapshot time (one API page); use the paginated command at the end for all runs.
 
 ### `ci` (test / lint / gitleaks)
 - ✅ success: **21**
@@ -71,7 +71,7 @@ gh api "repos/niihhhall/yc-outreach/pulls?state=all&per_page=30" \
   --jq '.[] | "#\(.number) [\(.state)] \(.title)"'
 
 # Builds
-gh api "repos/niihhhall/yc-outreach/actions/runs?per_page=100" \
+gh api --paginate "repos/niihhhall/yc-outreach/actions/runs?per_page=100" \
   --jq '.workflow_runs[] | "\(.created_at) \(.name) \(.conclusion) \(.html_url)"'
 
 # Reviews on a PR
