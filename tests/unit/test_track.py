@@ -34,6 +34,12 @@ SENT_AT = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
         ("Please unsubscribe me", "unsubscribe"),
         ("Not interested, and please remove me", "unsubscribe"),  # opt-out wins
         ("Thanks but not interested", "not_interested"),
+        ("I'm not really interested", "not_interested"),  # soft declines never read as interest
+        ("We are not at all interested", "not_interested"),
+        ("Honestly we're no longer interested", "not_interested"),
+        ("I don't think we're interested right now", "not_interested"),
+        ("We have no interest in this", "not_interested"),
+        ("Very interested, send times", "interested"),
         ("I am out of the office until Monday", "auto_reply"),
         ("Not right now, maybe next quarter", "not_now"),
         ("Sounds good, Thursday works for me", "interested"),
