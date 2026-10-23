@@ -135,6 +135,9 @@ class Drafter:
         self._defaults = defaults
         self._playbook = playbook
         self._now = now
+        # Recent sent drafts, read once per `run` (drafting never sends, so the set does not
+        # change during a run). None outside `run`: draft_founder then reads it itself.
+        self._recent_sent: list[Draft] | None = None
 
     def _emailed_this_week(self, founders: list[Founder]) -> set[str]:
         """Ids of `founders` actually emailed in the last 7 days: one store read for the set."""
@@ -142,8 +145,10 @@ class Drafter:
         if not ids:
             return set()
         since = self._now() - CONTACT_WINDOW
-        # sent_since is exclusive; widen by a second and keep the inclusive check here
-        recent = self._store.list_drafts(sent=True, sent_since=since - timedelta(seconds=1))
+        recent = self._recent_sent
+        if recent is None:
+            # sent_since is exclusive; widen by a second and keep the inclusive check here
+            recent = self._store.list_drafts(sent=True, sent_since=since - timedelta(seconds=1))
         return {
             d.founder_id for d in recent
             if d.founder_id in ids and d.channel is Channel.EMAIL
@@ -235,16 +240,23 @@ class Drafter:
     def run(self, company_ids: list[str]) -> dict[str, StageResult]:
         """Draft every founder of the given companies, in pitch order."""
         results: dict[str, StageResult] = {}
-        for cid in company_ids:
-            founders = sorted(self._store.list_founders(cid), key=lambda f: f.pitch_rank or 99)
-            for founder in founders:
-                if founder.id is None:
-                    continue
-                try:
-                    results[founder.id] = self.draft_founder(founder.id)
-                except OutreachError as exc:
-                    log.error("draft_failed", extra={"error": type(exc).__name__})
-                    results[founder.id] = StageResult(
-                        ok=False, error=f"{type(exc).__name__}: {exc}"
-                    )
+        since = self._now() - CONTACT_WINDOW
+        self._recent_sent = self._store.list_drafts(
+            sent=True, sent_since=since - timedelta(seconds=1)
+        )
+        try:
+            for cid in company_ids:
+                founders = sorted(self._store.list_founders(cid), key=lambda f: f.pitch_rank or 99)
+                for founder in founders:
+                    if founder.id is None:
+                        continue
+                    try:
+                        results[founder.id] = self.draft_founder(founder.id)
+                    except OutreachError as exc:
+                        log.error("draft_failed", extra={"error": type(exc).__name__})
+                        results[founder.id] = StageResult(
+                            ok=False, error=f"{type(exc).__name__}: {exc}"
+                        )
+        finally:
+            self._recent_sent = None
         return results

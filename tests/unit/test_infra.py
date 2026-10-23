@@ -355,3 +355,29 @@ def test_run_lock_failed_write_leaves_no_stale_lock(
     ):
         pass
     assert not (tmp_path / "send.lock").exists()
+
+
+def test_file_state_store_closes_fd_when_fdopen_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from outreach.errors import StateError
+    from outreach.services import statefile
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def bad_fdopen(*_a: Any, **_k: Any) -> Any:
+        raise OSError(24, "Too many open files")
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(statefile.os, "fdopen", bad_fdopen)
+    monkeypatch.setattr(statefile.os, "close", track_close)
+    with pytest.raises(StateError, match="OSError"):
+        statefile.FileStateStore(tmp_path / "state").put("inbox_cursor", "{}")
+    assert len(closed) == 1  # the mkstemp descriptor is not leaked
+    assert list((tmp_path / "state").iterdir()) == []  # temp file removed too

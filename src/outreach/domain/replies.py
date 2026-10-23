@@ -20,10 +20,12 @@ _RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("unsubscribe", re.compile(r"\bunsubscribe\b|\bremove me\b|\btake me off\b|\bstop email|"
                                r"\bdo not (?:email|contact)\b|\bdon'?t (?:email|contact)\b", re.I)),
     # A negation up to 3 words before "interested" is a decline ("not really interested",
-    # "don't think we're interested"). Erring toward a stop is the safe side.
+    # "don't think we're interested"). Affirmative turns are excluded so a yes never stops
+    # contact: "not only/just interested", and "but" between them ("not sure but interested").
     ("not_interested", re.compile(r"\b(?:not|no longer|never|isn'?t|aren'?t|wasn'?t|"
-                                  r"don'?t|doesn'?t|wouldn'?t|won'?t)(?:\s+[\w']+){0,3}\s+"
-                                  r"interested\b|\bno interest\b|\bno thanks\b|\bno thank you\b|"
+                                  r"don'?t|doesn'?t|wouldn'?t|won'?t)(?!\s+(?:only|just)\b)"
+                                  r"(?:\s+(?!but\b)[\w']+){0,3}\s+interested\b|"
+                                  r"\bno interest\b|\bno thanks\b|\bno thank you\b|"
                                   r"\bnot a fit\b|\bnot for us\b|\bpass on this\b", re.I)),
     ("auto_reply", re.compile(r"out of (?:the )?office|\bOOO\b|auto(?:matic)?[- ]?reply|"
                               r"on (?:vacation|leave|holiday)|limited access to email", re.I)),

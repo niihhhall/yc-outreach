@@ -45,7 +45,12 @@ class FileStateStore:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{key}.", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)  # fdopen failed, so nothing owns the descriptor yet
+                raise
+            with fh:
                 fh.write(value)
             os.replace(tmp, path)
             tmp = None

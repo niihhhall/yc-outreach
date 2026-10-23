@@ -537,7 +537,7 @@ def company_status(store: Store) -> list[dict[str, Any]]:
 
 @app.command()
 def status(config_dir: ConfigDirOpt = None) -> None:
-    """Show pipeline status per company (no names or emails printed)."""
+    """Show pipeline status per company (no founder names or emails printed)."""
     cfg, env = _load(config_dir)
     try:
         rows = company_status(get_store(cfg, env))

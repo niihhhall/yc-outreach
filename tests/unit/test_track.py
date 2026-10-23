@@ -40,6 +40,10 @@ SENT_AT = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
         ("I don't think we're interested right now", "not_interested"),
         ("We have no interest in this", "not_interested"),
         ("Very interested, send times", "interested"),
+        # affirmative turns must never become a permanent stop
+        ("I'm not only interested but ready to book a call", "interested"),
+        ("We are not just interested, we want a trial", "interested"),
+        ("Not sure but interested, tell me more", "interested"),
         ("I am out of the office until Monday", "auto_reply"),
         ("Not right now, maybe next quarter", "not_now"),
         ("Sounds good, Thursday works for me", "interested"),

@@ -176,6 +176,8 @@ class CountingDraftsStore(InMemoryStore):
 
     def list_drafts(self, **kw: Any) -> Any:
         self.list_drafts_calls += 1
+        if kw.get("sent") is True:
+            self.sent_reads = getattr(self, "sent_reads", 0) + 1
         return super().list_drafts(**kw)
 
 
@@ -205,6 +207,15 @@ def test_draft_reads_drafts_once_not_per_teammate() -> None:
     assert "Earlier contacts at this company: Ada, Bo, Cy" in prompt
     assert len(store.list_drafts(founder_id=ids[4])) == 4  # every channel drafted once
     assert store.list_drafts_calls <= 3  # 1 teammates' sends + 1 own drafts (+ the check)
+
+    # run() reads the recent-sent set once for the whole run, not once per founder
+    for fid in ids[3:]:
+        store.update_founder(store.get_founder(fid).model_copy(update={"stage": Stage.VERIFY}))
+    store.sent_reads = 0
+    results = d.run([company.id])
+    assert len(results) == 5
+    assert store.sent_reads == 1
+    assert d._recent_sent is None  # cache cleared after the run
 
 
 def test_redraft_updates_in_place_and_skips_by_default() -> None:

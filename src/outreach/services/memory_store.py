@@ -184,7 +184,8 @@ class InMemoryStore:
     def paste_company(self, raw_yc_url: str, *, name: str | None = None) -> str:
         """Test/dry-run helper: simulate a row with only yc_url (and maybe name) filled in."""
         rid = new_record_id()
-        self._pasted[rid] = (raw_yc_url, name)
+        with self._lock:
+            self._pasted[rid] = (raw_yc_url, name)
         return rid
 
     def list_pasted_companies(self) -> list[tuple[str, str]]:
