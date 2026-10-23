@@ -1,7 +1,0 @@
-# Test companies: YC Winter 2027 + Summer 2027 (public company URLs only).
-https://www.ycombinator.com/companies/godpack
-https://www.ycombinator.com/companies/plyxl
-https://www.ycombinator.com/companies/memorable
-https://www.ycombinator.com/companies/lucebox
-https://www.ycombinator.com/companies/linklane
-https://www.ycombinator.com/companies/rote
