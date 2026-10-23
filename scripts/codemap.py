@@ -89,9 +89,26 @@ def repo_files(root: Path) -> list[str]:
             check=True,
         ).stdout
         files = [f for f in out.splitlines() if (root / f).is_file()]
-    except (OSError, subprocess.CalledProcessError):
-        files = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()]
+    except (OSError, subprocess.CalledProcessError) as exc:
+        # No git means no ignore rules; scanning anyway would list ignored files.
+        raise SystemExit(
+            "codemap: cannot list files with git; refusing to scan ignored files"
+        ) from exc
     return sorted(set(files))
+
+
+def read_required(root: Path, rel: Path) -> str:
+    """Read a fixed input file, exiting with a clear message when it moved or was renamed."""
+    path = root / rel
+    if not path.is_file():
+        raise SystemExit(f"codemap: required file missing: {rel.as_posix()}")
+    return path.read_text(encoding="utf-8")
+
+
+def stem_owner(modules: list[str], stem: str) -> str | None:
+    """The one module with this file stem, or None when absent or ambiguous."""
+    owners = [m for m in modules if Path(m).stem == stem and stem != "__init__"]
+    return owners[0] if len(owners) == 1 else None
 
 
 def _under(files: Iterable[str], folder: Path, suffix: str) -> list[str]:
@@ -151,7 +168,6 @@ def module_section(root: Path, files: list[str]) -> list[str]:
     modules = _under(files, PKG, ".py")
     known = {dotted(m): m for m in modules}
     tests_for: dict[str, set[str]] = {m: set() for m in modules}
-    stems = {Path(m).stem: m for m in modules if Path(m).stem != "__init__"}
     for test in _under(files, TESTS, ".py"):
         name = Path(test).name
         if not name.startswith("test_"):
@@ -159,7 +175,7 @@ def module_section(root: Path, files: list[str]) -> list[str]:
         tree = ast.parse((root / test).read_text(encoding="utf-8"))
         for mod in imported_modules(tree, set(known)):
             tests_for[known[mod]].add(name)
-        stem_match = stems.get(Path(test).stem.removeprefix("test_"))
+        stem_match = stem_owner(modules, Path(test).stem.removeprefix("test_"))
         if stem_match:
             tests_for[stem_match].add(name)
     lines = ["", "## Modules (src/outreach)", ""]
@@ -184,7 +200,7 @@ def _command_name(call: ast.Call, func: ast.FunctionDef) -> str:
 
 
 def cli_section(root: Path) -> list[str]:
-    tree = ast.parse((root / CLI).read_text(encoding="utf-8"))
+    tree = ast.parse(read_required(root, CLI))
     prefixes = {"app": ""}
     for node in ast.walk(tree):
         if (
@@ -216,7 +232,7 @@ def cli_section(root: Path) -> list[str]:
 
 
 def test_commands_section(root: Path) -> list[str]:
-    text = (root / CI).read_text(encoding="utf-8")
+    text = read_required(root, CI)
     markers = sorted(set(_PYTEST_RE.findall(text)))
     lines = [f'- `uv run pytest -m "{m}"`' for m in markers]
     return ["", f"## Test commands (CI: {CI.as_posix()})", "", *lines]
@@ -272,9 +288,14 @@ def build_map(root: Path = ROOT) -> str:
 def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="exit 1 if the map is stale")
-    parser.add_argument("--output", type=Path, default=None, help="map file path")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="map file path (relative paths are under the repo root)",
+    )
     args = parser.parse_args(argv)
-    out: Path = args.output if args.output is not None else root / OUTPUT
+    out: Path = root / OUTPUT if args.output is None else root / args.output
     text = build_map(root)
     if args.check:
         current = out.read_text(encoding="utf-8").replace("\r\n", "\n") if out.exists() else ""
