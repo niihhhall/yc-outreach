@@ -18,3 +18,7 @@ Rules
 8. Temporal (Phase 2): workflow code is deterministic; all I/O in activities; every activity has retry policy + timeout.
 
 Commands: `uv run pytest -m "not live"` · `uv run ruff check . && uv run mypy` · `uv run outreach run --input urls.txt`
+
+## Workflow plans
+
+Workflow plans: the plan step writes plan.md in the task's .agents/tasks/<id>/ folder listing files to change, files to read, tests to add and the order. Later steps read plan.md, codemap.md and only the listed files; they do not explore the repo again unless the plan is wrong (then update plan.md first).
