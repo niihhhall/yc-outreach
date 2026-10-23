@@ -10,7 +10,7 @@ import pytest
 
 from outreach.config import load_config
 from tests.conftest import REPO_CONFIG
-from tests.unit.web_helpers import UNIX, Web, sign_context, web_env
+from tests.unit.web_helpers import UNIX, LoopCheckingState, Web, sign_context, web_env
 
 BODY = b'{"monitor":"m1","diff":"secret page text"}'
 
@@ -85,6 +85,15 @@ def test_only_the_newest_500_are_kept(web: Web) -> None:
     assert len(kept) == 500
     assert kept[-1]["id"] == "evt_1"
     assert kept[0]["id"] == "old101"
+
+
+def test_state_store_is_never_touched_on_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = LoopCheckingState()
+    web = Web(load_config(REPO_CONFIG), web_env(monkeypatch), state=state)
+    assert post(web).status_code == 200
+    assert post(web).status_code == 200  # duplicate path
+    assert len(events(web)) == 1
+    assert state.on_loop == []
 
 
 def test_body_over_limit_is_413(web: Web) -> None:

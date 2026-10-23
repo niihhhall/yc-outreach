@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -88,6 +89,30 @@ class FakeInbox:
         self.fetched.append(message_id)
         return InboxMessageBody(text=self.bodies.get(message_id, ""), content_type="text/plain",
                                 references=())  # fmt: skip
+
+
+class LoopCheckingState(InMemoryStateStore):
+    """Records every key read or written while an event loop runs in the calling thread
+    (a blocking StateStore call made on the event loop instead of a worker thread)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_loop: list[str] = []
+
+    def _check(self, key: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.on_loop.append(key)
+
+    def get(self, key: str) -> str | None:
+        self._check(key)
+        return super().get(key)
+
+    def put(self, key: str, value: str) -> None:
+        self._check(key)
+        super().put(key, value)
 
 
 class Web:

@@ -73,6 +73,9 @@ RESUME_OVERLAP: Final = timedelta(seconds=1)  # after a capped sync: timestamp t
 SEND_SLACK: Final = timedelta(minutes=5)  # before the earliest send; future-cursor tolerance
 INGEST_REFERENCES: Final = 10  # webhook path: newest References ids looked up
 BOUNCE_EVENT_PREFIX: Final = "agentmail-event:"  # payload_ref of a webhook bounce event
+# A bounce for an unknown message id while the recipient has an email claim this recent
+# (send_attempt_at set, sent_at not yet) is pending: the Sender may still be recording it.
+BOUNCE_PENDING: Final = timedelta(minutes=30)
 
 
 def _parse_time(timestamp: object) -> datetime | None:
@@ -103,7 +106,8 @@ class SyncReport:
     incomplete: bool = False  # the inbox scan stopped early: re-run sync
 
 
-TriageKind = Literal["reply", "bounce", "review", "unmatched", "own", "seen"]
+# pending: a bounce for a send still being recorded (webhook only, the caller retries)
+TriageKind = Literal["reply", "bounce", "review", "unmatched", "own", "seen", "pending"]
 
 
 @dataclass(frozen=True)
@@ -415,16 +419,39 @@ class Tracker:
             return Triage("seen", f.id, f.company_id, kind_cls, stop)
         return self._process(m, idx, SyncReport(), get_body)
 
+    def _pending_claim(self, addresses: Iterable[str]) -> Founder | None:
+        """A founder at one of `addresses` with an email claim newer than BOUNCE_PENDING
+        that has no sent_at yet: the provider accepted the mail, the Sender has not stored
+        its message id. Older claims are not waited on (bounded)."""
+        since = self._now() - BOUNCE_PENDING
+        for addr in sorted(a for a in addresses if "@" in a):
+            for f in self._store.find_founders_by_email(addr):
+                if f.id is None:
+                    continue
+                if any(d.channel is Channel.EMAIL and d.sent_at is None
+                       and d.send_attempt_at is not None and d.send_attempt_at >= since
+                       for d in self._store.list_drafts(founder_id=f.id)):  # fmt: skip
+                    return f
+        return None
+
     def ingest_bounce(self, event_id: str, sent_message_id: str, recipients: Iterable[str],
                       at: datetime | None = None) -> Triage:  # fmt: skip
         """AgentMail message.bounced (a signed event): marks the founder invalid and
         suppresses every identity, only when the bounced recipient is the address of the
-        founder who owns the draft sent as `sent_message_id`."""
+        founder who owns the draft sent as `sent_message_id`. No draft has that id yet but
+        a recipient has a recent unresolved claim: kind `pending` (no effect; the webhook
+        answers 503 so the event is redelivered after the Sender records the send)."""
+        bounced = {address_of(r) for r in recipients if r}
         d = self._sent_draft(sent_message_id)
-        founder = self._founder_or_none(d.founder_id) if d is not None else None
+        if d is None:
+            pending = self._pending_claim(bounced)
+            if pending is not None:
+                log.info("bounce_pending", extra={"founder_id": pending.id, "stage": "triage"})
+                return Triage("pending", pending.id, pending.company_id)
+            return Triage("unmatched")
+        founder = self._founder_or_none(d.founder_id)
         if founder is None or not founder.email:
             return Triage("unmatched")
-        bounced = {address_of(r) for r in recipients if r}
         if founder.email.lower() not in bounced:
             return Triage("unmatched")
         payload_ref = BOUNCE_EVENT_PREFIX + event_id

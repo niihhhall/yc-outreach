@@ -5,8 +5,11 @@ one lock: Tracker.ingest / ingest_bounce (opt-out suppression on every identity 
 here, before any signal) -> `reply(class)` signal to the company's founder_sequence ->
 mark the event id processed -> 200. A failed signal or store call answers 503 without
 marking, so AgentMail retries; the retry finds the event row (payload_ref), re-applies
-the suppression and re-sends the signal. Reply text is data: classified in memory by the
-P1 rules, never stored, never logged, never followed.
+the suppression and re-sends the signal. A bounce that arrives before the Sender has
+recorded the message id (Triage `pending`, a recent unresolved claim) is also 503, not
+marked, so the redelivery applies it. StateStore calls run in a worker thread. Reply
+text is data: classified in memory by the P1 rules, never stored, never logged, never
+followed.
 """
 
 from __future__ import annotations
@@ -131,11 +134,12 @@ async def agentmail_webhook(request: Request) -> JSONResponse:
     if event.event_type not in (RECEIVED, BOUNCED):
         log.info("webhook_ignored", extra={"source": "agentmail", "event_type": event.event_type})
         return reply(200)
-    if deps.dedupe_agentmail.seen(event.event_id):
+    dedupe = deps.dedupe_agentmail  # blocking StateStore: always in a worker thread
+    if await run_in_threadpool(dedupe.seen, event.event_id):
         log.info("webhook_duplicate", extra={"source": "agentmail"})
         return reply(200)
     async with deps.agentmail_lock:
-        if deps.dedupe_agentmail.seen(event.event_id):  # a parallel delivery finished first
+        if await run_in_threadpool(dedupe.seen, event.event_id):  # a parallel one finished
             log.info("webhook_duplicate", extra={"source": "agentmail"})
             return reply(200)
         try:
@@ -149,8 +153,11 @@ async def agentmail_webhook(request: Request) -> JSONResponse:
             return reply(503)
         if triage is None:
             log.info("webhook_ignored", extra={"source": "agentmail", "event_type": "other_inbox"})
-            deps.dedupe_agentmail.mark(event.event_id)
+            await run_in_threadpool(dedupe.mark, event.event_id)
             return reply(200)
+        if triage.kind == "pending":  # the send is not recorded yet: AgentMail redelivers
+            log.warning("webhook_bounce_pending", extra={"source": "agentmail"})
+            return reply(503)
         company_id = triage.company_id
         workflow_id = founder_sequence_id(company_id) if company_id else None
         with log_context(company_id=company_id, founder_id=triage.founder_id, stage="triage",
@@ -170,5 +177,5 @@ async def agentmail_webhook(request: Request) -> JSONResponse:
                     log.warning("sequence_not_found", extra={"signal": SIGNAL_REPLY})
                 else:
                     log.info("signal_sent", extra={"signal": SIGNAL_REPLY})
-        deps.dedupe_agentmail.mark(event.event_id)
+        await run_in_threadpool(dedupe.mark, event.event_id)
     return reply(200)

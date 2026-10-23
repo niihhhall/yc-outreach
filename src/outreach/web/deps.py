@@ -33,6 +33,8 @@ class WebDeps:
     dedupe_contextdev: ProcessedEvents
     # one AgentMail event at a time: org- and inbox-level deliveries of one event never race
     agentmail_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # one Context.dev delivery at a time: the events list is read and rewritten whole
+    contextdev_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def unix(self) -> float:
         return self.now().timestamp()

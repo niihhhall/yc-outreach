@@ -13,6 +13,7 @@ import re
 from typing import Final
 
 from fastapi import APIRouter, Request
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from outreach.errors import StateError
@@ -59,14 +60,17 @@ async def contextdev_webhook(request: Request) -> JSONResponse:
         log.warning("webhook_bad_payload", extra={"source": "contextdev"})
         return reply(400)
     event = _EVENT_NAME.sub("", (h.get("x-context-event") or "").lower())[:64] or "unknown"
-    if deps.dedupe_contextdev.seen(event_id):
-        log.info("webhook_duplicate", extra={"source": "contextdev"})
-        return reply(200)
-    try:
-        _record(deps, event_id, event)
-    except StateError:  # not recorded: Context.dev retries a 5xx
-        log.error("contextdev_record_failed", extra={"source": "contextdev"})
-        return reply(503)
-    deps.dedupe_contextdev.mark(event_id)
+    dedupe = deps.dedupe_contextdev  # blocking StateStore: always in a worker thread
+    # one delivery at a time: _record's read-modify-write of EVENTS_KEY never interleaves
+    async with deps.contextdev_lock:
+        if await run_in_threadpool(dedupe.seen, event_id):
+            log.info("webhook_duplicate", extra={"source": "contextdev"})
+            return reply(200)
+        try:
+            await run_in_threadpool(_record, deps, event_id, event)
+        except StateError:  # not recorded: Context.dev retries a 5xx
+            log.error("contextdev_record_failed", extra={"source": "contextdev"})
+            return reply(503)
+        await run_in_threadpool(dedupe.mark, event_id)
     log.info("contextdev_event", extra={"event": event})
     return reply(200)

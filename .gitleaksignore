@@ -1,0 +1,7 @@
+# Reviewed false positives only (commit:file:rule:line). Each one is a public vendor test
+# vector or a synthetic test id, never a real credential. Add a line only after review.
+# tests/unit/test_cli.py: synthetic Airtable base id (appBASE0000000001)
+7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_cli.py:airtable-api-key:679
+# tests/unit/test_web_signing.py: Svix and Slack published signature test vectors
+7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_web_signing.py:generic-api-key:17
+7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_web_signing.py:generic-api-key:24

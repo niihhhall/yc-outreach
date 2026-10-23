@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -15,7 +16,7 @@ from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
 from outreach.web.signals import SignalError, SignalResult
 from tests.conftest import REPO_CONFIG, SENDER
 from tests.unit.test_track import setup
-from tests.unit.web_helpers import UNIX, Web, sign_svix, web_env
+from tests.unit.web_helpers import NOW, UNIX, LoopCheckingState, Web, sign_svix, web_env
 
 
 @pytest.fixture
@@ -196,6 +197,45 @@ def test_bounce_marks_invalid_and_suppresses_without_signal(web: Web) -> None:
     assert post(web, bounced("ev-b2", recipient="someone@example.org")).status_code == 200
     assert web.store.get_founder(cto).email_status is EmailStatus.VALID
     assert len(web.store.list_events(ceo)) == 1
+
+
+def test_early_bounce_is_retried_until_the_send_records(cfg: AppConfig, env: EnvSettings) -> None:
+    """The bounce arrives while the Sender has claimed the draft but not yet recorded its
+    message id: 503 (not marked), so the redelivery after the record suppresses."""
+    store, (ceo, _) = setup()
+    (d,) = store.list_drafts(founder_id=ceo)
+    d.sent_at, d.message_id, d.send_attempt_at = None, None, NOW - timedelta(seconds=5)
+    store.update_draft(d)
+    web = Web(cfg, env, store=store)
+    assert post(web, bounced()).status_code == 503
+    assert not web.state.values.get("webhook_dedupe_agentmail")
+    assert web.store.get_founder(ceo).email_status is EmailStatus.VALID
+    d.sent_from, d.message_id, d.sent_at = SENDER, "sent-0", NOW  # the Sender records the send
+    store.update_draft(d)
+    assert post(web, bounced(), msg_id="msg_retry").status_code == 200
+    assert web.store.get_founder(ceo).email_status is EmailStatus.INVALID
+    assert suppressed_everywhere(web, ceo)
+
+
+def test_bounce_for_a_stale_claim_is_not_retried(cfg: AppConfig, env: EnvSettings) -> None:
+    store, (ceo, _) = setup()
+    (d,) = store.list_drafts(founder_id=ceo)
+    d.sent_at, d.message_id, d.send_attempt_at = None, None, NOW - timedelta(hours=1)
+    store.update_draft(d)
+    web = Web(cfg, env, store=store)
+    assert post(web, bounced()).status_code == 200  # bounded: an old claim is not waited on
+
+
+def test_state_store_is_never_touched_on_the_event_loop(cfg: AppConfig, env: EnvSettings) -> None:
+    store, _ = setup()
+    state = LoopCheckingState()
+    web = Web(cfg, env, store=store, state=state)
+    assert post(web, received()).status_code == 200
+    assert post(web, received(), msg_id="msg_again").status_code == 200  # duplicate path
+    assert post(web, received(inbox="x@other.example.com", mid="in-2"),
+                msg_id="msg_other").status_code == 200  # fmt: skip
+    assert state.values.get("webhook_dedupe_agentmail")
+    assert state.on_loop == []
 
 
 def test_store_failure_is_503_and_not_marked(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:

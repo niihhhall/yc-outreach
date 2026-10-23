@@ -11,7 +11,7 @@ from outreach.actions.track import Tracker
 from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxScan
 from outreach.config import GuardrailsConfig
 from outreach.domain import Channel, EmailStatus, EventType, Stage, SuppressionReason
-from outreach.domain.models import Suppression, identity_hashes
+from outreach.domain.models import Event, Suppression, identity_hashes
 from outreach.domain.replies import (
     address_of,
     classify_reply,
@@ -386,6 +386,18 @@ def test_report_groups(gcfg: GuardrailsConfig) -> None:
     roles = {row["key"]: row["replied"] for row in r["role"]}
     assert roles == {"ceo": 1, "cto": 0}
     assert {row["key"] for row in r["copy_source"]} == {"offer:role:ceo", "offer:role:cto"}
+
+
+def test_report_counts_a_duplicated_reply_event_once(gcfg: GuardrailsConfig) -> None:
+    """Webhook and sync-replies racing on one message can both add its event row; the
+    report counts per sent draft, so the duplicate never inflates replies or opt-outs."""
+    store, (ceo, _) = setup()
+    for _ in range(2):
+        store.add_event(Event(founder_id=ceo, type=EventType.REPLY, reply_class="unsubscribe",
+                              payload_ref="in-1", sent_message_id="sent-0",
+                              at=SENT_AT + timedelta(hours=1)))  # fmt: skip
+    (row,) = tracker(store, gcfg, FakeInbox([])).report()["company"]
+    assert (row["sent"], row["replied"], row["opt_out"]) == (2, 1, 1)
 
 
 def two_sends() -> InMemoryStore:
