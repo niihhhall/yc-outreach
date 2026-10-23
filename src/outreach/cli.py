@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 
@@ -14,11 +14,21 @@ from outreach.actions.draft import Drafter
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.intake import Intake
+from outreach.actions.pipeline import Pipeline
 from outreach.actions.research import Research
+from outreach.actions.send import Sender
+from outreach.actions.track import Tracker
+from outreach.adapters.email import Verifier
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.domain.enums import Stage, SuppressionReason
-from outreach.domain.models import Suppression, identity_hashes, suppression_for
+from outreach.domain.enums import Confidence, EmailStatus, GateResult, Stage, SuppressionReason
+from outreach.domain.models import (
+    Draft,
+    Suppression,
+    identity_hashes,
+    matches_suppression,
+    suppression_for,
+)
 from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
 from outreach.guardrails import find_placeholders
@@ -60,10 +70,6 @@ def get_store(cfg: AppConfig, env: EnvSettings) -> Store:
     return factory.build_store(cfg, env)
 
 
-def _not_implemented(command: str) -> NoReturn:
-    _fail(f"outreach {command}: not implemented yet (T12)", 1)
-
-
 @app.command("check-config")
 def check_config(config_dir: ConfigDirOpt = None) -> None:
     """Validate config/*.yaml and print warnings."""
@@ -73,14 +79,74 @@ def check_config(config_dir: ConfigDirOpt = None) -> None:
     print("config ok")
 
 
+def get_pipeline(cfg: AppConfig, env: EnvSettings) -> tuple[Pipeline, list[str]]:
+    """Seam for tests. Missing optional keys skip a stage with a warning. One store is built
+    and shared by every stage (a memory store would otherwise be a new, empty one each)."""
+    store = get_store(cfg, env)
+    warnings: list[str] = []
+    research, research_warn = get_research(cfg, env, store=store)
+    warnings += research_warn
+    try:
+        emails, email_warn = get_waterfall(cfg, env, store=store)
+        warnings += email_warn
+    except ConfigError as exc:
+        emails = None
+        warnings.append(f"emails stage off: {exc}")
+    try:
+        llm = factory.build_llm(cfg, env)
+    except ConfigError as exc:
+        llm = None
+        warnings.append(f"brief/draft/gate off: {exc}")
+    brief = BriefAndPlan(store, llm) if llm else None
+    drafter = Drafter(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    intake = Intake(store, factory.build_directory(cfg), factory.build_page_reader(cfg), llm)
+    return Pipeline(store, intake, research, emails, brief, drafter, gate), warnings
+
+
 @app.command()
 def run(
-    input: Annotated[Path, typer.Option("--input", help="File with YC company URLs.")],
+    input: Annotated[
+        Path | None, typer.Option("--input", help="Optional file with YC company URLs.")
+    ] = None,
+    draft: Annotated[
+        bool, typer.Option("--draft", help="Also draft + gate companies that are ready.")
+    ] = False,
+    no_pasted: Annotated[
+        bool, typer.Option("--no-pasted", help="Ignore URLs pasted into Airtable companies.")
+    ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
-    """Run the pipeline on a list of YC company URLs."""
-    _load(config_dir)
-    _not_implemented("run")
+    """Every stage in order: intake (file + Airtable rows) > research > emails > brief.
+    Nothing is sent; sending stays `outreach send --approved`."""
+    if input is not None and not input.is_file():
+        _fail(f"file not found: {input}", 2)
+    cfg, env = _load(config_dir)
+    lines = input.read_text(encoding="utf-8").splitlines() if input else []
+    try:
+        pipeline, warnings = get_pipeline(cfg, env)
+        result = pipeline.run(lines, pasted=not no_pasted, draft=draft)
+    except OutreachError as exc:
+        _fail(f"run failed: {type(exc).__name__}: {exc}", 1)
+    for w in warnings:
+        print(f"warning: {w}")
+    i = result.intake
+    print(f"intake:   {len(i.created)} new, {len(i.duplicates)} duplicate, "
+          f"{len(i.invalid) + len(i.not_found) + len(i.unresolved)} skipped, "
+          f"{len(i.errors)} errors")  # fmt: skip
+    for item in i.duplicates + i.invalid + i.not_found + i.unresolved + i.errors:
+        print(f"          {item}")
+    for stage, c in result.stages.items():
+        label = f"{stage}:"
+        print(f"{label:<9} {c['ok']} done, {c['skipped']} already done, {c['failed']} failed")
+    for s in result.skipped_stages:
+        print(f"skipped:  {s}")
+    for f in result.failures:
+        print(f"failed:   {f}")
+    if draft:
+        print("next: review drafts, tick approved, then `outreach send --approved --dry-run`")
+    else:
+        print("next: `outreach run --draft` once config/playbook.yaml has offers")
 
 
 def get_intake(cfg: AppConfig, env: EnvSettings, *, with_llm: bool) -> Intake:
@@ -110,28 +176,31 @@ def intake(
     cfg, env = _load(config_dir)
     lines = input.read_text(encoding="utf-8").splitlines() if input else []
     try:
-        report = get_intake(cfg, env, with_llm=image is not None).run(lines, image)
+        intake_report = get_intake(cfg, env, with_llm=image is not None).run(lines, image)
     except (OutreachError, ValueError) as exc:
         _fail(f"intake failed: {type(exc).__name__}: {exc}", 1)
-    for c in report.created:
+    for c in intake_report.created:
         print(f"{'created':<10} {c.id}  {c.name}  {c.yc_url}")
     for label, items in (
-        ("duplicate", report.duplicates), ("invalid", report.invalid),
-        ("not_found", report.not_found), ("unresolved", report.unresolved),
-        ("error", report.errors),
+        ("duplicate", intake_report.duplicates), ("invalid", intake_report.invalid),
+        ("not_found", intake_report.not_found), ("unresolved", intake_report.unresolved),
+        ("error", intake_report.errors),
     ):  # fmt: skip
         for item in items:
             print(f"{label:<10} {item}")
+    r = intake_report
     print(
-        f"intake: {len(report.created)} created, {len(report.duplicates)} duplicate, "
-        f"{len(report.invalid) + len(report.not_found) + len(report.unresolved)} skipped, "
-        f"{len(report.errors)} errors"
+        f"intake: {len(r.created)} created, {len(r.duplicates)} duplicate, "
+        f"{len(r.invalid) + len(r.not_found) + len(r.unresolved)} skipped, "
+        f"{len(r.errors)} errors"
     )
-    if not report.ok:
+    if not intake_report.ok:
         raise typer.Exit(1)
 
 
-def get_research(cfg: AppConfig, env: EnvSettings) -> tuple[Research, list[str]]:
+def get_research(
+    cfg: AppConfig, env: EnvSettings, *, store: Store | None = None
+) -> tuple[Research, list[str]]:
     """Seam for tests. Website facts are optional: missing keys only skip them."""
     warnings: list[str] = []
     researcher = llm = None
@@ -142,7 +211,7 @@ def get_research(cfg: AppConfig, env: EnvSettings) -> tuple[Research, list[str]]
         warnings.append(f"website facts disabled: {exc}")
         researcher = llm = None
     research = Research(
-        get_store(cfg, env),
+        store if store is not None else get_store(cfg, env),
         factory.build_directory(cfg),
         factory.build_page_reader(cfg),
         researcher,
@@ -191,7 +260,9 @@ def research(
         raise typer.Exit(1)
 
 
-def get_waterfall(cfg: AppConfig, env: EnvSettings) -> tuple[EmailWaterfall, list[str]]:
+def get_waterfall(
+    cfg: AppConfig, env: EnvSettings, *, store: Store | None = None
+) -> tuple[EmailWaterfall, list[str]]:
     """Seam for tests."""
     verifier, warnings = factory.build_verifier(cfg, env)
     try:
@@ -206,7 +277,7 @@ def get_waterfall(cfg: AppConfig, env: EnvSettings) -> tuple[EmailWaterfall, lis
     if guess_verifier is None:
         warnings.append("MV_WEBHOOK_URL not set: pattern guessing off")
     waterfall = EmailWaterfall(
-        get_store(cfg, env), verifier, researcher, finders,
+        store if store is not None else get_store(cfg, env), verifier, researcher, finders,
         fallback_fetchers=fetchers, searchers=searchers,
         guess=guess_verifier is not None, guess_verifier=guess_verifier,
     )  # fmt: skip
@@ -231,7 +302,7 @@ def emails(
         print(f"warning: {w}")
     results = waterfall.run(company_id or None)
     if not results:
-        print("emails: nothing to do (no founders of researched companies)")
+        print("emails: nothing to do (no founders waiting for the email lookup)")
         return
     failed = 0
     for fid, res in results.items():
@@ -276,7 +347,7 @@ def brief(
         _fail(f"brief failed: {type(exc).__name__}: {exc}", 1)
     results = runner.run(company_id or None)
     if not results:
-        print("brief: nothing to do (no companies at stage research)")
+        print("brief: nothing to do (no researched companies waiting for brief or plan)")
         return
     failed = 0
     for cid, steps in results.items():
@@ -340,22 +411,22 @@ def draft(
         else:
             print(f"{'done':<10} {fid}  {', '.join(res.data['channels']) or 'no channels'}")
     for cid in company_id:
-        path = write_review(store, cid, cfg)
+        path = write_review(store, cid)
         print(f"review file: {path}")
     print(f"draft: {len(results) - failed} ok, {failed} failed")
     if failed:
         raise typer.Exit(1)
 
 
-def write_review(store: Store, company_id: str, cfg: AppConfig) -> Path:
+def write_review(store: Store, company_id: str) -> Path:
     """Local review file (exports/ is git-ignored: it holds founder names)."""
     company = store.get_company(company_id)
     founders = sorted(store.list_founders(company_id), key=lambda f: f.pitch_rank or 99)
     slug = company.yc_url.rsplit("/", 1)[-1]
-    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary}", "", "## Brief", "",
-             company.brief or "(none)", ""]  # fmt: skip
+    lines = [f"# Drafts: {company.name}", "", f"Summary: {company.summary or '(none)'}", "",
+             "## Brief", "", company.brief or "(none)", ""]  # fmt: skip
     for f in founders:
-        lines += [f"## {f.pitch_rank}. {f.name} ({f.title}), email confidence: "
+        lines += [f"## {f.pitch_rank or '-'}. {f.name} ({f.title or 'founder'}), email confidence: "
                   f"{f.confidence.value if f.confidence else 'none'}", ""]  # fmt: skip
         for d in sorted(store.list_drafts(founder_id=f.id or ""), key=lambda d: d.channel.value):
             words = word_count(d.body)
@@ -423,17 +494,77 @@ def gate(
             re_ = " (rewritten)" if row["rewritten"] else ""
             print(f"{row['result']:<10} {fid}  {row['channel']:<8} {why}{re_}")
     for cid in company_id:
-        print(f"review file: {write_review(store, cid, cfg)}")
+        print(f"review file: {write_review(store, cid)}")
     print(f"gate: {counts.get('pass', 0)} pass, {counts.get('human', 0)} human, {failed} failed")
     if failed:
         raise typer.Exit(1)
 
 
+def company_status(store: Store) -> list[dict[str, Any]]:
+    """One row per company: stage, founders, sendable emails, drafts by gate result, approved,
+    sent, and waiting_pass / waiting_human (not approved, not sent: what notify asks about)."""
+    rows = []
+    # Bounded reads: suppressions and drafts once each, founders once per company.
+    suppressions = store.list_suppressions()
+    drafts_by_founder: dict[str, list[Draft]] = {}
+    for d in store.list_drafts():
+        drafts_by_founder.setdefault(d.founder_id, []).append(d)
+    for c in store.list_companies():
+        if c.id is None:
+            continue
+        founders = store.list_founders(c.id)
+        drafts = [d for f in founders if f.id for d in drafts_by_founder.get(f.id, [])]
+        sendable = sum(
+            1 for f in founders
+            if f.email and f.confidence and f.confidence is not Confidence.LOW
+            and f.email_status is not EmailStatus.INVALID
+            and not matches_suppression(suppressions, email=f.email, founder_id=f.id,
+                                        linkedin_url=f.linkedin_url, x_handle=f.x_handle)
+        )  # fmt: skip
+        waiting = [d for d in drafts if not d.approved and d.sent_at is None]
+        rows.append({
+            "id": c.id, "name": c.name, "stage": c.stage.value if c.stage else "-",
+            "founders": len(founders), "emails": sendable, "drafts": len(drafts),
+            "pass": sum(1 for d in drafts if d.gate_result is GateResult.PASS),
+            "human": sum(1 for d in drafts if d.gate_result is GateResult.HUMAN),
+            "approved": sum(1 for d in drafts if d.approved and d.sent_at is None),
+            "sent": sum(1 for d in drafts if d.sent_at is not None),
+            "waiting_pass": sum(1 for d in waiting if d.gate_result is GateResult.PASS),
+            "waiting_human": sum(1 for d in waiting if d.gate_result is GateResult.HUMAN),
+        })  # fmt: skip
+    return rows
+
+
 @app.command()
 def status(config_dir: ConfigDirOpt = None) -> None:
-    """Show pipeline status per company."""
-    _load(config_dir)
-    _not_implemented("status")
+    """Show pipeline status per company (no founder names or emails printed)."""
+    cfg, env = _load(config_dir)
+    try:
+        rows = company_status(get_store(cfg, env))
+    except OutreachError as exc:
+        _fail(f"status failed: {type(exc).__name__}: {exc}", 1)
+    print(f"{'company':<16}{'stage':<11}{'founders':>9}{'emails':>7}{'drafts':>7}"
+          f"{'pass':>6}{'human':>6}{'approved':>9}{'sent':>6}")  # fmt: skip
+    for r in rows:
+        left = f"{r['name'][:15]:<16}{r['stage']:<11}{r['founders']:>9}{r['emails']:>7}"
+        right = f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['approved']:>9}{r['sent']:>6}"
+        print(left + right)
+
+
+def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
+    """Seam for tests. A real send needs the verifier; a dry run only warns without it."""
+    verifier: Verifier | None
+    try:
+        verifier, warnings = factory.build_verifier(cfg, env)
+    except ConfigError:
+        if not dry_run:
+            raise
+        verifier, warnings = None, []
+    return Sender(
+        get_store(cfg, env), factory.build_mailer(env), cfg.guardrails,
+        sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
+        lock=factory.build_run_lock(), warnings=warnings,
+    )  # fmt: skip
 
 
 @app.command()
@@ -441,13 +572,108 @@ def send(
     approved: Annotated[
         bool, typer.Option("--approved", help="Confirm: send only operator-approved drafts.")
     ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Check everything and show what would send.")
+    ] = False,
     config_dir: ConfigDirOpt = None,
 ) -> None:
-    """Send approved email drafts within guardrail caps."""
+    """Send approved email drafts, only if every guardrail passes."""
     if not approved:
         _fail("refusing to send: pass --approved", 2)
-    _load(config_dir)
-    _not_implemented("send")
+    cfg, env = _load(config_dir)
+    try:
+        sender = get_sender(cfg, env, dry_run=dry_run)
+        send_report = sender.run(dry_run=dry_run)
+    except OutreachError as exc:
+        _fail(f"send failed: {type(exc).__name__}: {exc}", 1)
+    for w in send_report.warnings:
+        print(f"warning: {w}")
+    if send_report.domain_problems:
+        print(f"sending domain not ready: {', '.join(send_report.domain_problems)}")
+    for did in send_report.sent:
+        print(f"{'sent':<10} {did}")
+    for did in send_report.previewed:
+        print(f"{'would send':<10} {did}")
+    for did, reasons in send_report.blocked.items():
+        print(f"{'blocked':<10} {did}  {', '.join(reasons)}")
+    for did in send_report.unresolved:
+        print(f"unresolved {did}  check the AgentMail sent folder, "
+              "then set sent_at or clear send_attempt_at")  # fmt: skip
+    if send_report.error:
+        print(f"stopped: {send_report.error}")
+    mode = "dry run" if dry_run else "send"
+    print(f"{mode}: {len(send_report.sent)} sent, {len(send_report.previewed)} would send, "
+          f"{len(send_report.blocked)} blocked")  # fmt: skip
+    if send_report.error or send_report.unresolved:
+        raise typer.Exit(1)
+
+
+def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracker:
+    """Seam for tests."""
+    inbox = factory.build_inbox(env) if with_inbox else None
+    sender = env.value("AGENTMAIL_INBOX") or ""
+    return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender,
+                   state=factory.build_state_store())  # fmt: skip
+
+
+@app.command("sync-replies")
+def sync_replies(
+    config_dir: ConfigDirOpt = None,
+    full_rescan: Annotated[
+        bool, typer.Option("--full-rescan", help="Ignore the inbox cursor once.")
+    ] = False,
+) -> None:
+    """Pull replies and bounces from the inbox; opt-outs are suppressed on every channel."""
+    cfg, env = _load(config_dir)
+    try:
+        sync_report = get_tracker(cfg, env, with_inbox=True).sync(full_rescan=full_rescan)
+    except OutreachError as exc:
+        _fail(f"sync failed: {type(exc).__name__}: {exc}", 1)
+    classes = ", ".join(f"{k} {v}" for k, v in sorted(sync_report.replies.items())) or "none"
+    print(f"replies: {classes}")
+    print(f"bounces: {sync_report.bounces}  suppressed now: {sync_report.suppressed}  "
+          f"already recorded: {sync_report.skipped_seen}  not ours: {sync_report.unmatched}  "
+          f"needs review: {sync_report.review}")  # fmt: skip
+    if sync_report.incomplete:
+        print("inbox scan incomplete: re-run sync-replies", file=sys.stderr)
+        raise typer.Exit(1)
+
+
+@app.command()
+def report(config_dir: ConfigDirOpt = None) -> None:
+    """Performance: sent, replies, bounces, opt-outs by company, role and copy source."""
+    cfg, env = _load(config_dir)
+    try:
+        groups = get_tracker(cfg, env, with_inbox=False).report()
+    except OutreachError as exc:
+        _fail(f"report failed: {type(exc).__name__}: {exc}", 1)
+    if not any(groups.values()):
+        print("report: nothing sent yet")
+        return
+    for group, rows in groups.items():
+        print(f"\nby {group}")
+        print(f"  {'key':<44}{'sent':>5}{'reply':>6}{'rate':>7}{'int':>5}{'opt':>5}{'bnc':>5}")
+        for r in rows:
+            key = str(r["key"])[:43]
+            left = f"  {key:<44}{r['sent']:>5}{r['replied']:>6}{r['reply_rate']:>7.0%}"
+            print(left + f"{r['interested']:>5}{r['opt_out']:>5}{r['bounced']:>5}")
+
+
+@app.command()
+def notify(config_dir: ConfigDirOpt = None) -> None:
+    """Post the approval summary (Slack if configured, else here)."""
+    cfg, env = _load(config_dir)
+    try:
+        rows = company_status(get_store(cfg, env))
+        waiting = [r for r in rows if r["waiting_pass"] + r["waiting_human"]]
+        lines = ["Drafts waiting for approval (Airtable > drafts, tick `approved`):"]
+        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {r['waiting_human']} need review"
+                  for r in waiting]  # fmt: skip
+        if not waiting:
+            lines = ["No drafts waiting for approval."]
+        factory.build_notifier(env).post("\n".join(lines))
+    except OutreachError as exc:
+        _fail(f"notify failed: {type(exc).__name__}: {exc}", 1)
 
 
 @app.command()

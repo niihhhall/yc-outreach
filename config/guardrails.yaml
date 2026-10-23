@@ -6,6 +6,7 @@ email:
   send_time: "19:30"
   one_founder_per_company_per_day: true
   warmed_domains: []              # your warmed custom sending domain(s); agentmail.to is rejected
+  dkim_selector: null             # optional: DKIM selector, so send also checks the DKIM record
 linkedin:
   max_invites_per_day: 15
   dm_only_after_accept: true

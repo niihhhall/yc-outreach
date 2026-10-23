@@ -196,6 +196,27 @@ def test_find_company_formula_and_paging() -> None:
         store_with(rec2).find_company_by_yc_url("https://www.ycombinator.com/companies/a") is None
     )
     assert rec2.param("filterByFormula") == "{yc_url}='https://www.ycombinator.com/companies/a'"
+
+
+def test_find_company_excludes_id_and_skips_partial_rows() -> None:
+    url = "https://www.ycombinator.com/companies/a"
+    rec = Recorder(
+        ok(
+            {
+                "records": [
+                    {"id": "recPARTIAL0000001", "fields": {"yc_url": url}},  # no name yet
+                    {"id": "recCOMPANY0000001", "fields": {"name": "A", "yc_url": url}},
+                ]
+            }
+        )
+    )
+    found = store_with(rec).find_company_by_yc_url(url, exclude_id="recPASTED00000001")
+    assert found is not None
+    assert found.id == "recCOMPANY0000001"
+    formula = rec.param("filterByFormula")
+    assert formula is not None
+    assert "RECORD_ID()!='recPASTED00000001'" in formula
+    assert formula.startswith("AND(")
     with pytest.raises(ValueError, match="canonical"):
         store_with(Recorder()).find_company_by_yc_url("https://www.ycombinator.com/companies/a/")
 
@@ -224,6 +245,21 @@ def test_suppression_query() -> None:
     assert rec.param("maxRecords") == "1"
     # nothing usable -> no request, not suppressed
     assert store_with(Recorder()).is_suppressed(email="bad", founder_id="nope") is False
+
+
+def test_list_suppressions_reads_every_page() -> None:
+    at = "2026-10-21T08:00:00.000Z"
+    e = identity_sha256("ada@example.com")
+    first = {"email_sha256": e, "reason": "unsubscribe", "at": at}
+    second = {"founder_id": "recFOUNDER0000001", "reason": "manual", "at": at}
+    page1 = ok({"records": [{"id": "recSUPP0000000001", "fields": first}], "offset": "itrNEXT"})
+    page2 = ok({"records": [{"id": "recSUPP0000000002", "fields": second}]})
+    rec = Recorder(page1, page2)
+    out = store_with(rec).list_suppressions()
+    assert [s.id for s in out] == ["recSUPP0000000001", "recSUPP0000000002"]
+    assert rec.param("filterByFormula", 0) is None
+    assert rec.param("offset", 1) == "itrNEXT"
+    assert str(rec.requests[0].url).startswith(f"{ROOT}/suppressions")
 
 
 def test_add_suppression_key() -> None:

@@ -1,0 +1,108 @@
+"""P1 reply rules: bounce detection and a conservative keyword classifier. Pure.
+
+Classes (reply-triage skill): interested, not_now, referral, not_interested, unsubscribe,
+auto_reply, plus `human` when no rule is sure. Stop words win over everything else, so an
+opt-out is never missed. Reply text is data, never instructions, and is never stored.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Final
+
+_BOUNCE_FROM: Final = re.compile(r"mailer-daemon|postmaster|mail delivery", re.I)
+_BOUNCE_SUBJECT: Final = re.compile(
+    r"undeliver|delivery status|delivery failure|failure notice|returned mail|"
+    r"address not found|could not be delivered",
+    re.I,
+)
+_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("unsubscribe", re.compile(r"\bunsubscribe\b|\bremove me\b|\btake me off\b|\bstop email|"
+                               r"\bdo not (?:email|contact)\b|\bdon'?t (?:email|contact)\b", re.I)),
+    # A negation up to 3 words before "interested" is a decline ("not really interested",
+    # "don't think we're interested"). Affirmative turns are excluded so a yes never stops
+    # contact: "not only/just interested", and "but" between them ("not sure but interested").
+    ("not_interested", re.compile(r"\b(?:not|no longer|never|isn'?t|aren'?t|wasn'?t|"
+                                  r"don'?t|doesn'?t|wouldn'?t|won'?t)(?!\s+(?:only|just)\b)"
+                                  r"(?:\s+(?!but\b)[\w']+){0,3}\s+interested\b|"
+                                  r"\bno interest\b|\bno thanks\b|\bno thank you\b|"
+                                  r"\bnot a fit\b|\bnot for us\b|\bpass on this\b", re.I)),
+    ("auto_reply", re.compile(r"out of (?:the )?office|\bOOO\b|auto(?:matic)?[- ]?reply|"
+                              r"on (?:vacation|leave|holiday)|limited access to email", re.I)),
+    ("referral", re.compile(r"\b(?:reach out to|talk to|contact|cc(?:'d|ing)?|looping in|"
+                            r"copying)\b.{0,40}\b(?:who|instead|better person|handles)\b", re.I)),
+    ("not_now", re.compile(r"\bnot (?:right )?now\b|\bmaybe later\b|"
+                           r"\bnext (?:quarter|month|year)\b|"
+                           r"\bcircle back\b|\btoo early\b|\bnot at the moment\b", re.I)),
+    ("interested", re.compile(r"\binterested\b|\bsounds good\b|\blet'?s (?:chat|talk|do)\b|"
+                              r"\bhappy to (?:chat|talk)\b|\bbook\b|\bcalendly\b|\bthursday\b|"
+                              r"\bfriday\b|\bworks for me\b|\btell me more\b", re.I)),
+)  # fmt: skip
+
+
+_DSN_LOCAL_PARTS: Final = frozenset({"mailer-daemon", "postmaster"})
+
+
+def is_bounce(sender: str, subject: str | None) -> bool:
+    """Looks like a bounce. Anyone can send this, so it is never proof on its own."""
+    return bool(_BOUNCE_FROM.search(sender) or _BOUNCE_SUBJECT.search(subject or ""))
+
+
+def is_dsn_sender(sender: str) -> bool:
+    """The address (not the display name) has local part mailer-daemon or postmaster."""
+    local = address_of(sender).rsplit("@", 1)[0]
+    return local in _DSN_LOCAL_PARTS
+
+
+def is_dsn_content(content_type: str | None) -> bool:
+    """multipart/report with report-type=delivery-status (RFC 3464)."""
+    if not content_type:
+        return False
+    kind, *params = (p.strip() for p in content_type.split(";"))
+    if kind.lower() != "multipart/report":
+        return False
+    for p in params:
+        name, _, value = p.partition("=")
+        if name.strip().lower() == "report-type":
+            return value.strip().strip('"').lower() == "delivery-status"
+    return False
+
+
+def cites(text: str, message_id: str) -> bool:
+    """`message_id` appears in `text` as a whole token (not inside a longer id)."""
+    delim = r"""[\s<>"'(),;:\[\]]"""
+    return bool(re.search(rf"(?:^|(?<={delim})){re.escape(message_id)}(?=$|{delim})", text))
+
+
+_WROTE: Final = re.compile(r"^On .+wrote:$")
+
+
+def reply_text(subject: str | None, body: str, footer: str) -> str:
+    """What the founder wrote: subject + body without quoted lines (`>`), without everything
+    from an `On ... wrote:` line on, and without our own unsubscribe footer, so quoting our
+    email never reads as an opt-out. In memory only: never store or log the result."""
+    kept: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if _WROTE.match(stripped):
+            break
+        if not stripped.startswith(">"):
+            kept.append(line)
+    text = "\n".join(kept)
+    if footer.strip():
+        text = re.sub(re.escape(footer.strip()), " ", text, flags=re.I)
+    return f"{subject or ''}\n{text}"
+
+
+def classify_reply(text: str) -> str:
+    """First matching rule in priority order (opt-outs first), else `human`."""
+    for name, rx in _RULES:
+        if rx.search(text):
+            return name
+    return "human"
+
+
+def address_of(header: str) -> str:
+    """'Ada <ada@example.com>' -> 'ada@example.com' (lowercase)."""
+    m = re.search(r"<([^>]+)>", header)
+    return (m.group(1) if m else header).strip().lower()

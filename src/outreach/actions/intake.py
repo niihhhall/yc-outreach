@@ -160,6 +160,38 @@ class Intake:
             batch=profile.batch, stage=Stage.INTAKE,
         )  # fmt: skip
 
+    def adopt_pasted(self, report: IntakeReport | None = None) -> IntakeReport:
+        """Rows the operator pasted in Airtable (yc_url only): fill them in place.
+        Bad URLs, non-YC companies and duplicates are reported and left untouched."""
+        report = report or IntakeReport()
+        with log_context(stage=Stage.INTAKE.value):
+            for rid, raw in self._store.list_pasted_companies():
+                try:
+                    yc_url = normalize_yc_url(raw)
+                except ValueError:
+                    report.invalid.append(f"{rid}: {raw[:120]}")
+                    continue
+                match = self._store.find_company_by_yc_url(yc_url, exclude_id=rid)
+                if match is not None and match.id != rid:  # the pasted row itself is no dup
+                    report.duplicates.append(f"{rid}: {yc_url}")
+                    continue
+                try:
+                    company = self._build(yc_url)
+                    if company is None:
+                        report.not_found.append(f"{rid}: {yc_url}")
+                        continue
+                    if company.yc_url != yc_url and self._store.find_company_by_yc_url(
+                        company.yc_url, exclude_id=rid
+                    ):
+                        report.duplicates.append(f"{rid}: {yc_url}")  # slug renamed to a stored one
+                        continue
+                    created = self._store.adopt_pasted_company(rid, company)
+                except OutreachError as exc:
+                    report.errors.append(f"{rid}: {type(exc).__name__}: {exc}")
+                    continue
+                report.created.append(created)
+        return report
+
     def run(self, lines: Iterable[str] = (), image: Path | None = None) -> IntakeReport:
         report = IntakeReport()
         with log_context(stage=Stage.INTAKE.value):

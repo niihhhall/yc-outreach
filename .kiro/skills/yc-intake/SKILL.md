@@ -10,3 +10,4 @@ In: URLs and/or image. Out: `[{name, yc_url, website, batch}]` → `companies` (
 4. Screenshot names without a link resolve only on a single exact directory match; otherwise `unresolved`.
 5. Dedupe on `yc_url` (input and store). Never invent a company the input does not show.
 Test: `tests/unit/test_intake.py` (fakes) · fixtures: `tests/fixtures/yc_oss_plyxl.json` (real, company-only), `yc_page_example.html` (synthetic).
+Pasted rows: `outreach run` picks up Airtable rows with a `yc_url` and no `stage` (the "To process" view), fills that same row in place, and leaves bad, non-YC or duplicate rows untouched (reported, never deleted).

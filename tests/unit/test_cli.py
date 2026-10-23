@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -9,10 +12,11 @@ from outreach import cli
 from outreach.config import AppConfig, EnvSettings
 from outreach.domain import SuppressionReason
 from outreach.services.memory_store import InMemoryStore
-from tests.conftest import REPO_CONFIG, edit_yaml, make_founder
+from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_founder
 
 runner = CliRunner()
 CFG = ["--config-dir", str(REPO_CONFIG)]
+NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
 
 
 def test_help_needs_no_config() -> None:
@@ -29,13 +33,75 @@ def test_check_config_prints_warnings() -> None:
     assert "warning: guardrails.email.warmed_domains is empty" in result.output
 
 
-@pytest.mark.parametrize(
-    "args", [["run", "--input", "urls.txt"], ["status"], ["send", "--approved"]]
-)
-def test_stubs_exit_1(args: list[str]) -> None:
-    result = runner.invoke(cli.app, [*args, *CFG])
-    assert result.exit_code == 1
-    assert "not implemented yet (T12)" in result.output
+def test_run_command_uses_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.intake import Intake
+    from outreach.actions.pipeline import Pipeline
+    from outreach.actions.research import Research
+    from tests.unit.test_intake import EXAMPLE, PLYXL, FakeDirectory, FakePages
+
+    store = InMemoryStore()
+    store.paste_company("ycombinator.com/companies/example-co")
+
+    def fake(_cfg: AppConfig, _env: EnvSettings) -> tuple[Pipeline, list[str]]:
+        intake = Intake(store, FakeDirectory(PLYXL), FakePages(EXAMPLE))
+        research = Research(store, FakeDirectory(), FakePages(EXAMPLE), None, None)
+        return Pipeline(store, intake, research, None, None), ["emails stage off: test"]
+
+    monkeypatch.setattr(cli, "get_pipeline", fake)
+    result = runner.invoke(cli.app, ["run", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "intake:   1 new" in result.output
+    assert "research: 1 done" in result.output
+    assert "skipped:  emails (no verifier key)" in result.output
+    assert "next: `outreach run --draft`" in result.output
+    missing = runner.invoke(cli.app, ["run", "--input", "nope.txt", *CFG])
+    assert missing.exit_code == 2
+
+
+def test_run_summary_counts_and_lists_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.intake import IntakeReport
+    from outreach.actions.pipeline import RunReport
+
+    class FakePipeline:
+        def run(self, _lines: list[str], *, pasted: bool, draft: bool) -> RunReport:
+            return RunReport(intake=IntakeReport(invalid=["bad-line"], unresolved=["Acme Co"]))
+
+    monkeypatch.setattr(cli, "get_pipeline", lambda _c, _e: (FakePipeline(), []))
+    result = runner.invoke(cli.app, ["run", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "0 new, 0 duplicate, 2 skipped, 0 errors" in result.output
+    assert "          Acme Co" in result.output
+
+
+def test_memory_store_pipeline_shares_one_store(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+) -> None:
+    # G5: with providers.store = memory every stage must see what intake created.
+    from outreach.config import load_config
+    from outreach.errors import ConfigError
+    from outreach.services import factory
+    from tests.unit.test_email_waterfall import FakeVerifier
+    from tests.unit.test_intake import EXAMPLE, FakeDirectory, FakePages
+
+    def off(*_a: Any, **_kw: Any) -> Any:
+        raise ConfigError("off in this test")
+
+    edit_yaml(config_dir / "settings.yaml", **{"providers.store": "memory"})
+    monkeypatch.setattr(factory, "build_directory", lambda _cfg: FakeDirectory())
+    monkeypatch.setattr(factory, "build_page_reader", lambda _cfg: FakePages(EXAMPLE))
+    monkeypatch.setattr(factory, "build_llm", off)
+    monkeypatch.setattr(factory, "build_researcher", off)
+    monkeypatch.setattr(factory, "build_verifier", lambda _c, _e: (FakeVerifier({}), []))
+    monkeypatch.setattr(factory, "build_email_sources", lambda _c, _e: ([], [], []))
+    monkeypatch.setattr(factory, "build_finders", lambda _c, _e: ([], []))
+    monkeypatch.setattr(factory, "build_guess_verifier", lambda _c, _e: None)
+    cfg = load_config(config_dir)
+    assert cfg.settings.providers.store == "memory"
+    pipeline, _warnings = cli.get_pipeline(cfg, EnvSettings())
+    result = pipeline.run(["https://www.ycombinator.com/companies/example-co"])
+    assert len(result.intake.created) == 1
+    assert result.stages["research"] == {"ok": 1, "skipped": 0, "failed": 0}
+    assert result.stages["emails"] == {"ok": 4, "skipped": 0, "failed": 0}
 
 
 def test_send_requires_approved_flag() -> None:
@@ -60,6 +126,31 @@ def mem_store(monkeypatch: pytest.MonkeyPatch) -> InMemoryStore:
 
     monkeypatch.setattr(cli, "get_store", fake)
     return store
+
+
+def test_sync_replies_exits_nonzero_when_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.actions.track import SyncReport
+
+    class FakeTracker:
+        def __init__(self, report: SyncReport) -> None:
+            self.result = report
+
+        def sync(self, *, full_rescan: bool = False) -> SyncReport:
+            return self.result
+
+    reports = [SyncReport(bounces=1, incomplete=True), SyncReport()]
+
+    def fake(_cfg: AppConfig, _env: EnvSettings, *, with_inbox: bool) -> FakeTracker:
+        return FakeTracker(reports.pop(0))
+
+    monkeypatch.setattr(cli, "get_tracker", fake)
+    result = runner.invoke(cli.app, ["sync-replies", *CFG])
+    assert result.exit_code == 1, result.output
+    assert "bounces: 1" in result.stdout  # counts still printed first
+    assert "inbox scan incomplete: re-run sync-replies" in result.stderr
+    ok = runner.invoke(cli.app, ["sync-replies", *CFG])
+    assert ok.exit_code == 0, ok.output
+    assert "incomplete" not in ok.output
 
 
 def test_suppress_by_email(mem_store: InMemoryStore) -> None:
@@ -147,3 +238,151 @@ def test_suppress_validation(mem_store: InMemoryStore) -> None:
         == 2
     )
     assert SuppressionReason.MANUAL.value == "manual"
+
+
+def test_get_sender_requires_verifier_for_real_send(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.actions.send import Sender
+    from outreach.config import load_config
+    from outreach.errors import ConfigError
+    from outreach.services import factory
+    from tests.unit.test_send import GOOD_DNS, FakeLock, FakeMailer
+
+    def no_verifier(*_: object) -> None:
+        raise ConfigError("REOON_API_KEY missing")
+
+    monkeypatch.setattr(factory, "build_verifier", no_verifier)
+    monkeypatch.setattr(factory, "build_mailer", lambda *_: FakeMailer())
+    monkeypatch.setattr(factory, "build_dns", lambda: GOOD_DNS)
+    monkeypatch.setattr(factory, "build_run_lock", FakeLock)
+    cfg, env = load_config(REPO_CONFIG), EnvSettings()
+    with pytest.raises(ConfigError, match="REOON"):
+        cli.get_sender(cfg, env, dry_run=False)
+    assert isinstance(cli.get_sender(cfg, env, dry_run=True), Sender)
+
+
+def test_send_prints_verifier_warnings(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.services import factory
+    from tests.unit.test_send import GOOD_DNS, FakeLock, FakeMailer, FakeVerifier
+
+    warn = "MV_WEBHOOK_URL not set: Reoon 'unknown' results stay unknown"
+    monkeypatch.setattr(factory, "build_verifier", lambda *_: (FakeVerifier(), [warn]))
+    monkeypatch.setattr(factory, "build_mailer", lambda *_: FakeMailer())
+    monkeypatch.setattr(factory, "build_dns", lambda: GOOD_DNS)
+    monkeypatch.setattr(factory, "build_run_lock", FakeLock)
+    for args in (["--dry-run"], []):
+        result = runner.invoke(cli.app, ["send", "--approved", *args, *CFG])
+        assert result.exit_code == 0, result.output
+        assert f"warning: {warn}" in result.output
+
+
+def test_status_excludes_invalid_and_suppressed(mem_store: InMemoryStore) -> None:
+    from outreach.domain import EmailStatus, suppression_for
+
+    c = mem_store.create_company(make_company())
+    assert c.id is not None
+    mem_store.create_founder(make_founder(id=None, company_id=c.id, email="ada@example.com",
+                                          linkedin_url=None, x_handle=None))  # fmt: skip
+    mem_store.create_founder(make_founder(id=None, company_id=c.id, email="bo@example.com",
+                                          email_status=EmailStatus.INVALID,
+                                          linkedin_url=None, x_handle=None))  # fmt: skip
+    cy = mem_store.create_founder(make_founder(id=None, company_id=c.id, email="cy@example.com",
+                                               linkedin_url=None, x_handle=None))  # fmt: skip
+    mem_store.add_suppression(suppression_for(cy, SuppressionReason.UNSUBSCRIBE, NOW))
+    (row,) = cli.company_status(mem_store)
+    assert (row["founders"], row["emails"]) == (3, 1)
+
+
+class CountingStore(InMemoryStore):
+    """Counts every store call, so status / notify stay bounded (no per-founder reads)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: Counter[str] = Counter()
+
+    def __getattribute__(self, name: str) -> Any:
+        attr = super().__getattribute__(name)
+        if callable(attr) and not name.startswith("_") and name != "calls":
+            super().__getattribute__("calls")[name] += 1
+        return attr
+
+
+def test_status_store_calls_are_bounded() -> None:
+    from outreach.domain import GateResult, suppression_for
+    from tests.conftest import make_draft
+
+    store = CountingStore()
+    for i in range(3):
+        url = f"https://www.ycombinator.com/companies/c{i}"
+        c = store.create_company(make_company(name=f"Co {i}", yc_url=url))
+        assert c.id is not None
+        for j in range(3):
+            f = store.create_founder(make_founder(id=None, company_id=c.id,
+                                                  email=f"f{i}{j}@example.com",
+                                                  linkedin_url=None, x_handle=None))  # fmt: skip
+            assert f.id is not None
+            store.create_draft(make_draft(id=None, founder_id=f.id, gate_result=GateResult.PASS,
+                                          approved=False))  # fmt: skip
+            if (i, j) == (0, 0):
+                store.add_suppression(suppression_for(f, SuppressionReason.UNSUBSCRIBE, NOW))
+    store.calls.clear()
+    rows = cli.company_status(store)
+    assert [r["emails"] for r in rows] == [2, 3, 3]  # the suppressed founder is not sendable
+    assert [r["waiting_pass"] for r in rows] == [3, 3, 3]
+    assert store.calls["is_suppressed"] == 0  # one batch read, checked in memory
+    assert store.calls["list_suppressions"] == 1
+    assert store.calls["list_drafts"] == 1
+    assert store.calls["list_founders"] <= 3  # one per company, never one per founder
+    assert sum(store.calls.values()) <= 6
+
+
+def test_notify_counts_only_waiting_drafts(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.domain import GateResult
+    from outreach.services import factory
+    from tests.conftest import SENDER, make_draft
+
+    posts: list[str] = []
+
+    class Recording:
+        def post(self, text: str) -> None:
+            posts.append(text)
+
+    monkeypatch.setattr(factory, "build_notifier", lambda _env: Recording())
+    waiting = mem_store.create_company(make_company(name="Waiting Co"))
+    done = mem_store.create_company(
+        make_company(name="Done Co", yc_url="https://www.ycombinator.com/companies/done-co")
+    )
+    assert waiting.id is not None
+    assert done.id is not None
+    fw = mem_store.create_founder(make_founder(id=None, company_id=waiting.id))
+    fd = mem_store.create_founder(make_founder(id=None, company_id=done.id))
+    assert fw.id is not None
+    assert fd.id is not None
+    pass_ = GateResult.PASS
+    mem_store.create_draft(make_draft(id=None, founder_id=fw.id, gate_result=pass_, approved=False))
+    mem_store.create_draft(make_draft(id=None, founder_id=fw.id, gate_result=pass_, approved=True))
+    mem_store.create_draft(make_draft(id=None, founder_id=fd.id, gate_result=GateResult.HUMAN,
+                                      approved=True, sent_at=NOW, sent_from=SENDER,
+                                      message_id="m1"))  # fmt: skip
+    result = runner.invoke(cli.app, ["notify", *CFG])
+    assert result.exit_code == 0, result.output
+    (text,) = posts
+    assert "- Waiting Co: 1 pass, 0 need review" in text
+    assert "Done Co" not in text
+
+
+def test_write_review_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = InMemoryStore()
+    c = store.create_company(make_company(summary=None))
+    assert c.id is not None
+    store.create_founder(make_founder(id=None, company_id=c.id, pitch_rank=None, title=None))
+    text = cli.write_review(store, c.id).read_text(encoding="utf-8")
+    assert "Summary: (none)" in text
+    assert "## -. Ada Example (founder)" in text
+    assert "None" not in text

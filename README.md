@@ -10,11 +10,11 @@ Agent pipeline: YC company URLs → founders, verified emails, briefs, and outre
 3. Create the Airtable tables from `.kiro/specs/yc-outreach/design.md` (Data section).
 4. Fill `config/guardrails.yaml` → `email.warmed_domains` and `compliance.postal_address` (sends are blocked until you do), then `uv run outreach check-config`.
 5. Put YC company URLs in `urls.txt`, one per line (git-ignored).
-6. `uv run outreach run --input urls.txt` → review drafts in Airtable/Slack → set `approved`.
+6. `uv run outreach run --input urls.txt --draft` (or paste YC URLs into Airtable `companies.yc_url` and run `uv run outreach run --draft`), then review drafts in Airtable and set `approved`.
 7. `uv run outreach send --approved`
 8. Someone unsubscribes or says no: `uv run outreach suppress --email <addr> --reason unsubscribe`.
 
-`run`, `status` and `send` are stubs until T12.
+Stages one at a time: `intake`, `research`, `emails`, `brief`, `draft --company-id ID`, `gate --company-id ID`. Then `status`, `notify` (approval summary), `send --approved [--dry-run]`, `sync-replies` (replies, bounces, opt-outs) and `report` (results by company, role and copy source). `outreach run [--input urls.txt] [--draft]` does every stage in one go, including YC URLs you paste into the Airtable `companies.yc_url` column (the row is filled in place). It never sends.
 
 ## Develop
 ```

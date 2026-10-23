@@ -13,6 +13,8 @@ Drafts are upserted per (founder, channel), so a re-draft replaces the old unsen
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from pydantic import BaseModel, Field
@@ -29,6 +31,8 @@ from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
 log = logging.getLogger(__name__)
+
+CONTACT_WINDOW: Final = timedelta(days=7)  # "this week" in the earlier-contacts line
 
 SYSTEM: Final = """You write cold outreach from one founder-operator to one startup founder.
 Write four messages: an email (subject + body), a LinkedIn connection note, a LinkedIn DM
@@ -118,26 +122,57 @@ def channels_for(founder: Founder) -> list[Channel]:
 
 class Drafter:
     def __init__(
-        self, store: Store, llm: LLM, defaults: CopyConfig, playbook: PlaybookConfig
+        self,
+        store: Store,
+        llm: LLM,
+        defaults: CopyConfig,
+        playbook: PlaybookConfig,
+        *,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
         self._llm = llm
         self._defaults = defaults
         self._playbook = playbook
+        self._now = now
+        # Recent sent drafts, read once per `run` (drafting never sends, so the set does not
+        # change during a run). None outside `run`: draft_founder then reads it itself.
+        self._recent_sent: list[Draft] | None = None
+
+    def _emailed_this_week(self, founders: list[Founder]) -> set[str]:
+        """Ids of `founders` actually emailed in the last 7 days: one store read for the set."""
+        ids = {f.id for f in founders if f.id}
+        if not ids:
+            return set()
+        since = self._now() - CONTACT_WINDOW
+        recent = self._recent_sent
+        if recent is None:
+            # sent_since is exclusive; widen by a second and keep the inclusive check here
+            recent = self._store.list_drafts(sent=True, sent_since=since - timedelta(seconds=1))
+        return {
+            d.founder_id for d in recent
+            if d.founder_id in ids and d.channel is Channel.EMAIL
+            and d.sent_at is not None and d.sent_at >= since
+        }  # fmt: skip
 
     @property
     def store(self) -> Store:
         return self._store
 
     def _upsert(
-        self, founder_id: str, channel: Channel, subject: str | None, body: str, source: str
+        self,
+        founder_id: str,
+        channel: Channel,
+        subject: str | None,
+        body: str,
+        source: str,
+        own: list[Draft],
     ) -> Draft:
-        existing = [
-            d for d in self._store.list_drafts(founder_id=founder_id)
-            if d.channel is channel and d.sent_at is None
-        ]  # fmt: skip
+        """`own` = this founder's drafts, read once per founder (not once per channel)."""
+        existing = [d for d in own if d.channel is channel and d.sent_at is None]
         if existing:
             d = existing[0]
+            # send_key / send_attempt_at are kept: an unresolved send stays blocked after a redraft
             d.subject, d.body, d.gate_result, d.approved = subject, body, None, False
             d.gate_notes, d.copy_source = None, source
             return self._store.update_draft(d)
@@ -166,10 +201,11 @@ class Drafter:
                 )
             team = self._store.list_founders(founder.company_id)
             rank = founder.pitch_rank or 1
-            earlier = sorted(
-                [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank],
-                key=lambda f: f.pitch_rank or 99,
-            )
+            # "I also reached out to X this week" must be true: only founders really emailed.
+            ahead = [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank]
+            emailed = self._emailed_this_week(ahead)
+            earlier = sorted([f for f in ahead if f.id in emailed],
+                             key=lambda f: f.pitch_rank or 99)  # fmt: skip
             prompt = build_prompt(company, founder, earlier, self._defaults.sender_name, copy)
             messages: list[Message] = [
                 {"role": "system", "content": SYSTEM},
@@ -189,9 +225,10 @@ class Drafter:
                 Channel.X_DM: (None, sanitize_dashes(out.x_dm.strip())),
             }  # fmt: skip
             ids = []
+            own = self._store.list_drafts(founder_id=founder_id)
             for ch in wanted:
                 subject, body = texts[ch]
-                ids.append(self._upsert(founder_id, ch, subject, body, copy.source).id)
+                ids.append(self._upsert(founder_id, ch, subject, body, copy.source, own).id)
             return StageResult(
                 ok=True,
                 data={"channels": [c.value for c in wanted], "draft_ids": ids,
@@ -203,16 +240,23 @@ class Drafter:
     def run(self, company_ids: list[str]) -> dict[str, StageResult]:
         """Draft every founder of the given companies, in pitch order."""
         results: dict[str, StageResult] = {}
-        for cid in company_ids:
-            founders = sorted(self._store.list_founders(cid), key=lambda f: f.pitch_rank or 99)
-            for founder in founders:
-                if founder.id is None:
-                    continue
-                try:
-                    results[founder.id] = self.draft_founder(founder.id)
-                except OutreachError as exc:
-                    log.error("draft_failed", extra={"error": type(exc).__name__})
-                    results[founder.id] = StageResult(
-                        ok=False, error=f"{type(exc).__name__}: {exc}"
-                    )
+        since = self._now() - CONTACT_WINDOW
+        self._recent_sent = self._store.list_drafts(
+            sent=True, sent_since=since - timedelta(seconds=1)
+        )
+        try:
+            for cid in company_ids:
+                founders = sorted(self._store.list_founders(cid), key=lambda f: f.pitch_rank or 99)
+                for founder in founders:
+                    if founder.id is None:
+                        continue
+                    try:
+                        results[founder.id] = self.draft_founder(founder.id)
+                    except OutreachError as exc:
+                        log.error("draft_failed", extra={"error": type(exc).__name__})
+                        results[founder.id] = StageResult(
+                            ok=False, error=f"{type(exc).__name__}: {exc}"
+                        )
+        finally:
+            self._recent_sent = None
         return results

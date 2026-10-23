@@ -21,6 +21,7 @@ from outreach.adapters.store import Store
 from outreach.domain.enums import FactKind, ModelRole, RecordKind, Stage
 from outreach.domain.models import Company, Fact, StageResult
 from outreach.domain.pitch import pitch_order
+from outreach.domain.stages import is_done
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
@@ -88,7 +89,8 @@ def finalize(draft: BriefDraft, company: Company) -> tuple[str, dict[str, BriefL
     if lines["hook"].text == UNKNOWN:
         product = next((f for f in company.facts if f.kind is FactKind.PRODUCT), None)
         if product is not None:
-            lines["hook"] = BriefLine(text=product.text, fact_ids=[product.id])
+            hook = sanitize_dashes(" ".join(product.text.split()))
+            lines["hook"] = BriefLine(text=hook, fact_ids=[product.id])
     summary = sanitize_dashes(" ".join(draft.summary.text.split()))
     if not _clean(draft.summary, ids).fact_ids or not summary.startswith(company.name):
         summary = ""
@@ -155,9 +157,25 @@ class BriefAndPlan:
         return run_stage(self._store, RecordKind.COMPANY, company_id, Stage.BRIEF, work)
 
     def plan_company(self, company_id: str) -> StageResult:
+        """Plan waits until every founder finished the email lookup (stage verify).
+
+        Brief does not wait: it reads company facts only. Plan does wait, because pitch
+        order breaks ties on email source and confidence, and draft (which only runs on
+        planned companies) moves founders past verify, so a founder drafted before the
+        lookup would never get an email. Waiting is a failed result, not a finished stage,
+        so the next run plans the company once the emails are in."""
+
         def work() -> StageResult:
             company = self._store.get_company(company_id)
-            ranked = pitch_order(self._store.list_founders(company_id))
+            founders = self._store.list_founders(company_id)
+            pending = sum(1 for f in founders if not is_done(f.stage, Stage.VERIFY))
+            if pending:
+                return StageResult(
+                    ok=False,
+                    error=f"waiting for email lookup on {pending} founder(s): "
+                    "run `outreach emails` (needs the verifier key)",
+                )
+            ranked = pitch_order(founders)
             for rank, founder in enumerate(ranked, start=1):
                 if founder.pitch_rank != rank:
                     founder.pitch_rank = rank
@@ -170,10 +188,16 @@ class BriefAndPlan:
         return run_stage(self._store, RecordKind.COMPANY, company_id, Stage.PLAN, work)
 
     def run(self, company_ids: list[str] | None = None) -> dict[str, list[StageResult]]:
-        """Brief then plan for each company (default: every company at stage research)."""
+        """Brief then plan for each company (default: every researched company not yet
+        planned, so a company left at brief by a failed or waiting plan is picked up again;
+        a finished brief is skipped, never re-sent to the LLM)."""
         if company_ids is None:
             company_ids = [
-                c.id for c in self._store.list_companies(Stage.RESEARCH) if c.id is not None
+                c.id
+                for c in self._store.list_companies()
+                if c.id is not None
+                and is_done(c.stage, Stage.RESEARCH)
+                and not is_done(c.stage, Stage.PLAN)
             ]
         results: dict[str, list[StageResult]] = {}
         for cid in company_ids:

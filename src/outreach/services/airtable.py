@@ -144,6 +144,16 @@ def from_record[M: Record](model: type[M], rec: dict[str, Any]) -> M:
     return model.model_validate(data)
 
 
+def _partial_company(rec: dict[str, Any], yc_url: str) -> Company:
+    """A matching row that fails validation, as a minimal Company (stage None, like a pasted
+    row): enough for duplicate checks. Only its record id, name (or the slug) and url."""
+    fields = rec.get("fields")
+    name = fields.get("name") if isinstance(fields, dict) else None
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 200:
+        name = yc_url.rsplit("/", 1)[-1]
+    return Company(id=str(rec.get("id")), name=name.strip(), yc_url=yc_url, stage=None)
+
+
 class AirtableStore:
     def __init__(
         self,
@@ -279,12 +289,25 @@ class AirtableStore:
     def get_company(self, id: str) -> Company:
         return self._get(Company, id)
 
-    def find_company_by_yc_url(self, yc_url: str) -> Company | None:
+    def find_company_by_yc_url(
+        self, yc_url: str, *, exclude_id: str | None = None
+    ) -> Company | None:
         if not _YC_URL.match(yc_url):
             raise ValueError("yc_url must be canonical; call normalize_yc_url() first")
-        for rec in self._list("companies", f"{{yc_url}}={q(yc_url)}"):
-            return from_record(Company, rec)
-        return None
+        formula = f"{{yc_url}}={q(yc_url)}"
+        if exclude_id is not None:
+            formula = f"AND({formula},RECORD_ID()!={q(check_record_id(exclude_id))})"
+        partial: Company | None = None
+        for rec in self._list("companies", formula):
+            try:
+                return from_record(Company, rec)
+            except ValidationError:
+                # A half-filled row (e.g. pasted with no name yet) still matches: it must never
+                # read as absent, or intake would create a duplicate company.
+                log.warning("airtable_row_partial_match", extra={"record_id": rec.get("id")})
+                if partial is None:
+                    partial = _partial_company(rec, yc_url)
+        return partial
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:
         formula = f"{{stage}}={q(stage.value)}" if stage else None
@@ -413,6 +436,28 @@ class AirtableStore:
             params={"filterByFormula": formula, "maxRecords": "1", "pageSize": "1"},
         )
         return bool(body.get("records"))
+
+    def list_suppressions(self) -> list[Suppression]:
+        """Every suppression, all pages (100 per request). Hashes and founder ids only."""
+        return self._parse_rows(Suppression, self._list("suppressions", None))
+
+    # ---------- pasted rows ----------
+    def list_pasted_companies(self) -> list[tuple[str, str]]:
+        """Rows with a yc_url and no stage: what the operator pasted in the UI."""
+        rows = self._list("companies", "AND({stage}='', {yc_url}!='')")
+        return [
+            (str(r["id"]), str(r["fields"]["yc_url"]))
+            for r in rows
+            if isinstance(r.get("fields"), dict) and r["fields"].get("yc_url")
+        ]
+
+    def adopt_pasted_company(self, id: str, c: Company) -> Company:
+        """Fill a pasted row in place (keeps the operator's row, no duplicate)."""
+        body = self._request(
+            "PATCH", "companies", record_id=id,
+            json={"fields": to_fields(c.model_copy(update={"id": id}), for_update=True)},
+        )  # fmt: skip
+        return from_record(Company, body)
 
     # ---------- stages ----------
     def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:

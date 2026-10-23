@@ -15,7 +15,7 @@ from outreach.domain.models import (
     Founder,
     Record,
     Suppression,
-    identity_hashes,
+    matches_suppression,
 )
 from outreach.domain.stages import check_stage_kind, is_done
 from outreach.errors import NotFoundError
@@ -27,6 +27,19 @@ def new_record_id() -> str:
     return "rec" + uuid.uuid4().hex[:14]
 
 
+class InMemoryStateStore:
+    """StateStore for tests: a dict."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    def put(self, key: str, value: str) -> None:
+        self.values[key] = value
+
+
 class InMemoryStore:
     def __init__(self) -> None:
         self._companies: dict[str, Company] = {}
@@ -34,6 +47,7 @@ class InMemoryStore:
         self._drafts: dict[str, Draft] = {}
         self._events: dict[str, Event] = {}
         self._suppressions: dict[str, Suppression] = {}
+        self._pasted: dict[str, tuple[str, str | None]] = {}  # record id -> (raw yc_url, name)
         self._lock = threading.Lock()
 
     # ---- generic helpers ----
@@ -67,10 +81,18 @@ class InMemoryStore:
     def get_company(self, id: str) -> Company:
         return self._get(self._companies, "company", id)
 
-    def find_company_by_yc_url(self, yc_url: str) -> Company | None:
+    def find_company_by_yc_url(
+        self, yc_url: str, *, exclude_id: str | None = None
+    ) -> Company | None:
         for c in self._companies.values():
-            if c.yc_url == yc_url:
+            if c.yc_url == yc_url and c.id != exclude_id:
                 return c.model_copy(deep=True)
+        # Pasted rows are real records on Airtable too, so they match by their raw url. Like
+        # AirtableStore, a half-filled row (no name) is a partial match, never "absent".
+        for rid, (raw, name) in self._pasted.items():
+            if raw == yc_url and rid != exclude_id:
+                slug = yc_url.rsplit("/", 1)[-1]
+                return Company(id=rid, name=name or slug, yc_url=yc_url, stage=None)
         return None
 
     def list_companies(self, stage: Stage | None = None) -> list[Company]:
@@ -150,14 +172,34 @@ class InMemoryStore:
         linkedin_url: str | None = None,
         x_handle: str | None = None,
     ) -> bool:
-        hashes = identity_hashes(email=email, linkedin_url=linkedin_url, x_handle=x_handle)
-        for s in self._suppressions.values():
-            if founder_id and s.founder_id == founder_id:
-                return True
-            for key, value in hashes.items():
-                if getattr(s, key) == value:
-                    return True
-        return False
+        return matches_suppression(
+            self._suppressions.values(), email=email, founder_id=founder_id,
+            linkedin_url=linkedin_url, x_handle=x_handle,
+        )  # fmt: skip
+
+    def list_suppressions(self) -> list[Suppression]:
+        return [s.model_copy(deep=True) for s in self._suppressions.values()]
+
+    # ---- pasted rows (operator typed only a URL) ----
+    def paste_company(self, raw_yc_url: str, *, name: str | None = None) -> str:
+        """Test/dry-run helper: simulate a row with only yc_url (and maybe name) filled in."""
+        rid = new_record_id()
+        with self._lock:
+            self._pasted[rid] = (raw_yc_url, name)
+        return rid
+
+    def list_pasted_companies(self) -> list[tuple[str, str]]:
+        return [(rid, raw) for rid, (raw, _) in self._pasted.items()]
+
+    def adopt_pasted_company(self, id: str, c: Company) -> Company:
+        """Turn a pasted row into a full company record, keeping its record id."""
+        with self._lock:
+            if id not in self._pasted:
+                raise NotFoundError(f"pasted row {id} not found")
+            del self._pasted[id]
+            stored = c.model_copy(deep=True, update={"id": id})
+            self._companies[id] = stored
+            return stored.model_copy(deep=True)
 
     # ---- stages ----
     def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:

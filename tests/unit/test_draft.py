@@ -139,8 +139,83 @@ def test_drafts_created_sanitized_and_ranked() -> None:
     cto_prompt = str(llm.calls[1][1][1]["content"])
     assert "Proof: NONE" in cto_prompt
     assert drafts[0].copy_source == "offer:role:ceo proof:role:ceo gift:none"
-    assert "Earlier contacts at this company: Ada" in str(llm.calls[1][1][1]["content"])
+    # Ada's drafts are unsent, so Bo's draft must not claim Ada was contacted.
+    assert "Earlier contacts at this company: none" in str(llm.calls[1][1][1]["content"])
     assert store.get_founder(ada).stage is Stage.DRAFT
+
+
+def test_earlier_contacts_only_founders_actually_emailed() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2027, 3, 10, 12, tzinfo=UTC)
+    d, store, (ada, bo), llm = _setup()
+    d = Drafter(store, llm, COPY, PLAY, now=lambda: now)
+    store.create_draft(make_draft(id=None, founder_id=ada, approved=False))  # unsent
+
+    def bo_prompt() -> str:
+        f = store.get_founder(bo)
+        f.stage = Stage.VERIFY
+        store.update_founder(f)
+        assert d.draft_founder(bo).ok
+        return str(llm.calls[-1][1][1]["content"])
+
+    assert "Earlier contacts at this company: none" in bo_prompt()
+    old = make_draft(id=None, founder_id=ada, channel=Channel.EMAIL, sent_from="sam@example.net",
+                     sent_at=now - timedelta(days=8))  # fmt: skip
+    store.create_draft(old)
+    assert "Earlier contacts at this company: none" in bo_prompt()
+    store.create_draft(make_draft(id=None, founder_id=ada, sent_from="sam@example.net",
+                                  sent_at=now - timedelta(days=2)))  # fmt: skip
+    assert "Earlier contacts at this company: Ada" in bo_prompt()
+
+
+class CountingDraftsStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.list_drafts_calls = 0
+
+    def list_drafts(self, **kw: Any) -> Any:
+        self.list_drafts_calls += 1
+        if kw.get("sent") is True:
+            self.sent_reads = getattr(self, "sent_reads", 0) + 1
+        return super().list_drafts(**kw)
+
+
+def test_draft_reads_drafts_once_not_per_teammate() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2027, 3, 10, 12, tzinfo=UTC)
+    _, base, (ada, _bo), llm = _setup()
+    store = CountingDraftsStore()
+    company = store.create_company(base.get_company(base.get_founder(ada).company_id))
+    assert company.id is not None
+    names = ["Ada Example", "Bo Example", "Cy Example", "Di Example", "Ed Example"]
+    ids = []
+    for rank, name in enumerate(names, start=1):
+        f = store.create_founder(make_founder(id=None, company_id=company.id, name=name,
+                                              title="Founder/CEO", pitch_rank=rank,
+                                              stage=Stage.VERIFY))  # fmt: skip
+        assert f.id is not None
+        ids.append(f.id)
+    for fid in ids[:3]:  # Ada, Bo, Cy were emailed this week, Di was not
+        store.create_draft(make_draft(id=None, founder_id=fid, sent_from="sam@example.net",
+                                      sent_at=now - timedelta(days=1)))  # fmt: skip
+    d = Drafter(store, llm, COPY, PLAY, now=lambda: now)
+    store.list_drafts_calls = 0
+    assert d.draft_founder(ids[4]).ok
+    prompt = str(llm.calls[-1][1][1]["content"])
+    assert "Earlier contacts at this company: Ada, Bo, Cy" in prompt
+    assert len(store.list_drafts(founder_id=ids[4])) == 4  # every channel drafted once
+    assert store.list_drafts_calls <= 3  # 1 teammates' sends + 1 own drafts (+ the check)
+
+    # run() reads the recent-sent set once for the whole run, not once per founder
+    for fid in ids[3:]:
+        store.update_founder(store.get_founder(fid).model_copy(update={"stage": Stage.VERIFY}))
+    store.sent_reads = 0
+    results = d.run([company.id])
+    assert len(results) == 5
+    assert store.sent_reads == 1
+    assert d._recent_sent is None  # cache cleared after the run
 
 
 def test_redraft_updates_in_place_and_skips_by_default() -> None:

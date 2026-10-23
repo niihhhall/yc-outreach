@@ -53,6 +53,18 @@ class LLMParseError(OutreachError):
         super().__init__(f"LLM output for role {role} ({model}) did not parse: {errors[:3]}")
 
 
+class LockHeldError(OutreachError):
+    """Another run holds the run lock. Never broken automatically."""
+
+    retryable = False
+
+
+class StateError(OutreachError):
+    """A small local state record (e.g. the inbox cursor) could not be read or written."""
+
+    retryable = False
+
+
 class NotFoundError(OutreachError):
     """Record does not exist."""
 

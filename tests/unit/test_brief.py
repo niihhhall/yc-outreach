@@ -19,6 +19,7 @@ from outreach.domain import (
     Stage,
 )
 from outreach.domain.pitch import pitch_order, role_group
+from outreach.domain.text import find_dashes
 from outreach.errors import LLMParseError
 from outreach.services.memory_store import InMemoryStore
 from tests.unit.test_intake import FakeLLM
@@ -66,6 +67,15 @@ def test_finalize_drops_invented_and_fills_hook() -> None:
     assert lines["signal"].text == "none found"  # invented "$10M" removed
     assert lines["hook"].text == FACTS[0].text  # falls back to the product fact
     assert lines["hook"].fact_ids == ["f1"]
+
+
+def test_fallback_hook_is_dash_sanitized() -> None:
+    dashed = Fact(id="f1", kind=FactKind.PRODUCT, text="Example\u2014AI for  teams",
+                  source_url="https://example.com/")  # fmt: skip
+    _, lines = finalize(BriefDraft.model_validate(GOOD), company(facts=[dashed, *FACTS[1:]]))
+    assert lines["hook"].fact_ids == ["f1"]
+    assert find_dashes(lines["hook"].text) == []
+    assert lines["hook"].text == "Example-AI for teams"
 
 
 def test_summary_rules() -> None:

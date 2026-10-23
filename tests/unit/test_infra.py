@@ -9,6 +9,7 @@ import logging
 import random
 import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -226,6 +227,55 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
+def test_file_state_store_roundtrip(tmp_path: Path) -> None:
+    from outreach.services.statefile import FileStateStore
+
+    state = FileStateStore(tmp_path / "state")
+    assert state.get("inbox_cursor") is None  # missing key, no directory yet
+    state.put("inbox_cursor", '{"v": 1}')
+    state.put("inbox_cursor", '{"v": 2}')
+    assert state.get("inbox_cursor") == '{"v": 2}'
+    assert FileStateStore(tmp_path / "state").get("inbox_cursor") == '{"v": 2}'  # durable
+    for bad in ("../x", "Inbox", "", "a" * 65):
+        with pytest.raises(ValueError, match="bad state key"):
+            state.put(bad, "x")
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+
+def test_file_state_store_concurrent_writers_do_not_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from outreach.errors import StateError
+    from outreach.services import statefile
+
+    state = statefile.FileStateStore(tmp_path / "state")
+    real_replace = os.replace
+    nested: list[str] = []
+
+    def interleaved(src: Any, dst: Any) -> None:
+        # Writer B runs its whole put() between writer A's temp write and A's replace.
+        if not nested:
+            nested.append("b")
+            state.put("inbox_cursor", '{"writer": "b"}')
+        real_replace(src, dst)
+
+    monkeypatch.setattr(statefile.os, "replace", interleaved)
+    state.put("inbox_cursor", '{"writer": "a"}')  # must not raise or write B's bytes as A's
+    assert state.get("inbox_cursor") == '{"writer": "a"}'  # last replace wins, whole file
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+    def broken(src: Any, dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(statefile.os, "replace", broken)
+    with pytest.raises(StateError):
+        state.put("inbox_cursor", '{"writer": "c"}')
+    assert state.get("inbox_cursor") == '{"writer": "a"}'
+    assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["inbox_cursor.json"]
+
+
 @pytest.mark.parametrize("layer", ["domain", "actions", "adapters"])
 def test_layers_never_import_vendor_clients(layer: str) -> None:
     for path in (SRC / layer).rglob("*.py"):
@@ -246,3 +296,88 @@ def test_domain_imports_only_stdlib_pydantic_domain() -> None:
                 or name == "__future__"
             )
             assert ok, (path, name)
+
+
+def test_file_state_store_corrupt_utf8_raises_state_error(tmp_path: Path) -> None:
+    from outreach.errors import StateError
+    from outreach.services.statefile import FileStateStore
+
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "inbox_cursor.json").write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(StateError, match="UnicodeDecodeError"):
+        FileStateStore(tmp_path / "state").get("inbox_cursor")
+
+
+def test_run_lock_does_not_remove_a_newer_runs_lock(tmp_path: Path) -> None:
+    # Operator deletes a stale lock while run A is still alive; run B takes the lock.
+    # When A exits it must leave B's lock in place, or a third run could start.
+    from outreach.errors import LockHeldError
+    from outreach.services.lockfile import FileRunLock
+
+    lock = FileRunLock(tmp_path)
+    path = tmp_path / "send.lock"
+    with lock.hold("send"):
+        path.unlink()
+        path.write_text("pid=999 started=x token=run-b\n", encoding="utf-8")
+    assert path.read_text(encoding="utf-8") == "pid=999 started=x token=run-b\n"
+    with pytest.raises(LockHeldError), lock.hold("send"):
+        pass
+    path.unlink()
+    with lock.hold("send"):
+        assert path.exists()
+    assert not path.exists()  # own lock still removed on exit
+
+
+def test_run_lock_non_utf8_existing_lock_raises_lock_held(tmp_path: Path) -> None:
+    from outreach.errors import LockHeldError
+    from outreach.services.lockfile import FileRunLock
+
+    (tmp_path / "send.lock").write_bytes(b"\xff\xfe\x00junk")
+    with pytest.raises(LockHeldError, match="unknown"), FileRunLock(tmp_path).hold("send"):
+        pass
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_run_lock_failed_write_leaves_no_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool
+) -> None:
+    from outreach.services import lockfile
+
+    def bad_write(_fd: int, data: bytes) -> int:
+        if short:
+            return len(data) - 1
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(lockfile.os, "write", bad_write)
+    with (
+        pytest.raises(OSError, match=r"short write|No space left"),
+        lockfile.FileRunLock(tmp_path).hold("send"),
+    ):
+        pass
+    assert not (tmp_path / "send.lock").exists()
+
+
+def test_file_state_store_closes_fd_when_fdopen_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from outreach.errors import StateError
+    from outreach.services import statefile
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def bad_fdopen(*_a: Any, **_k: Any) -> Any:
+        raise OSError(24, "Too many open files")
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(statefile.os, "fdopen", bad_fdopen)
+    monkeypatch.setattr(statefile.os, "close", track_close)
+    with pytest.raises(StateError, match="OSError"):
+        statefile.FileStateStore(tmp_path / "state").put("inbox_cursor", "{}")
+    assert len(closed) == 1  # the mkstemp descriptor is not leaked
+    assert list((tmp_path / "state").iterdir()) == []  # temp file removed too

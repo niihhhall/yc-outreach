@@ -4,18 +4,25 @@ from __future__ import annotations
 
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.llm import LLM
+from outreach.adapters.lock import RunLock
+from outreach.adapters.mailer import DnsResolver, InboxReader, Mailer, Notifier
 from outreach.adapters.research import Researcher, WebSearch
+from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
+from outreach.services.agentmail import AgentMailMailer
 from outreach.services.airtable import AirtableStore
 from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
 from outreach.services.budget import DailyBudget
 from outreach.services.exa import ExaSearch
 from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFinder
 from outreach.services.getprospect import GetProspectCsv
+from outreach.services.lockfile import FileRunLock
 from outreach.services.memory_store import InMemoryStore
+from outreach.services.notify import GoogleDoh, SlackNotifier, StdoutNotifier
 from outreach.services.openai_compat import OpenAICompatLLM
+from outreach.services.statefile import FileStateStore
 from outreach.services.tavily import TavilyResearcher, TavilySearch
 from outreach.services.verifiers import (
     BudgetedVerifier,
@@ -131,6 +138,37 @@ def build_email_sources(
     else:
         warnings.append("Bright Data SERP off (BRIGHTDATA_SERP_ZONE)")
     return fetchers, searchers, warnings
+
+
+def build_mailer(env: EnvSettings) -> Mailer:
+    env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
+    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+
+
+def build_inbox(env: EnvSettings) -> InboxReader:
+    env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
+    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+
+
+def build_dns() -> DnsResolver:
+    return GoogleDoh()
+
+
+def build_run_lock() -> RunLock:
+    """Phase 1: a lock file in `.locks/` (git-ignored) of the working directory."""
+    return FileRunLock()
+
+
+def build_state_store() -> StateStore:
+    """Phase 1: small JSON files in `.state/` (git-ignored) of the working directory."""
+    return FileStateStore()
+
+
+def build_notifier(env: EnvSettings) -> Notifier:
+    """Slack when configured, else stdout."""
+    if env.value("SLACK_BOT_TOKEN") and env.value("SLACK_APPROVAL_CHANNEL"):
+        return SlackNotifier(env.value("SLACK_BOT_TOKEN"), env.value("SLACK_APPROVAL_CHANNEL"))
+    return StdoutNotifier()
 
 
 def build_researcher(cfg: AppConfig, env: EnvSettings) -> Researcher:

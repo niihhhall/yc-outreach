@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterable
 from typing import Any, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -103,6 +104,10 @@ class Draft(Record):
     message_id: str | None = None
     gate_notes: str | None = None  # failed gate checks, for the operator (Airtable long text)
     copy_source: str | None = None  # where offer/proof/gift came from, e.g. "offer:role:ceo"
+    # Durable claim written BEFORE the mailer is called. send_attempt_at set and sent_at None
+    # = unresolved: never sent automatically again until the operator resolves it.
+    send_key: str | None = None  # idempotency key `record_id:send`
+    send_attempt_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def _rules(self) -> Self:
@@ -118,6 +123,7 @@ class Event(Record):
     type: EventType
     reply_class: str | None = None  # Airtable field `class`
     payload_ref: str | None = None
+    sent_message_id: str | None = None  # our outbound message id this event belongs to
     at: AwareDatetime
 
 
@@ -168,6 +174,24 @@ def identity_hashes(
             with contextlib.suppress(ValueError):
                 out[key] = identity_sha256(normalize(value))
     return out
+
+
+def matches_suppression(
+    suppressions: Iterable[Suppression],
+    *,
+    email: str | None,
+    founder_id: str | None,
+    linkedin_url: str | None = None,
+    x_handle: str | None = None,
+) -> bool:
+    """Same rule as Store.is_suppressed, over suppressions already read (batch checks)."""
+    hashes = identity_hashes(email=email, linkedin_url=linkedin_url, x_handle=x_handle)
+    for s in suppressions:
+        if founder_id and s.founder_id == founder_id:
+            return True
+        if any(getattr(s, key) == value for key, value in hashes.items()):
+            return True
+    return False
 
 
 def suppression_for(founder: Founder, reason: SuppressionReason, at: AwareDatetime) -> Suppression:

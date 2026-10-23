@@ -20,8 +20,15 @@ from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.config import CopyConfig, PlaybookConfig
 from outreach.domain.enums import Channel, GateResult, ModelRole, RecordKind, Stage
-from outreach.domain.gate import CAPS, SUBJECT_MAX_WORDS, check_draft, describe
+from outreach.domain.gate import (
+    ALLOWED_NUMBERS,
+    CAPS,
+    SUBJECT_MAX_WORDS,
+    check_draft,
+    describe,
+)
 from outreach.domain.models import Company, Draft, Founder, StageResult
+from outreach.domain.stages import is_done
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError, OutreachError
 
@@ -61,8 +68,13 @@ class Gate:
     def store(self) -> Store:
         return self._store
 
+    @staticmethod
+    def _extra_numbers(company: Company) -> list[str]:
+        """Company numbers the copy may use beyond the facts (team size, batch)."""
+        return [x for x in (str(company.founder_count or ""), company.batch or "") if x]
+
     def _check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
-        extra = str(company.founder_count or "") + " " + (company.batch or "")
+        extra = " ".join(self._extra_numbers(company))
         # Only THIS founder's offer/proof numbers are allowed (no leaking another role's proof).
         copy = resolve_copy(founder, company, self._playbook, self._defaults)
         return check_draft(
@@ -70,17 +82,25 @@ class Gate:
             copy_text=copy.numbers_text, allowed_numbers_text=extra,
         ).reasons  # fmt: skip
 
-    def _rewrite(self, d: Draft, company: Company, reasons: tuple[str, ...]) -> Rewrite | None:
+    def _rewrite(
+        self, d: Draft, company: Company, founder: Founder, reasons: tuple[str, ...]
+    ) -> Rewrite | None:
         if self._llm is None:
             return None
         unit, cap = CAPS[d.channel]
         facts = "\n".join(f"{f.id} [{f.kind.value}] {f.text}" for f in company.facts)
+        # Same sources as _check, so the rewrite may keep exactly what the check accepts.
+        copy = resolve_copy(founder, company, self._playbook, self._defaults)
+        allowed = sorted(ALLOWED_NUMBERS, key=int, reverse=True) + self._extra_numbers(company)
         msg = (
             f"Channel: {d.channel.value} (cap {cap} {unit}"
             + (f", subject max {SUBJECT_MAX_WORDS} words" if d.channel is Channel.EMAIL else "")
             + ")\nFailed checks:\n- "
             + "\n- ".join(describe(reasons, d.channel))
-            + f"\n\nFacts:\n{facts}\n\nSubject: {d.subject or '(none)'}\nMessage:\n{d.body}"
+            + f"\n\nFacts:\n{facts}\n\n"
+            + f"Offer: {copy.offer or 'NONE'}\nProof: {copy.proof or 'NONE'}\n"
+            + f"Gift link: {copy.gift_url or 'NONE'}\nAllowed numbers: {', '.join(allowed)}\n\n"
+            + f"Subject: {d.subject or '(none)'}\nMessage:\n{d.body}"
         )
         messages: list[Message] = [
             {"role": "system", "content": SYSTEM},
@@ -97,7 +117,7 @@ class Gate:
         reasons = self._check(d, company, founder)
         rewritten = False
         if reasons and not set(reasons) <= NOT_REWRITABLE:
-            fixed = self._rewrite(d, company, reasons)
+            fixed = self._rewrite(d, company, founder, reasons)
             if fixed is not None:
                 d.body = sanitize_dashes(fixed.body.strip())
                 if d.channel is Channel.EMAIL and fixed.subject:
@@ -113,6 +133,9 @@ class Gate:
     def gate_founder(self, founder_id: str) -> StageResult:
         def work() -> StageResult:
             founder = self._store.get_founder(founder_id)
+            if not is_done(founder.stage, Stage.DRAFT):
+                # Never mark gate on a founder whose draft failed or never ran.
+                return StageResult(ok=False, error="not drafted: run `outreach draft` first")
             company = self._store.get_company(founder.company_id)
             drafts = [d for d in self._store.list_drafts(founder_id=founder_id)
                       if d.sent_at is None]  # fmt: skip

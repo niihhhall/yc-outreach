@@ -81,6 +81,43 @@ def test_numbers_and_facts_helpers() -> None:
     assert not has_fact("a great product", FACTS)
 
 
+def test_has_fact_ignores_facts_without_content_words() -> None:
+    empty = [Fact(id="f9", kind=FactKind.STAGE, source_url="https://example.com/", text="YC W27")]
+    assert not has_fact("anything at all here", empty)
+    both = empty + FACTS[:1]
+    assert not has_fact("anything at all here", both)
+    assert has_fact("connects with 200+ tools like Gmail", both)
+
+
+def _fact(text: str) -> list[Fact]:
+    return [Fact(id="f8", kind=FactKind.SIGNAL, source_url="https://example.com/", text=text)]
+
+
+def test_plus_numbers_match_their_base() -> None:
+    teams = _fact("Used by 10 teams and 1000 users")
+    assert invented_numbers("used by 10+ teams", teams, "") == set()
+    assert invented_numbers("over 1,000+ users", teams, "") == set()
+    assert invented_numbers("used by 12+ teams", teams, "") == {"12"}
+
+
+def test_number_formats_normalized() -> None:
+    assert invented_numbers("now 1000 users", _fact("1,000 users signed up"), "") == set()
+    assert invented_numbers("now 1,000 users", _fact("1000 users signed up"), "") == set()
+    assert invented_numbers("costs 1.50 per seat", _fact("costs 1.5 per seat"), "") == set()
+    assert invented_numbers("cut churn 40%", _fact("cut churn by 40"), "") == set()
+    assert invented_numbers("cut churn 40", _fact("cut churn by 40%"), "") == set()
+    assert invented_numbers("cut churn 45%", _fact("cut churn by 40%"), "") == {"45"}
+
+
+def test_question_mark_inside_url_is_not_a_cta() -> None:
+    body = GOOD.replace("https://example.org/gift", "https://example.org/gift?view=public")
+    assert "?view" in body
+    reasons = check(body)
+    assert "cta_count" not in reasons
+    assert "cta_not_last" not in reasons
+    assert reasons == ()
+
+
 # ---------- action ----------
 
 
@@ -120,6 +157,24 @@ def test_fail_rewrite_once_then_pass() -> None:
     assert store.get_draft(did).body == GOOD
 
 
+def test_rewrite_prompt_includes_founder_copy_values() -> None:
+    llm = FakeLLM({"subject": "Example Co idea", "body": GOOD})
+    g, store, fid, _did = _setup(GOOD + "\n\nI also reached out to Bo.", llm)
+    f = store.get_founder(fid)
+    f.proof, f.gift_url = "Saved 20 hours a week", "https://example.org/ada-gift"
+    store.update_founder(f)
+    c = store.get_company(f.company_id)
+    c.batch = "Winter 2027"
+    store.update_company(c)
+    g.gate_founder(fid)
+    assert len(llm.calls) == 1
+    user = str(llm.calls[0][1][1]["content"])
+    assert "Offer: We run outbound for you" in user
+    assert "Proof: Saved 20 hours a week" in user
+    assert "Gift link: https://example.org/ada-gift" in user
+    assert "Allowed numbers: 15, 2, 1, 4, Winter 2027" in user
+
+
 def test_fail_after_rewrite_goes_to_human_with_notes() -> None:
     llm = FakeLLM({"body": "Hi Ada, great product!"})
     g, store, fid, did = _setup("Hi Ada, nice.", llm)
@@ -138,6 +193,26 @@ def test_placeholder_only_is_not_rewritten() -> None:
     assert row["reasons"] == ["placeholder"]
     assert llm.calls == []
     assert store.get_draft(did).gate_result is GateResult.HUMAN
+
+
+def test_gate_fails_when_founder_not_drafted() -> None:
+    store = InMemoryStore()
+    c = store.create_company(Company(name="Example Co", facts=FACTS, stage=Stage.PLAN,
+                                     yc_url="https://www.ycombinator.com/companies/x"))  # fmt: skip
+    assert c.id is not None
+    undrafted = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.VERIFY))
+    no_channel = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.DRAFT))
+    assert undrafted.id is not None
+    assert no_channel.id is not None
+    g = Gate(store, None, COPY)
+    res = g.gate_founder(undrafted.id)
+    assert res.ok is False
+    assert "outreach draft" in (res.error or "")
+    assert store.get_founder(undrafted.id).stage is Stage.VERIFY
+    ok = g.gate_founder(no_channel.id)
+    assert ok.ok is True
+    assert ok.data == {"drafts": []}
+    assert store.get_founder(no_channel.id).stage is Stage.GATE
 
 
 def test_no_llm_still_checks() -> None:
