@@ -89,3 +89,21 @@ def test_relative_output_is_anchored_to_root(
     monkeypatch.setattr(codemap, "build_map", lambda _root=ROOT: "map\n")
     assert codemap.main(["--output", "out/map.md"], root=tmp_path) == 0
     assert (tmp_path / "out" / "map.md").read_text(encoding="utf-8") == "map\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [(b"def broken(:\n", "SyntaxError"), (b"x = '\xff\xfe'\n", "UnicodeDecodeError")],
+)
+def test_unparsable_file_exits_with_clear_message(
+    tmp_path: Path, content: bytes, error: str
+) -> None:
+    (tmp_path / "bad.py").write_bytes(content)
+    with pytest.raises(SystemExit, match=f"codemap: cannot parse bad.py: {error}"):
+        codemap.parse_file(tmp_path, "bad.py")
+
+
+def test_header_describes_the_real_stale_check() -> None:
+    text = codemap.build_map(ROOT)
+    assert "a unit test fails when stale" in text
+    assert "CI fails when stale" not in text
