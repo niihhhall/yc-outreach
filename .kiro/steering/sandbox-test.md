@@ -1,27 +1,27 @@
 ---
 inclusion: always
 ---
-# Sandbox test in progress (MARKEYE-86)
+# Demo mode on one environment (MARKEYE-86 passed, MARKEYE-89 live)
 
-We are testing the full flow on one YC company (Godpack), from the pasted URL to reply handling, in sandbox mode. Checklist: `docs/sandbox-test-checklist.md`. Runbook: `docs/sandbox.md`.
+The full sandbox test (Godpack, MARKEYE-86) passed and its 20 findings are fixed. The system now runs on Render + Temporal Cloud + the shared Airtable base in demo mode: every email goes only to the operator (`SANDBOX_EMAIL`). Runbooks: `docs/sandbox.md`, `docs/render.md` section 9. Checklist (history): `docs/sandbox-test-checklist.md`.
 
-Rules while this test runs:
-- Run one stage at a time and show the operator what it found (founders, LinkedIn, X, emails with source and confidence, facts, drafts). Do not skip a stage because the record already exists.
-- Delete only the Godpack records before the run. Do not wipe the other companies. Do not run `sandbox cleanup` until the end of the test.
-- Every fix is its own commit on branch `markeye-86-e2e-sandbox-test`, with a regression test, then update the checklist (status marks and the Findings table) and this file.
-- Never commit `config/playbook.yaml` (it holds the demo offer) or any real founder data.
+Rules while demo mode is on:
+- One environment. No copy of the Airtable base, no second Slack app, no separate sandbox deployment.
+- `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD`, `SANDBOX_LEDGER` are set only in the Render dashboard/API, never in `render.yaml`.
+- Never commit `config/playbook.yaml` (it holds the offer) or any real founder data. The demo offer lives on the founder row in Airtable (`founders.offer`).
+- Approval order: tick `approved` in Airtable first, then press Approve sends in Slack.
 - Run `send` and `send --dry-run` one at a time, never in parallel.
-- A failed stage stops the run. Report it, then fix it as a separate commit.
-- Replies must come from an authenticated sender (Gmail). `markeye.space` mail is hidden by AgentMail until its DNS is fixed.
-- Sandbox processes use a local Temporal server: set `TEMPORAL_ADDRESS=localhost:7233`, `TEMPORAL_NAMESPACE=default`, `TEMPORAL_API_KEY=` as process env vars (never edit `.env` for this). Cloud stays for production.
+- A failed stage stops the run. Report it, then fix it as its own commit with a regression test.
+- Replies must come from an authenticated sender (Gmail). `markeye.space` mail is hidden by AgentMail until its SPF/DKIM is fixed.
 - No hard-coded lines in messages. An offer term (price, trial, guarantee, timeline) appears only if the operator wrote it in the offer or proof. The gate rejects promises and market claims that no fact or offer text supports.
+- Opt-out replies suppress real records permanently: test them only on the operator's own record.
+- Add companies with `outreach intake-manual` (own company) or by pasting rows in Airtable. Load the YC list only when the operator says so.
+- Do not touch the other Render services (`alexreview-ai`, `omnichy-web`, `markeye-whatsapp-agent`, `codeverity-backend`).
 
 ## Current state (2026-10-24)
 
-Done and live-verified: intake, research, emails, brief, pitch order, drafts, gate, approval, dry run, send, reply sync, opt-out, one founder a day, Temporal on the local server (stages, approval, deferral, reply signal, cancel), web service security probes, Slack alert and Approve button, AgentMail webhook reply path, Jev gate (works, too strict, kept off).
+Live: `outreach-web` and `outreach-pipeline-worker` on Render, AgentMail webhook and Slack interactivity pointed at the web service. First end-to-end run on Markeye worked (draft, Slack approve, send, reply `interested`). No Temporal schedule exists.
 
-Fixes made in this test (each its own commit, with tests): AgentMail scan cursor format, hard-coded trial line removed, `unsupported_claim` gate rule, suppressed founders get no new drafts, Slack alert edited after a click (MARKEYE-87), Airtable 403 for a deleted record read as gone.
+Before go-live: offer, proof, sender, postal address, warmed domain, `markeye.space` SPF/DKIM (MARKEYE-33); remove the three sandbox switches from both Render services and redeploy; then `outreach schedule apply`.
 
-Left: real `sandbox cleanup` (after the operator's yes), revert `config/playbook.yaml`, stop the local Temporal server, operator removes `SANDBOX_EMAIL` from `.env`, rotate the Bright Data zone password and the Slack Verification Token (both were shown in screenshots).
-
-Open items outside this branch: `markeye.space` SPF and DKIM before real sending and the offer, proof, sender, address (MARKEYE-33); tune the Jev gate (MARKEYE-88); Context.dev signals and fact re-check (T19, MARKEYE-28); bounce is covered by unit tests only (no live bounce).
+Open items: Jev gate tuning (MARKEYE-88, gate stays off); Context.dev signals (T19, MARKEYE-28); 6-company demo (T13, MARKEYE-22); social plugin (T20) and ramp (T21); bounce is covered by unit tests only. Operator still to rotate the Bright Data zone password and the Slack Verification Token, and delete the Render API key.
