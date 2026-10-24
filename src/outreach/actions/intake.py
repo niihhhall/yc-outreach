@@ -252,10 +252,11 @@ class ManualReport:
 
 
 def _website(raw: str) -> str:
-    """https URL of the company site; ValueError when it is not an http(s) address."""
+    """https URL of the company site. ValueError for anything else: facts must cite an https
+    page (Fact.source_url), so an http site could only ever produce zero facts."""
     text = raw.strip()
     parts = urlsplit(text)
-    if parts.scheme not in ("http", "https") or not parts.netloc or " " in text:
+    if parts.scheme != "https" or not parts.netloc or " " in text:
         raise ValueError("website must be a full address starting with https://")
     return text
 

@@ -228,3 +228,13 @@ def test_cli_does_not_print_a_rejected_email(monkeypatch: pytest.MonkeyPatch) ->
     assert "typo.person" not in result.output
     assert "host.example" not in result.output
     assert "email" in result.output
+
+
+def test_only_https_websites_are_accepted_and_the_message_says_so() -> None:
+    """Facts must cite an https page, so an http site could only ever give zero facts."""
+    store = InMemoryStore()
+    with pytest.raises(ValueError, match="https://") as info:
+        add(manual(store), website="http://operator.example.com")
+    assert "http" in str(info.value)
+    assert store.list_companies() == []
+    assert add(manual(store), website="https://operator.example.com").ok
