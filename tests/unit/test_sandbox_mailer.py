@@ -11,7 +11,7 @@ import pytest
 from outreach.adapters.mailer import ApprovalNotifier
 from outreach.domain.sandbox import SANDBOX_PREFIX
 from outreach.domain.text import find_dashes
-from outreach.errors import ConfigError, GuardrailError
+from outreach.errors import ConfigError, GuardrailError, OutreachError
 from outreach.sandbox.mailer import SandboxIntent, SandboxMailer, SandboxNotifier
 from outreach.services.agentmail import AgentMailMailer
 from tests.unit.sandbox_helpers import AM_INBOX, AM_KEY, TARGET, InnerMailer, sandbox_mailer
@@ -207,3 +207,13 @@ def test_notifier_prefixes_post_and_approval() -> None:
     plain = PlainPosts()
     SandboxNotifier(plain).post_approval("x", "recCOMPANY0000001")
     assert plain.posts == ["[SANDBOX] x"]
+
+
+def test_inner_mailer_records_labels_and_can_fail() -> None:
+    inner = InnerMailer()
+    inner.send(to="a@b.co", subject="s", text="t", headers={}, labels=["yc-outreach"])
+    assert inner.sent[0]["labels"] == ["yc-outreach"]
+    failing = InnerMailer(fail=True)
+    with pytest.raises(OutreachError):
+        failing.send(to="a@b.co", subject="s", text="t", headers={}, labels=[])
+    assert failing.sent == []

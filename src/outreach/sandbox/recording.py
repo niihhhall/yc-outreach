@@ -79,14 +79,15 @@ class RecordingStore:
     ) -> R:
         if rec.id is None:
             return update(rec)  # the inner store raises
-        if not self._ledger.created(table, rec.id):
-            old, new = snapshot(get(rec.id)), snapshot(rec)
-            fields = changed_fields(old, new)
-            if fields:  # write-ahead: no entry, no update
-                self._ledger.append(op="update", table=table, id=rec.id,
-                                    before={k: old.get(k) for k in fields},
-                                    after={k: new[k] for k in fields})  # fmt: skip
-        return update(rec)
+        with self._ledger.transaction():  # read, ledger entry and Store write in one order
+            if not self._ledger.created(table, rec.id):
+                old, new = snapshot(get(rec.id)), snapshot(rec)
+                fields = changed_fields(old, new)
+                if fields:  # write-ahead: no entry, no update
+                    self._ledger.append(op="update", table=table, id=rec.id,
+                                        before={k: old.get(k) for k in fields},
+                                        after={k: new[k] for k in fields})  # fmt: skip
+            return update(rec)
 
     # ---------- companies ----------
     def create_company(self, c: Company) -> Company:
@@ -213,10 +214,11 @@ class RecordingStore:
     def mark_stage(self, kind: RecordKind, record_id: str, stage: Stage) -> None:
         check_stage_kind(kind, stage)
         table: Table = "companies" if kind is RecordKind.COMPANY else "founders"
-        if not self._ledger.created(table, record_id):
-            prev = self._inner.get_stage(kind, record_id)
-            if not is_done(prev, stage):  # write-ahead
-                self._ledger.append(op="update", table=table, id=record_id,
-                                    before={"stage": prev.value if prev else None},
-                                    after={"stage": stage.value})  # fmt: skip
-        self._inner.mark_stage(kind, record_id, stage)
+        with self._ledger.transaction():  # read, ledger entry and Store write in one order
+            if not self._ledger.created(table, record_id):
+                prev = self._inner.get_stage(kind, record_id)
+                if not is_done(prev, stage):  # write-ahead
+                    self._ledger.append(op="update", table=table, id=record_id,
+                                        before={"stage": prev.value if prev else None},
+                                        after={"stage": stage.value})  # fmt: skip
+            self._inner.mark_stage(kind, record_id, stage)

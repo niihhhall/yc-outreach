@@ -238,3 +238,20 @@ def test_sandbox_postal_address_config_validation(gcfg: GuardrailsConfig) -> Non
     for bad in ("{{postal}}", "Sandbox \u2014 test", "Sandbox \u2013 test", "   "):
         with pytest.raises(ValueError, match=r"sandbox_postal_address|dash|at least 1"):
             ComplianceConfig(**base, sandbox_postal_address=bad)
+
+
+def test_sandbox_resend_after_restore_uses_a_new_idempotency_key(gcfg: GuardrailsConfig) -> None:
+    """AgentMail replays the first message for a repeated key within 24 hours, so a resend
+    after cleanup restored the draft must carry a different key."""
+    store, (did,) = setup(gcfg)
+    inner = InnerMailer()
+    sender = sandbox_sender(store, gcfg, SandboxMailer(inner, TARGET))
+    assert sender.run().sent == [did]
+    d = store.get_draft(did)
+    store.update_draft(d.model_copy(update={"sent_at": None, "sent_from": None,
+                                            "message_id": None, "send_key": None,
+                                            "send_attempt_at": None}))  # fmt: skip
+    assert sender.run().sent == [did]
+    first, second = inner.sent
+    assert first["idempotency_key"] != second["idempotency_key"]
+    assert first["idempotency_key"].startswith(f"{did}.send")

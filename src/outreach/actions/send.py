@@ -39,6 +39,7 @@ still applies, and the SandboxMailer sends to the sandbox inbox only.
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -206,6 +207,7 @@ class Sender:
 
     def _run(self, *, dry_run: bool, founder_ids: Collection[str] | None = None) -> SendReport:
         report = SendReport(warnings=list(self._setup_warnings))
+        run_token = uuid.uuid4().hex[:12]  # sandbox only: one key per run, stable inside it
         if self._sandbox:
             report.warnings.append("sandbox: every message goes to the sandbox inbox")
         if dry_run and self._verifier is None:
@@ -326,6 +328,8 @@ class Sender:
                     founders[founder.id] = founder
                 headers = list_unsubscribe_headers(self._cfg.compliance, sender)
                 key = d.send_key.replace(":", ".")
+                if self._sandbox:  # cleanup restores drafts: a repeated key would replay
+                    key = f"{key}.{run_token}"  # the first message instead of sending
                 try:
                     if isinstance(self._mailer, SandboxMailer):  # to: replaced by the sandbox
                         msg = self._mailer.send(

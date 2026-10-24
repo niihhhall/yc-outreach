@@ -17,6 +17,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -114,17 +115,19 @@ def changed_fields(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
 def file_mutex(
     path: Path = LOCK_PATH,
     *,
-    timeout_s: float = 10.0,
-    stale_s: float = 30.0,
+    timeout_s: float = 60.0,
+    stale_s: float = 120.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Locker:
-    """Cross-process mutex for one ledger read-modify-write (held for milliseconds): a lock
-    file created with O_CREAT | O_EXCL. A lock older than `stale_s` is broken; waiting longer
+    """Cross-process mutex for one ledger read-modify-write (an update also holds it across
+    the Store write): a lock file created with O_CREAT | O_EXCL that holds the owner's token,
+    and only the owner removes it. A lock older than `stale_s` is broken; waiting longer
     than `timeout_s` raises StateError."""
 
     @contextlib.contextmanager
     def hold() -> Iterator[None]:
         deadline = time.monotonic() + timeout_s
+        token = uuid.uuid4().hex.encode()  # who owns the lock file
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -149,13 +152,19 @@ def file_mutex(
                 continue
             except OSError as exc:
                 raise StateError(f"could not lock {path}: {type(exc).__name__}") from exc
-            os.close(fd)
+            try:
+                os.write(fd, token)
+            finally:
+                os.close(fd)
             break
         try:
             yield
         finally:
+            # release only a lock this holder still owns: after a stale break the file
+            # belongs to the writer that took over
             with contextlib.suppress(OSError):
-                path.unlink()
+                if path.read_bytes() == token:
+                    path.unlink()
 
     return hold
 
@@ -170,13 +179,26 @@ class SandboxLedger:
     ) -> None:
         self._state = state
         self._locker = locker
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._depth = 0
         self._now = now
 
     @contextlib.contextmanager
     def _held(self) -> Iterator[None]:
-        with self._lock, self._locker() if self._locker else contextlib.nullcontext():
-            yield
+        # re-entrant: a transaction() keeps the lock across the ledger append and the Store
+        # write; the file lock is taken once, by the outermost holder
+        with self._lock, contextlib.ExitStack() as stack:
+            if self._depth == 0 and self._locker:
+                stack.enter_context(self._locker())
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+
+    def transaction(self) -> AbstractContextManager[None]:
+        """Hold the ledger lock (this process and the file lock) until the block ends."""
+        return self._held()
 
     def _read(self) -> _File:
         raw = self._state.get(LEDGER_KEY)

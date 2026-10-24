@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 
 from outreach.domain import EmailStatus, EventType, RecordKind, Stage, SuppressionReason
-from outreach.domain.models import Event, Suppression
+from outreach.domain.models import Event, Founder, Suppression
+from outreach.domain.sandbox import LEDGER_KEY
 from outreach.errors import GuardrailError, StateError
 from outreach.sandbox.ledger import LedgerEntry, SandboxLedger, file_mutex
 from outreach.sandbox.recording import RecordingStore
@@ -354,3 +355,55 @@ def test_pending_entry_validation(kw: dict[str, Any]) -> None:
     with pytest.raises(StateError, match="bad sandbox ledger entry"):
         ledger.append(**kw)
     assert ledger.entries() == []
+
+
+def test_file_mutex_release_keeps_a_lock_taken_over_after_stale_break(tmp_path: Path) -> None:
+    """A holder that ran past stale_s must not delete the lock of the writer that broke it."""
+    lock = tmp_path / "x.lock"
+    hold = file_mutex(lock, timeout_s=1.0, stale_s=30.0)
+    first, second = hold(), hold()
+    first.__enter__()
+    old = time.time() - 60
+    os.utime(lock, (old, old))  # the first holder is now stale
+    second.__enter__()  # breaks it and takes the lock
+    first.__exit__(None, None, None)  # late release of the first holder
+    assert lock.exists()  # the second writer still holds the lock
+    second.__exit__(None, None, None)
+    assert not lock.exists()
+
+
+def test_recording_serializes_ledger_append_and_store_write() -> None:
+    """A second update of the same record waits for the first one's store write, so the
+    ledger order is the write order (no false conflicts in cleanup)."""
+    entered, release = threading.Event(), threading.Event()
+
+    class Slow(InMemoryStore):
+        calls = 0
+
+        def update_founder(self, f: Founder) -> Founder:
+            Slow.calls += 1
+            if Slow.calls == 1:
+                entered.set()
+                release.wait(5)
+            return super().update_founder(f)
+
+    store, raw, ledger, state = recording(Slow())
+    c = raw.create_company(make_company())
+    f = raw.create_founder(make_founder(id=None, company_id=c.id))
+    one = f.model_copy(update={"title": "CEO"})
+    two = f.model_copy(update={"title": "CTO"})
+    a = threading.Thread(target=store.update_founder, args=(one,))
+    b = threading.Thread(target=store.update_founder, args=(two,))
+    a.start()
+    assert entered.wait(5)
+    b.start()
+    time.sleep(0.3)
+    # read the stored ledger directly (entries() would wait for the lock A holds)
+    stored = json.loads(state.get(LEDGER_KEY) or "{}")
+    assert len(stored["entries"]) == 1  # B has not written its entry while A writes
+    release.set()
+    a.join(5)
+    b.join(5)
+    first, second = ledger.entries()
+    assert first.after == {"title": "CEO"}
+    assert second.before == {"title": "CEO"}

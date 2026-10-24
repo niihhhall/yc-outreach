@@ -11,6 +11,7 @@ import pytest
 from outreach.actions.send import Sender
 from outreach.adapters.mailer import SentMessage
 from outreach.config import EnvSettings, GuardrailsConfig
+from outreach.errors import OutreachError
 from outreach.sandbox.ledger import SandboxLedger
 from outreach.sandbox.mailer import SandboxMailer
 from outreach.sandbox.recording import RecordingStore
@@ -50,8 +51,10 @@ class InnerMailer:
 
     def send(self, *, to: str, subject: str, text: str, headers: Mapping[str, str],
              labels: list[str], idempotency_key: str | None = None) -> SentMessage:  # fmt: skip
+        if self.fail:
+            raise OutreachError("synthetic mailer failure")
         self.sent.append({"to": to, "subject": subject, "text": text, "headers": dict(headers),
-                          "idempotency_key": idempotency_key})  # fmt: skip
+                          "labels": list(labels), "idempotency_key": idempotency_key})  # fmt: skip
         return SentMessage(message_id=f"sbx-{len(self.sent)}")
 
 
