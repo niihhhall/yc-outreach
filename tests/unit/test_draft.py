@@ -295,3 +295,29 @@ def test_opening_fact_differs_per_rank() -> None:
     assert opening_fact(c, 1) == "f2: ships weekly"
     assert opening_fact(c, 2) == "f3: founder demos"  # stage facts never open
     assert opening_fact(c, 3) == "f2: ships weekly"
+
+
+def test_no_hard_coded_offer_terms_in_prompts() -> None:
+    """MARKEYE-86: every message is written fresh from the founder's facts and the operator's
+    offer. No trial, price or promise is baked into the writer or the gate rewrite prompts."""
+    from outreach.actions.draft import SYSTEM as WRITER
+    from outreach.actions.gate import SYSTEM as REWRITER
+
+    for prompt in (WRITER, REWRITER):
+        low = prompt.lower()
+        assert "free 2 week" not in low
+        assert "2 week" not in low
+        assert "stop if there is no result" not in low
+    assert "trial line" not in WRITER.lower()
+    assert "only if" in WRITER.lower()
+    assert "written in the offer" in WRITER.lower()
+
+
+def test_trial_number_is_not_whitelisted_for_the_gate() -> None:
+    """The "2" used to be allowed because of the fixed trial line; now a draft needs it in
+    a fact or the operator's offer or proof."""
+    from outreach.domain.gate import ALLOWED_NUMBERS, invented_numbers
+
+    assert "2" not in ALLOWED_NUMBERS
+    assert invented_numbers("A 2 week trial for you", [], "") == {"2"}
+    assert invented_numbers("A 2 week trial for you", [], "Offer: a 2 week pilot") == set()

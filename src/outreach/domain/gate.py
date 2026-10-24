@@ -39,8 +39,8 @@ BANNED: Final = (
     "most tools", "most workspaces", "most companies", "most teams", "wide surface",
     "i keep coming back to", "love what you", "huge fan", "amazing", "incredible", "!",
 )  # fmt: skip
-# Numbers the copy rules themselves allow (CTA + trial wording).
-ALLOWED_NUMBERS: Final = frozenset({"15", "2", "1"})
+# Numbers the copy rules themselves allow (the CTA example and the word "one").
+ALLOWED_NUMBERS: Final = frozenset({"15", "1"})
 
 _STOP: Final = frozenset(
     {

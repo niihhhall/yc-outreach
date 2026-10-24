@@ -172,7 +172,7 @@ def test_rewrite_prompt_includes_founder_copy_values() -> None:
     assert "Offer: We run outbound for you" in user
     assert "Proof: Saved 20 hours a week" in user
     assert "Gift link: https://example.org/ada-gift" in user
-    assert "Allowed numbers: 15, 2, 1, 4, Winter 2027" in user
+    assert "Allowed numbers: 15, 1, 4, Winter 2027" in user
 
 
 def test_fail_after_rewrite_goes_to_human_with_notes() -> None:
