@@ -212,3 +212,16 @@ redeploy. Until then:
 - Do not load the YC list while demo mode is the only protection you want to rely on for a
   reply test; load it when you are ready to go live.
 - `SOCIAL_ENABLED` stays `false` (sandbox forces it off, and the Blueprint sets it).
+
+### Adding your own company (no YC page)
+
+```bash
+uv run outreach intake-manual --company "Your Co" --website https://yourco.example \
+  --name "Your Name" --role "Founder/CEO" --email you@example.com
+```
+
+It creates the company at stage `intake` (batch `manual`) and the founder ready at `verify`. Research
+then reads the company's own website only and never the YC page; with no readable website it fails
+and writes no facts. Run it again with another `--name` to add a second founder. Rows pasted in
+Airtable with a YC URL are read as usual (`SANDBOX_LEDGER=false`); a row without a YC URL needs this
+command. The address is not printed, and `send` still re-verifies it before any email.

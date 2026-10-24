@@ -13,14 +13,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
-from outreach.domain.enums import ModelRole, Stage
-from outreach.domain.models import Company
+from outreach.domain.enums import Confidence, EmailSource, EmailStatus, ModelRole, Stage
+from outreach.domain.manual import MANUAL_BATCH, manual_yc_url
+from outreach.domain.models import Company, Founder
 from outreach.domain.stages import normalize_yc_url
 from outreach.domain.yc import YCDirectoryEntry
 from outreach.errors import OutreachError
@@ -233,4 +235,78 @@ class Intake:
                     "n_unresolved": len(report.unresolved), "n_errors": len(report.errors),
                 },
             )  # fmt: skip
+        return report
+
+
+@dataclass
+class ManualReport:
+    company: Company | None = None
+    founder: Founder | None = None
+    created_company: bool = False
+    duplicate_founder: bool = False  # this person is already on the company
+    suppressed: bool = False  # this address or person is on the never-contact list
+
+    @property
+    def ok(self) -> bool:
+        return self.founder is not None and not self.duplicate_founder and not self.suppressed
+
+
+def _website(raw: str) -> str:
+    """https URL of the company site; ValueError when it is not an http(s) address."""
+    text = raw.strip()
+    parts = urlsplit(text)
+    if parts.scheme not in ("http", "https") or not parts.netloc or " " in text:
+        raise ValueError("website must be a full address starting with https://")
+    return text
+
+
+class ManualIntake:
+    """A company with no YC page, typed by the operator: name, website and one founder with the
+    role and email the operator gives. No lookup, nothing invented. The company stays at stage
+    `intake` (research reads its website only); the founder is ready at `verify`, because the
+    address came from the operator, and `send` still re-verifies it before any email."""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def add(self, *, company: str, website: str, name: str, role: str, email: str) -> ManualReport:
+        slug_url = manual_yc_url(company)  # ValueError: no usable company name
+        site = _website(website)
+        person = " ".join(name.split())
+        if not person:
+            raise ValueError("founder name is required")
+        title = " ".join(role.split()) or None
+        report = ManualReport()
+        with log_context(stage=Stage.INTAKE.value):
+            founder = Founder(  # validates and normalizes the email (ValueError)
+                company_id="pending", name=person, title=title, email=email,
+                email_source=EmailSource.PUBLISHED, email_status=EmailStatus.UNKNOWN,
+                confidence=Confidence.CONFIRMED, stage=Stage.VERIFY,
+            )  # fmt: skip
+            if self._store.is_suppressed(email=founder.email, founder_id=None):
+                report.suppressed = True
+                return report
+            existing = self._store.find_company_by_yc_url(slug_url)
+            if existing is None:
+                existing = self._store.create_company(
+                    Company(
+                        name=" ".join(company.split()),
+                        yc_url=slug_url,
+                        website=site,
+                        batch=MANUAL_BATCH,
+                        stage=Stage.INTAKE,
+                    )
+                )
+                report.created_company = True
+            report.company = existing
+            company_id = existing.id or ""
+            key = person.casefold()
+            if any(f.name.casefold() == key for f in self._store.list_founders(company_id)):
+                report.duplicate_founder = True
+                return report
+            report.founder = self._store.create_founder(
+                founder.model_copy(update={"company_id": company_id})
+            )
+            with log_context(company_id=company_id, founder_id=report.founder.id):
+                log.info("manual_founder_created")
         return report

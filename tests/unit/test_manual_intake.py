@@ -1,0 +1,202 @@
+"""Manual intake (MARKEYE-89): a company with no YC page, typed by the operator (name, role,
+email, website). The YC page is never read for it. Synthetic data only."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from outreach import cli
+from outreach.actions.intake import ManualIntake
+from outreach.actions.research import Research
+from outreach.adapters.research import ExtractResult, PageText
+from outreach.domain import Company, Confidence, EmailSource, Stage, SuppressionReason
+from outreach.domain.manual import MANUAL_BATCH, is_manual, manual_slug, manual_yc_url
+from outreach.domain.models import suppression_for
+from outreach.services.memory_store import InMemoryStore
+from tests.conftest import REPO_CONFIG, make_founder
+from tests.unit.test_intake import FakeDirectory, FakeLLM, FakePages
+from tests.unit.test_research import FakeResearcher
+
+WEBSITE = "https://operator.example.com"
+EMAIL = "operator@example.com"
+
+HOME = PageText(url="https://operator.example.com/", title="Operator Co",
+                text="Operator Co runs outbound for early-stage startups.")  # fmt: skip
+FACTS = {
+    "facts": [
+        {"kind": "product", "text": "Runs outbound for early-stage startups",
+         "source_url": "https://operator.example.com/"},
+        {"kind": "icp", "text": "Early-stage startups", "source_url": "https://operator.example.com"},
+    ]
+}  # fmt: skip
+
+
+def manual(store: InMemoryStore) -> ManualIntake:
+    return ManualIntake(store)
+
+
+def add(m: ManualIntake, **kw: Any) -> Any:
+    args: dict[str, Any] = {"company": "Operator Co", "website": WEBSITE, "name": "Ada Operator",
+                            "role": "Founder/CEO", "email": EMAIL}  # fmt: skip
+    args.update(kw)
+    return m.add(**args)
+
+
+def test_slug_and_url() -> None:
+    assert manual_slug("Operator Co!") == "operator-co"
+    assert manual_yc_url("Operator Co").endswith("/companies/manual-operator-co")
+    with pytest.raises(ValueError, match="company name"):
+        manual_slug("!!!")
+
+
+def test_creates_company_and_founder_ready_for_research() -> None:
+    store = InMemoryStore()
+    report = add(manual(store))
+    assert report.ok
+    (company,) = store.list_companies()
+    assert (company.name, company.website, company.batch) == ("Operator Co", WEBSITE, MANUAL_BATCH)
+    assert company.stage is Stage.INTAKE  # the normal research stage picks it up
+    assert is_manual(company)
+    (founder,) = store.list_founders(company.id or "")
+    assert (founder.name, founder.title, founder.email) == ("Ada Operator", "Founder/CEO", EMAIL)
+    # an address the operator typed is the strongest source we can have
+    assert founder.email_source is EmailSource.PUBLISHED
+    assert founder.confidence is Confidence.CONFIRMED
+    assert founder.stage is Stage.VERIFY  # the email stages are skipped, send re-verifies it
+
+
+def test_same_company_twice_is_a_duplicate_not_a_second_company() -> None:
+    store = InMemoryStore()
+    m = manual(store)
+    assert add(m).ok
+    again = add(m)
+    assert again.duplicate_founder
+    assert len(store.list_companies()) == 1
+    assert len(store.list_founders(store.list_companies()[0].id or "")) == 1
+
+
+def test_second_founder_joins_the_same_company() -> None:
+    store = InMemoryStore()
+    m = manual(store)
+    add(m)
+    second = add(m, name="Bo Operator", role="Founder/CTO", email="bo@example.com")
+    assert second.ok
+    (company,) = store.list_companies()
+    assert sorted(f.name for f in store.list_founders(company.id or "")) == [
+        "Ada Operator", "Bo Operator",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("kw", "message"),
+    [
+        ({"website": "operator"}, "website"),
+        ({"website": "ftp://operator.example.com"}, "website"),
+        ({"email": "not-an-email"}, "email"),
+        ({"name": "  "}, "name"),
+        ({"company": "!!!"}, "company name"),
+    ],
+)
+def test_bad_input_is_refused_before_anything_is_stored(kw: dict[str, Any], message: str) -> None:
+    store = InMemoryStore()
+    with pytest.raises(ValueError, match=message):
+        add(manual(store), **kw)
+    assert store.list_companies() == []
+
+
+def test_a_suppressed_address_is_not_added() -> None:
+    from datetime import UTC, datetime
+
+    store = InMemoryStore()
+    seed = store.create_company(
+        Company(
+            name="Seed", yc_url="https://www.ycombinator.com/companies/seed", stage=Stage.INTAKE
+        )
+    )
+    f = store.create_founder(make_founder(id=None, company_id=seed.id or "", email=EMAIL))
+    store.add_suppression(suppression_for(f, SuppressionReason.UNSUBSCRIBE, datetime.now(UTC)))
+    report = add(manual(store))
+    assert report.suppressed
+    assert not [c for c in store.list_companies() if is_manual(c)]
+
+
+# ---- research for a manual company: website only, the YC page is never read ----
+
+
+def research_for(store: InMemoryStore, researcher: Any, llm: Any) -> tuple[Research, FakePages]:
+    pages = FakePages()
+    return Research(store, FakeDirectory(), pages, researcher, llm), pages
+
+
+def test_research_reads_only_the_website() -> None:
+    store = InMemoryStore()
+    add(manual(store))
+    (company,) = store.list_companies()
+    researcher = FakeResearcher(ExtractResult(pages=(HOME,), failed=()))
+    research, pages = research_for(store, researcher, FakeLLM(FACTS))
+    res = research.research_company(company.id or "")
+    assert res.ok, res.error
+    assert pages.reads == []  # no YC page for a company that has none
+    assert researcher.calls
+    assert researcher.calls[0][0] == "https://operator.example.com/"
+    done = store.get_company(company.id or "")
+    assert done.stage is Stage.RESEARCH
+    assert [f.kind.value for f in done.facts] == ["product", "icp"]
+    assert all(f.source_url.startswith("https://operator.example.com") for f in done.facts)
+    assert len(store.list_founders(company.id or "")) == 1  # founders stay as typed
+
+
+def test_research_without_a_readable_website_fails_instead_of_inventing_facts() -> None:
+    store = InMemoryStore()
+    add(manual(store))
+    (company,) = store.list_companies()
+    research, pages = research_for(
+        store, FakeResearcher(ExtractResult(pages=(), failed=("https://operator.example.com/",))),
+        FakeLLM(FACTS),
+    )  # fmt: skip
+    res = research.research_company(company.id or "")
+    assert not res.ok
+    assert "no facts" in (res.error or "")
+    assert pages.reads == []
+    assert store.get_company(company.id or "").stage is Stage.INTAKE  # stage not marked done
+
+
+def test_research_without_researcher_configured_fails_for_a_manual_company() -> None:
+    store = InMemoryStore()
+    add(manual(store))
+    (company,) = store.list_companies()
+    research, _ = research_for(store, None, None)
+    assert not research.research_company(company.id or "").ok
+
+
+# ---- the command ----
+
+runner = CliRunner()
+CFG = ["--config-dir", str(REPO_CONFIG)]
+
+
+def test_cli_intake_manual(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryStore()
+    monkeypatch.setattr(cli, "get_store", lambda cfg, env: store)
+    result = runner.invoke(cli.app, [
+        "intake-manual", "--company", "Operator Co", "--website", WEBSITE,
+        "--name", "Ada Operator", "--role", "Founder/CEO", "--email", EMAIL, *CFG,
+    ])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert "created" in result.output
+    assert EMAIL not in result.output  # addresses are not printed
+    assert len(store.list_companies()) == 1
+
+
+def test_cli_intake_manual_rejects_bad_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryStore()
+    monkeypatch.setattr(cli, "get_store", lambda cfg, env: store)
+    result = runner.invoke(cli.app, [
+        "intake-manual", "--company", "Operator Co", "--website", "nope",
+        "--name", "Ada Operator", "--role", "Founder/CEO", "--email", EMAIL, *CFG,
+    ])  # fmt: skip
+    assert result.exit_code == 2
+    assert store.list_companies() == []
