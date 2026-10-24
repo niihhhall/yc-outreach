@@ -732,3 +732,25 @@ def test_status_and_notify_count_unchecked_drafts(
     assert result.exit_code == 0, result.output
     (text,) = posts
     assert "- Unchecked Co: 0 pass, 1 need review" in text
+
+
+def test_status_prints_the_unchecked_column(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.domain import GateResult
+    from tests.conftest import make_draft
+
+    c = mem_store.create_company(make_company(name="Unchecked Co"))
+    assert c.id is not None
+    f = mem_store.create_founder(make_founder(id=None, company_id=c.id))
+    assert f.id is not None
+    unchecked = GateResult.UNCHECKED
+    mem_store.create_draft(make_draft(id=None, founder_id=f.id, gate_result=unchecked,
+                                      approved=False))  # fmt: skip
+    monkeypatch.setattr(cli, "get_store", lambda _cfg, _env: mem_store)
+    result = runner.invoke(cli.app, ["status", *CFG])
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if not ln.startswith("{")]
+    header, row = lines[:2]
+    assert header.split()[-5:] == ["pass", "human", "unchecked", "approved", "sent"]
+    assert row.split()[-6:] == ["1", "0", "0", "1", "0", "0"]

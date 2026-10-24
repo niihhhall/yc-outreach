@@ -550,10 +550,13 @@ def status(config_dir: ConfigDirOpt = None) -> None:
     except OutreachError as exc:
         _fail(f"status failed: {type(exc).__name__}: {exc}", 1)
     print(f"{'company':<16}{'stage':<11}{'founders':>9}{'emails':>7}{'drafts':>7}"
-          f"{'pass':>6}{'human':>6}{'approved':>9}{'sent':>6}")  # fmt: skip
+          f"{'pass':>6}{'human':>6}{'unchecked':>10}{'approved':>9}{'sent':>6}")  # fmt: skip
     for r in rows:
         left = f"{r['name'][:15]:<16}{r['stage']:<11}{r['founders']:>9}{r['emails']:>7}"
-        right = f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['approved']:>9}{r['sent']:>6}"
+        right = (
+            f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['unchecked']:>10}"
+            f"{r['approved']:>9}{r['sent']:>6}"
+        )
         print(left + right)
 
 

@@ -347,3 +347,11 @@ def test_return_date_uses_an_explicit_year() -> None:
     assert return_date("back Dec 25, 2027", today) == date(2027, 12, 25)
     assert return_date("back December 25th 2027", today) == date(2027, 12, 25)
     assert return_date("back Dec 25", today) == date(2026, 12, 25)
+
+
+def test_return_date_ignores_a_recent_past_year_less_departure() -> None:
+    today = date(2026, 10, 23)
+    assert return_date("away from Oct 22", today) is None
+    assert return_date("away from Oct 22 until Oct 30", today) == date(2026, 10, 30)
+    assert return_date("out Oct 20, back Nov 2", today) == date(2026, 11, 2)
+    assert return_date("back Jan 5", today) == date(2027, 1, 5)  # far past: next year

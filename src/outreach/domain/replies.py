@@ -136,6 +136,7 @@ _MONTHS: Final = {
         ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
     )
 }
+_RECENT_PAST_DAYS: Final = 60
 _ISO_DATE: Final = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _MONTH_DAY: Final = re.compile(
     r"\b(january|february|march|april|may|june|july|august|september|october|november|"
@@ -147,8 +148,9 @@ _MONTH_DAY: Final = re.compile(
 
 def return_date(text: str, today: date) -> date | None:
     """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D[, YYYY]"
-    (November 2nd; without a year, the next one on or after `today`). With several dates (a
-    departure and a return) the latest wins, so we never contact early. Anything else -> None."""
+    (November 2nd; without a year, the next one on or after `today`, unless it passed within the
+    last 60 days: then it is a departure date and is ignored). With several dates (a departure
+    and a return) the latest wins, so we never contact early. Anything else -> None."""
     found: list[date] = []
     for m in _ISO_DATE.finditer(text):
         try:
@@ -169,6 +171,8 @@ def return_date(text: str, today: date) -> date | None:
             if candidate >= today:
                 found.append(candidate)
                 break
+            if year == today.year and (today - candidate).days <= _RECENT_PAST_DAYS:
+                break  # a departure date just passed ("away from Oct 22"), not next year
     return max(found) if found else None
 
 
