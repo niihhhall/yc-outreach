@@ -43,7 +43,7 @@ unticked: Render > Resume, then
 
 ## 1. Environment
 
-Use a separate local `.env` (never put `SANDBOX_EMAIL` on Render).
+Use a separate local `.env`. (`SANDBOX_EMAIL` on Render is only for the one-system demo mode in section 10, never next to a production worker.)
 
 | Name | Value |
 |---|---|
@@ -186,5 +186,29 @@ Exit code 1 means a conflict or an error; the entry stays in the ledger:
 - Fields edited by hand in Airtable (for example ticking `approved`) are not in the ledger and are not undone. Untick them yourself; cleanup lists every pre-existing draft it un-sent that is still approved.
 - Creates are write-ahead: the ledger gets an unfinished entry before Airtable is called, so a crash or Ctrl+C never leaves a record the ledger does not know about. Such an entry keeps the ledger not clean (sends with sandbox off stay refused) until cleanup resolves it.
 - Production must stay paused (step 0) for the whole test: the sandbox cannot stop the production worker from reading the shared base.
-- The ledger lock file `.state/sandbox-ledger.lock` is broken automatically after 30 seconds.
+- The ledger lock is an operating system lock on `.state/sandbox-ledger.lock`: a writer waits up to 300 seconds, and the lock is released when its holder exits or crashes. The file itself stays on disk; that is normal.
 - One founder per company per day still applies in sandbox; the next founder of the same company waits until the next local day.
+
+## 10. One deployed system in demo mode (Render + Temporal Cloud)
+
+Sections 0 to 9 are the isolated, undoable test on a laptop. This section is the other way to
+use the same switch: ONE system (one Airtable base, one Temporal Cloud namespace, one Render
+worker, one Render web service) that runs in demo mode until go-live. Every email still goes
+only to `SANDBOX_EMAIL`; the data is kept and nothing is undone.
+
+Set these on BOTH Render services (and on any local process that talks to the same namespace):
+
+| Name | Value | Why |
+|---|---|---|
+| `SANDBOX_EMAIL` | your own address | every email goes only here (SandboxMailer, `[SANDBOX]` subject and Slack prefix, social off) |
+| `SANDBOX_ALLOW_CLOUD` | `true` | lets sandbox mode use Temporal Cloud. Say it only when EVERY worker and web process of the namespace has `SANDBOX_EMAIL` set; one process without it could send a real email |
+| `SANDBOX_LEDGER` | `false` | no undo ledger: data stays, rows pasted in Airtable are read. The ledger lives in a file and Render's disk is wiped on every deploy |
+
+Go-live is one change: remove `SANDBOX_EMAIL` (and the two switches) from both services and
+redeploy. Until then:
+
+- Test an opt-out only on your own record. A reply `unsubscribe` suppresses that founder record
+  for good, and nothing undoes it in this mode.
+- Do not load the YC list while demo mode is the only protection you want to rely on for a
+  reply test; load it when you are ready to go live.
+- `SOCIAL_ENABLED` stays `false` (sandbox forces it off, and the Blueprint sets it).

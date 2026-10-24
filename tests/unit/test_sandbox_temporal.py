@@ -115,3 +115,50 @@ def test_repr_never_shows_key() -> None:
     s = TemporalSettings("ns.acct.tmprl.cloud:7233", "ns.acct", SecretStr(KEY))
     assert KEY not in repr(s)
     assert KEY not in str(s)
+
+
+# ---- MARKEYE-89: one deployed system with the sandbox switch on (Render + Temporal Cloud) ----
+
+
+def test_sandbox_may_use_cloud_only_with_the_explicit_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal stays the default. SANDBOX_ALLOW_CLOUD=true is the operator's statement that
+    every worker and web process of this namespace has SANDBOX_EMAIL set."""
+    env = sandbox_env(monkeypatch, **CLOUD, SANDBOX_ALLOW_CLOUD="true")
+    s = TemporalSettings.from_env(env)
+    assert s.tls is True
+    assert s.address == CLOUD["TEMPORAL_ADDRESS"]
+    assert s.api_key is not None
+    assert s.api_key.get_secret_value() == KEY
+    with pytest.raises(ConfigError, match="sandbox mode requires a local Temporal address"):
+        TemporalSettings.from_env(sandbox_env(monkeypatch, **CLOUD))  # switch off: refused
+
+
+@pytest.mark.parametrize("value", ["false", "0", ""])
+def test_the_cloud_switch_off_values_keep_the_refusal(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    env = sandbox_env(monkeypatch, **CLOUD, SANDBOX_ALLOW_CLOUD=value)
+    with pytest.raises(ConfigError, match="sandbox mode requires a local Temporal address"):
+        TemporalSettings.from_env(env)
+
+
+def test_the_cloud_switch_still_needs_every_cloud_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    no_key = {k: v for k, v in CLOUD.items() if k != "TEMPORAL_API_KEY"}
+    env = sandbox_env(monkeypatch, **no_key, SANDBOX_ALLOW_CLOUD="true")
+    with pytest.raises(ConfigError, match="TEMPORAL_API_KEY"):
+        TemporalSettings.from_env(env)
+
+
+def test_the_cloud_switch_does_nothing_without_the_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = clean_env(monkeypatch, **CLOUD, SANDBOX_ALLOW_CLOUD="true")
+    assert TemporalSettings.from_env(env).tls is True  # plain production behaviour
+
+
+def test_sandbox_on_cloud_preflight_and_web_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = sandbox_env(monkeypatch, **WEB_VALUES, SANDBOX_ALLOW_CLOUD="true")
+    assert required_temporal_env(env) == TEMPORAL_ENV  # a remote address needs all three
+    WebSettings.from_env(env)  # the web service starts with the switch on Cloud

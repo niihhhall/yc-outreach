@@ -1,7 +1,8 @@
 """Temporal client. Temporal Cloud: API key auth over TLS (the key is never logged or
 printed). A local dev server (`temporal server start-dev`, host exactly localhost, 127.0.0.1
 or ::1) needs no key and uses no TLS. Sandbox mode refuses any address that is not local, so
-a sandbox run can never be picked up by the production worker."""
+a sandbox run can never be picked up by the production worker, unless the operator sets
+SANDBOX_ALLOW_CLOUD=true to say every process of the namespace runs in sandbox mode."""
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from temporalio.service import RPCError
 
 from outreach.config import EnvSettings
 from outreach.errors import ConfigError
-from outreach.sandbox.policy import is_local_address, sandbox_target
+from outreach.sandbox.policy import is_local_address, sandbox_allows_cloud, sandbox_target
 
 TEMPORAL_ENV = ("TEMPORAL_ADDRESS", "TEMPORAL_NAMESPACE", "TEMPORAL_API_KEY")
 LOCAL_NAMESPACE = "default"
@@ -57,7 +58,7 @@ class TemporalSettings:
             # a TEMPORAL_API_KEY in env is ignored: never sent without TLS
             return cls(address=address,
                        namespace=env.value("TEMPORAL_NAMESPACE") or LOCAL_NAMESPACE)  # fmt: skip
-        if sandbox_target(env) is not None:
+        if sandbox_target(env) is not None and not sandbox_allows_cloud(env):
             raise ConfigError("sandbox mode requires a local Temporal address "
                               "(TEMPORAL_ADDRESS=localhost:7233, docs/sandbox.md)")  # fmt: skip
         env.require(*TEMPORAL_ENV)

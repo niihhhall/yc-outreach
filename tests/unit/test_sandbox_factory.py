@@ -146,3 +146,41 @@ def test_sandbox_forces_social_off(monkeypatch: pytest.MonkeyPatch) -> None:
     off = PipelineActivities(cfg, clean_env(monkeypatch, SOCIAL_ENABLED="true"),
                              store=InMemoryStore())  # fmt: skip
     assert off.load_sequence_settings().social_enabled is True
+
+
+def test_ledger_switch_off_keeps_the_data_and_the_pasted_rows(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+) -> None:
+    """MARKEYE-89: SANDBOX_LEDGER=false is the one-environment demo mode. Only the mail side is
+    sandboxed (SandboxMailer, notifier prefix, social off); the store is the real one, so
+    nothing is recorded for cleanup and rows pasted in Airtable are picked up."""
+    edit_yaml(config_dir / "settings.yaml", **{"providers.store": "memory"})
+    cfg = load_config(config_dir)
+    default = factory.build_store(cfg, sandbox_env(monkeypatch))
+    assert isinstance(default, RecordingStore)  # unchanged default: the ledger is on
+    store = factory.build_store(cfg, sandbox_env(monkeypatch, SANDBOX_LEDGER="false"))
+    assert type(store) is InMemoryStore
+    url = "https://www.ycombinator.com/companies/example-co"
+    assert isinstance(store, InMemoryStore)
+    rid = store.paste_company(url)
+    assert store.list_pasted_companies() == [(rid, url)]  # a pasted row is seen
+    # the recorded default ignores pasted rows (they would be unledgered writes)
+    assert default.list_pasted_companies() == []
+
+
+def test_ledger_switch_off_does_not_unsandbox_the_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = sandbox_env(monkeypatch, SANDBOX_LEDGER="false")
+    m = factory.build_mailer(env, state=InMemoryStateStore())
+    assert isinstance(m, SandboxMailer)
+    assert isinstance(factory.build_notifier(env), SandboxNotifier)
+    inbox = factory.build_inbox(env)
+    with pytest.raises(GuardrailError, match="sandbox_recipient_blocked"):
+        inbox.send(to=FOUNDER, subject="s", text="t", headers={}, labels=[])
+
+
+@pytest.mark.parametrize("value", ["false", "0", "off"])
+def test_ledger_switch_off_values(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    from outreach.sandbox.policy import sandbox_ledger_on
+
+    assert sandbox_ledger_on(sandbox_env(monkeypatch, SANDBOX_LEDGER=value)) is False
+    assert sandbox_ledger_on(sandbox_env(monkeypatch)) is True  # unset: on, as before

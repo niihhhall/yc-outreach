@@ -320,7 +320,10 @@ class EnvSettings(BaseSettings):
     DASHBOARD_USER: SecretStr | None = None
     DASHBOARD_PASSWORD: SecretStr | None = None
     SOCIAL_ENABLED: bool = False
-    SANDBOX_EMAIL: str | None = None  # set = sandbox mode (docs/sandbox.md); local only
+    SANDBOX_EMAIL: str | None = None  # set = sandbox mode (docs/sandbox.md)
+    # Sandbox on the one deployed system (Render + Temporal Cloud), docs/sandbox.md section 10:
+    SANDBOX_ALLOW_CLOUD: bool = False  # true: sandbox may use a remote Temporal address
+    SANDBOX_LEDGER: bool = True  # false: no undo ledger, data stays, pasted rows are read
     OUTREACH_CONFIG_DIR: Path = Path("config")
 
     @field_validator("SANDBOX_EMAIL")
