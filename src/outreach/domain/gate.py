@@ -10,6 +10,8 @@ Codes:
   dash           em or en dash (strict operator rule)
   invented_number  a number that is not in the facts or settings.copy
   banned_phrase  flattery, filler or market claims not backed by facts
+  unsupported_claim  a promise or market claim (free, trial, guarantee, rarely, best, ...)
+                 that no fact and no offer or proof text contains
 """
 
 from __future__ import annotations
@@ -96,6 +98,52 @@ _WORDS: Final = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
 _WORD_NUMBERS = re.compile(r"\b(" + "|".join(_WORDS) + r"|hundred|thousand|million|billion)\b")
 
 
+# Promises and market claims. A draft may use one only if the SAME wording is in a fact or in
+# this founder's offer or proof; otherwise it is an invented promise or fact. Word-boundary
+# patterns, matched on lower-cased text. Keep the list short and about claims, not style.
+CLAIM_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
+    name: re.compile(pattern)
+    for name, pattern in {
+        "free": r"\bfree\b",
+        "trial": r"\btrials?\b",
+        "guarantee": r"\bguarantee[sd]?\b",
+        "refund": r"\brefunds?\b",
+        "risk-free": r"\brisk[- ]free\b",
+        "no obligation": r"\bno[- ](obligation|commitment|cost|charge)\b",
+        "discount": r"\bdiscount(s|ed)?\b",
+        "money back": r"\bmoney[- ]back\b",
+        "cancel anytime": r"\bcancel any ?time\b",
+        "no result": r"\bno results?\b",
+        "rarely": r"\brarely\b",
+        "usually": r"\busually\b",
+        "typically": r"\btypically\b",
+        "always": r"\balways\b",
+        "never": r"\bnever\b",
+        "best": r"\bbest\b",
+        "leading": r"\bleading\b",
+        "fastest": r"\bfastest\b",
+        "proven": r"\bproven\b",
+        "unlike": r"\bunlike\b",
+        "everyone": r"\beveryone\b",
+        "nobody": r"\bnobody\b",
+        "most": r"\bmost\b",
+    }.items()
+}
+
+
+def unsupported_claims(text: str, facts: Iterable[Fact], copy_text: str) -> set[str]:
+    """Promise or market-claim words in `text` that no fact and no offer/proof text uses.
+    "free" is fine when a fact says "free accounts"; "free trial" is not, unless the operator
+    wrote a trial in the offer. Pure."""
+    source = " ".join([f.text for f in facts] + [copy_text]).lower()
+    low = text.lower()
+    return {
+        name
+        for name, pattern in CLAIM_PATTERNS.items()
+        if pattern.search(low) and not pattern.search(source)
+    }
+
+
 @dataclass(frozen=True)
 class GateCheck:
     passed: bool
@@ -175,6 +223,8 @@ def check_draft(
         reasons.append("dash")
     if invented_numbers(full, facts, copy_text + " " + allowed_numbers_text):
         reasons.append("invented_number")
+    if unsupported_claims(full, facts, copy_text):
+        reasons.append("unsupported_claim")
     low = full.lower()
     if any(b in low for b in BANNED):
         reasons.append("banned_phrase")
@@ -227,5 +277,8 @@ def describe(reasons: Iterable[str], channel: Channel) -> list[str]:
         "invented_number": "Remove every number that is not in the facts or the copy values.",
         "banned_phrase": "Remove flattery, filler, exclamation marks and claims about other "
         "tools, companies or the market.",
+        "unsupported_claim": "Remove every promise (free, trial, guarantee, discount, results) "
+        "and every claim about the market or about what is rare, usual, first or best, unless "
+        "the facts or the copy values say it in the same words.",
     }
     return [text[r] for r in reasons if r in text]

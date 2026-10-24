@@ -46,6 +46,7 @@ Rules:
 - Open with the fact given as "Open with": their own fact. Never open with "I".
 - Present the company ONLY through the given facts, accurately, in plain words. No praise,
   no guessing what they need, no claims about other companies, "most tools" or the market.
+  Never say something is rare, usual, first, best or fastest, and never promise a result.
 - Offer: say it in one sentence, adapted to this founder's role.
 - Gift: if a gift link is given, say "I put together a short piece for <Company>" plus the
   link, before the offer. Never say what it contains. If NO gift is given, do not mention
