@@ -13,13 +13,33 @@ written to a ledger so `outreach sandbox cleanup` can undo it. Code: `src/outrea
 | Sender | An AgentMail `agentmail.to` inbox is allowed (refused when sandbox is off). The warmed domain and SPF/DMARC/DKIM checks are skipped. The footer uses `compliance.sandbox_postal_address` (default "Sandbox test, not a real send"). |
 | Every other guardrail | Unchanged: approval, gate result, placeholders, dashes, confidence, invalid address, suppression (real opt-outs still block), 20 per domain per day, one founder per company per day, durable send claim, run lock, fresh re-verify, re-read before send. |
 | Airtable | Same base as production. Every create and update goes through a recording store and is appended to `.state/sandbox-ledger.json` (table, record id, and for updates only the changed fields with their previous values). Rows pasted by hand into `companies` are ignored. |
-| Temporal | Local dev server only: a non-local `TEMPORAL_ADDRESS` is refused, so the production worker can never pick up a sandbox run. |
+| Temporal | Local dev server only: a non-local `TEMPORAL_ADDRESS` is refused, so sandbox workflows never run on Temporal Cloud. This does NOT protect the shared Airtable base: the production worker reads it too, so production must be paused for the whole test (step 0). |
 | Social | Off (LinkedIn and X never run). |
 | Startup | CLI commands print a `SANDBOX MODE` banner on stderr. Worker and web service log `sandbox: true`. |
 
 With `SANDBOX_EMAIL` unset everything behaves as before, with one addition: `outreach send`
 (and the worker's send) refuses while the ledger still has entries, so a draft approved during
 the sandbox is never sent to the real founder. Run the cleanup first.
+
+## 0. Pause production first (mandatory)
+
+The sandbox writes to the production Airtable base. The production `daily_batch` Schedule
+(Temporal Cloud, 19:00 Asia/Kolkata) starts a sequence for every company at stage `intake`
+in that base, and the production worker (Render, no `SANDBOX_EMAIL`) runs it with the real
+mailer: a sandbox company still at `intake` would get unledgered writes, a Slack approval
+without `[SANDBOX]` and, on Approve, a real email to the real founder. So, before step 1:
+
+1. Pause the Schedule on Temporal Cloud: Cloud UI > Schedules > `daily-batch` > Pause, or
+   `temporal schedule toggle --schedule-id daily-batch --pause --reason "sandbox test"` with
+   the production `--address`, `--namespace` and `--api-key`.
+2. Suspend the Render pipeline worker: Render dashboard > the worker service > Suspend. No
+   production workflow runs while it is suspended.
+3. Check both: the Schedule shows Paused, the worker shows Suspended.
+
+Keep both stopped for the whole test. Resume them only after step 9 ends with exit code 0,
+`outreach sandbox status` shows `ledger: 0 entries` and every `still approved` draft is
+unticked: Render > Resume, then
+`temporal schedule toggle --schedule-id daily-batch --unpause` (or Unpause in the Cloud UI).
 
 ## 1. Environment
 
@@ -145,18 +165,26 @@ It works newest first:
 - fields it changed on existing records (for example founder `stage`, `email_status`, draft `sent_at`, `message_id`, `send_key`) are put back, only when they still hold the value the sandbox wrote;
 - one line per action (`delete suppressions rec... reason=unsubscribe founder=rec...`, `restore founders rec... stage: send -> gate`), then `founder rec... still suppressed: no` for every founder it touched, then a summary.
 
+`warning: draft rec... is still approved, untick it in Airtable before sandbox is turned off`
+means a draft that existed before the sandbox was sent by the sandbox and is still ticked
+(the tick was yours, so cleanup leaves it). Untick it now: once the ledger is clean, a
+production send would email that founder.
+
 Expect `still suppressed: no` for the founder you replied as. `yes` means a suppression the
 sandbox did not create (a real opt-out): it is never removed. Finally `outreach sandbox
-status` shows `ledger: 0 entries`; remove `SANDBOX_EMAIL` from the local `.env`.
+status` shows `ledger: 0 entries`; remove `SANDBOX_EMAIL` from the local `.env`, then resume
+production (step 0).
 
 Exit code 1 means a conflict or an error; the entry stays in the ledger:
 
 - `conflict ... changed since the sandbox: stage`: the field was edited after the sandbox (by you or another run). Nothing of that entry is restored. Set the right value in Airtable by hand, then delete that entry from `.state/sandbox-ledger.json` (the `before` values show what it was).
 - `error ... VendorError`: Airtable was unreachable; run cleanup again (it is idempotent).
+- `error ... unresolved create in <table> since <time>`: a create was interrupted (crash, Ctrl+C) or failed after it may have reached Airtable, so its record id is unknown. A suppression is found again automatically (same founder, reason and time) and deleted; this error means no such row was found, or the table is not `suppressions`. Look in Airtable for a row in that table created at that time, delete it by hand if the sandbox made it, then delete that entry (`"op": "pending_create"`) from `.state/sandbox-ledger.json`.
 
 ## Limits
 
-- Fields edited by hand in Airtable (for example ticking `approved`) are not in the ledger and are not undone. Untick them yourself.
-- A crash in the few milliseconds between an Airtable create and the ledger write leaves one record the ledger does not know about. If a sandbox command crashed, look in Airtable for rows created at that time.
+- Fields edited by hand in Airtable (for example ticking `approved`) are not in the ledger and are not undone. Untick them yourself; cleanup lists every pre-existing draft it un-sent that is still approved.
+- Creates are write-ahead: the ledger gets an unfinished entry before Airtable is called, so a crash or Ctrl+C never leaves a record the ledger does not know about. Such an entry keeps the ledger not clean (sends with sandbox off stay refused) until cleanup resolves it.
+- Production must stay paused (step 0) for the whole test: the sandbox cannot stop the production worker from reading the shared base.
 - The ledger lock file `.state/sandbox-ledger.lock` is broken automatically after 30 seconds.
 - One founder per company per day still applies in sandbox; the next founder of the same company waits until the next local day.

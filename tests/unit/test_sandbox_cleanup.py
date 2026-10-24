@@ -314,3 +314,91 @@ def test_cleanup_output_has_no_email_or_hash(gcfg: GuardrailsConfig, reply: Any)
     text = " ".join(f"{a.kind} {a.table} {a.id} {a.detail}" for a in report.actions)
     assert "@" not in text
     assert "sha" not in text
+
+
+# ---------- unfinished creates (review B2) ----------
+
+
+class CrashAfterCreate(InMemoryStore):
+    """Ctrl+C during the Airtable call, after the row was created: no id came back."""
+
+    crash = True
+
+    def add_suppression(self, s: Suppression) -> Suppression:
+        saved = super().add_suppression(s)
+        if self.crash:
+            raise KeyboardInterrupt
+        return saved
+
+    def create_company(self, c: Any) -> Any:
+        saved = super().create_company(c)
+        if self.crash:
+            raise KeyboardInterrupt
+        return saved
+
+
+def test_cleanup_resolves_pending_suppression_left_by_a_crash(gcfg: GuardrailsConfig) -> None:
+    """The critical case: Ctrl+C while the sandbox suppresses a REAL founder."""
+    raw = CrashAfterCreate()
+    raw.crash = False
+    _, (did,) = setup(gcfg, store=raw)
+    fid = raw.get_draft(did).founder_id
+    other = raw.add_suppression(Suppression(founder_id=fid, reason=SuppressionReason.MANUAL,
+                                            at=NOW))  # fmt: skip
+    raw.crash = True
+    store, _, ledger, _ = recording(raw)
+    with pytest.raises(KeyboardInterrupt):
+        store.add_suppression(suppression_for(raw.get_founder(fid),
+                                              SuppressionReason.UNSUBSCRIBE, NOW))  # fmt: skip
+    leaked = [s for s in raw.list_suppressions() if s.id != other.id]
+    assert len(leaked) == 1
+    assert [e.op for e in ledger.entries()] == ["pending_create"]
+    dry = run_cleanup(raw, ledger, dry_run=True)
+    assert _kinds(dry) == [("delete", "suppressions", leaked[0].id)]
+    assert len(raw.list_suppressions()) == 2  # dry run changed nothing
+    report = run_cleanup(raw, ledger, dry_run=False)
+    assert report.ok, report.actions
+    assert _kinds(report) == [("delete", "suppressions", leaked[0].id)]
+    assert f"reason=unsubscribe founder={fid}" in report.actions[0].detail
+    assert [s.id for s in raw.list_suppressions()] == [other.id]  # same founder, kept
+    assert ledger.is_empty()
+
+
+def test_cleanup_reports_pending_suppression_without_match() -> None:
+    raw = InMemoryStore()
+    ledger = SandboxLedger(InMemoryStateStore())
+    ledger.append(op="pending_create", table="suppressions",
+                  after={"founder_id": "recFOUNDER0000001", "reason": "unsubscribe",
+                         "at": "2026-10-21T08:00:00.000Z"})  # fmt: skip
+    raw.add_suppression(Suppression(founder_id="recFOUNDER0000001",
+                                    reason=SuppressionReason.MANUAL, at=NOW))  # fmt: skip
+    report = run_cleanup(raw, ledger, dry_run=False)
+    assert not report.ok
+    (action,) = report.actions
+    assert action.kind == "error"
+    assert "unresolved create in suppressions since" in action.detail
+    assert len(raw.list_suppressions()) == 1  # a real one with another reason: untouched
+    assert len(ledger.entries()) == 1  # kept
+
+
+def test_cleanup_reports_pending_create_of_other_tables() -> None:
+    raw = CrashAfterCreate()
+    store, _, ledger, _ = recording(raw)
+    with pytest.raises(KeyboardInterrupt):
+        store.create_company(make_company())
+    report = run_cleanup(raw, ledger, dry_run=False)
+    assert not report.ok
+    assert [(a.kind, a.table) for a in report.actions] == [("error", "companies")]
+    assert "unresolved create in companies since" in report.actions[0].detail
+    assert len(ledger.entries()) == 1
+
+
+def test_cleanup_flags_drafts_still_approved_after_unsend(gcfg: GuardrailsConfig) -> None:
+    """Review minor: a pre-existing approved draft the sandbox sent is still approved after
+    cleanup; it is reported (never changed), so the operator unticks it."""
+    raw, ledger, did, _, _ = _flow(gcfg, _unsubscribe)
+    report = run_cleanup(raw, ledger, dry_run=False)
+    assert report.still_approved == [did]
+    assert raw.get_draft(did).approved  # cleanup never touches a field the sandbox did not set
+    dry_raw, dry_ledger, dry_did, _, _ = _flow(gcfg, _unsubscribe)
+    assert run_cleanup(dry_raw, dry_ledger, dry_run=True).still_approved == [dry_did]

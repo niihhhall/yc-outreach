@@ -5,6 +5,11 @@
   back; a field already back is left alone; any other value is a conflict (nothing of that
   entry is restored, the entry is kept, the report is not ok).
 - create: the record is deleted; already gone is fine.
+- pending create (a crash or a failed create left it): a suppression is found again by
+  founder id, reason and `at` (only rows no other entry owns) and deleted; anything else,
+  or no match, is an error "unresolved create in <table> since <time>" and the entry is kept.
+- a pre-existing draft whose sandbox send was undone but is still `approved` is reported in
+  `still_approved` (never changed: the sandbox did not set it) so the operator unticks it.
 - any other error keeps the entry and continues. Handled entries leave the ledger one by
   one, so a rerun is idempotent. A dry run makes the same decisions with zero Store writes
   and zero ledger writes.
@@ -17,12 +22,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from datetime import UTC
 from typing import Any, Literal
 
 from outreach.adapters.store import Store
 from outreach.domain.models import Company, Draft, Founder, Record, Suppression
 from outreach.errors import NotFoundError, OutreachError
-from outreach.sandbox.ledger import LedgerEntry, SandboxLedger, snapshot
+from outreach.sandbox.ledger import LedgerEntry, SandboxLedger, pending_match, snapshot
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +50,8 @@ class CleanupReport:
     actions: list[CleanupAction] = field(default_factory=list)
     # founder id -> still suppressed after cleanup (by a record the sandbox did not create)
     founders_after: dict[str, bool] = field(default_factory=dict)
+    # pre-existing drafts whose sandbox send was undone but that are still approved
+    still_approved: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -107,8 +115,8 @@ class _Run:
         self.founders: set[str] = set()
         self._suppressions: dict[str, Suppression] | None = None
 
-    def act(self, kind: Kind, e: LedgerEntry, detail: str = "") -> None:
-        self.report.actions.append(CleanupAction(kind, e.table, e.id, detail))
+    def act(self, kind: Kind, e: LedgerEntry, detail: str = "", id: str | None = None) -> None:
+        self.report.actions.append(CleanupAction(kind, e.table, id or e.id or "-", detail))
 
     def done(self, e: LedgerEntry) -> None:
         if not self.dry_run:
@@ -120,6 +128,8 @@ class _Run:
         return self._suppressions
 
     def update(self, e: LedgerEntry, created: Collection[tuple[str, str]]) -> None:
+        if e.id is None:  # the entry model requires it
+            raise ValueError("ledger entry without a record id")
         if (e.table, e.id) in created:
             self.act("skip", e, "created in sandbox, deleted below")
             self.done(e)
@@ -155,9 +165,44 @@ class _Run:
             _updater(self.store, type(current_rec).model_validate(data))
         self.overlay.setdefault((e.table, e.id), {}).update(restore)
         self.act("restore", e, detail)
+        unsent = any(k in restore and restore[k] is None for k in ("sent_at", "send_attempt_at"))
+        if (isinstance(current_rec, Draft) and current_rec.approved and unsent
+                and e.id not in self.report.still_approved):  # fmt: skip
+            self.report.still_approved.append(e.id)
+        self.done(e)
+
+    def pending(self, e: LedgerEntry, created: Collection[tuple[str, str]]) -> None:
+        unresolved = (
+            f"unresolved create in {e.table} since {e.at.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
+        )
+        if e.table != "suppressions" or not e.after:
+            self.act("error", e, unresolved)
+            return  # kept: the operator checks Airtable by hand
+        matches = [(sid, s) for sid, s in self.suppressions().items()
+                   if ("suppressions", sid) not in created
+                   and pending_match(s) == e.after]  # fmt: skip
+        if not matches:
+            self.act("error", e, unresolved)
+            return  # kept
+        for sid, s in matches:
+            detail = _describe(s) + " (unfinished create)"
+            if s.founder_id:
+                self.founders.add(s.founder_id)
+            if self.dry_run:
+                self.act("delete", e, detail, id=sid)
+                continue
+            try:
+                self.store.delete_suppression(sid)
+            except NotFoundError:
+                self.act("gone", e, detail, id=sid)
+            else:
+                self.act("delete", e, detail, id=sid)
+            self.deleted.add(("suppressions", sid))
         self.done(e)
 
     def create(self, e: LedgerEntry) -> None:
+        if e.id is None:  # the entry model requires it
+            raise ValueError("ledger entry without a record id")
         detail = ""
         if e.table == "suppressions":
             s = self.suppressions().get(e.id)
@@ -190,16 +235,18 @@ class _Run:
 def run_cleanup(store: Store, ledger: SandboxLedger, *, dry_run: bool) -> CleanupReport:
     """Undo the ledger on `store` (the RAW store, never the RecordingStore)."""
     entries = sorted(ledger.entries(), key=lambda e: e.seq, reverse=True)
-    created = {(e.table, e.id) for e in entries if e.op == "create"}
+    created = {(e.table, e.id) for e in entries if e.op == "create" and e.id is not None}
     run = _Run(store, ledger, dry_run)
     for e in entries:
         try:
             if e.op == "update":
                 run.update(e, created)
+            elif e.op == "pending_create":
+                run.pending(e, created)
             else:
                 run.create(e)
         except (OutreachError, ValueError) as exc:  # ValueError: a bad id or record
-            log.error("sandbox_cleanup_error", extra={"table": e.table, "record_id": e.id,
+            log.error("sandbox_cleanup_error", extra={"table": e.table, "record_id": e.id or "-",
                                                       "error": type(exc).__name__})  # fmt: skip
             run.act("error", e, type(exc).__name__)
     if not dry_run:

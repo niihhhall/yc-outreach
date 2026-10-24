@@ -236,3 +236,44 @@ def test_web_started_log_has_sandbox_flag(
                        notifier=None)  # fmt: skip
         (rec,) = [r for r in caplog.records if r.getMessage() == "web_started"]
         assert rec.sandbox is flag  # type: ignore[attr-defined]
+
+
+def test_sandbox_status_shows_pending_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _env(monkeypatch, tmp_path, SANDBOX_EMAIL=TARGET)
+    match = {"founder_id": None, "reason": "bounce", "at": "x"}
+    factory.build_ledger().append(op="pending_create", table="suppressions", after=match)
+    result = runner.invoke(cli.app, ["sandbox", "status", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "  suppressions: 0 created, 0 updated, 1 unfinished" in result.stdout
+
+
+def test_sandbox_cleanup_unfinished_create_exits_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _env(monkeypatch, tmp_path)
+    raw = InMemoryStore()
+    ledger = SandboxLedger(InMemoryStateStore())
+    ledger.append(op="pending_create", table="companies")
+    monkeypatch.setattr(cli, "get_cleanup_store", lambda _c, _e: raw)
+    monkeypatch.setattr(cli, "get_ledger", lambda: ledger)
+    result = runner.invoke(cli.app, ["sandbox", "cleanup", *CFG])
+    assert result.exit_code == 1
+    assert "error    companies - unresolved create in companies since" in result.stdout
+
+
+def test_sandbox_cleanup_warns_still_approved_drafts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from outreach.sandbox.cleanup import CleanupReport
+
+    _env(monkeypatch, tmp_path)
+    report = CleanupReport(dry_run=False, still_approved=["recDRAFT000000001"])
+    monkeypatch.setattr(cli, "get_cleanup_store", lambda _c, _e: InMemoryStore())
+    monkeypatch.setattr(cli, "get_ledger", lambda: SandboxLedger(InMemoryStateStore()))
+    monkeypatch.setattr(cli, "run_cleanup", lambda *_a, **_k: report)
+    result = runner.invoke(cli.app, ["sandbox", "cleanup", *CFG])
+    assert result.exit_code == 0, result.output
+    assert ("warning: draft recDRAFT000000001 is still approved, untick it in Airtable "
+            "before sandbox is turned off") in result.stdout  # fmt: skip

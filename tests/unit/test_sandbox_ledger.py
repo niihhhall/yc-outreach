@@ -248,3 +248,109 @@ def test_file_mutex_times_out_and_breaks_stale_lock(tmp_path: Path) -> None:
     with hold():
         assert lock.exists()
     assert not lock.exists()  # released
+
+
+# ---------- write-ahead creates (review B2) ----------
+
+
+class LateCrash(InMemoryStore):
+    """The Airtable create went through, then the process was interrupted (Ctrl+C) before
+    the store call returned: the caller never sees the new id."""
+
+    def add_suppression(self, s: Suppression) -> Suppression:
+        super().add_suppression(s)
+        raise KeyboardInterrupt
+
+    def create_company(self, c: Any) -> Any:
+        super().create_company(c)
+        raise KeyboardInterrupt
+
+
+def test_create_writes_pending_entry_before_the_inner_create() -> None:
+    raw = InMemoryStore()
+    ledger = SandboxLedger(InMemoryStateStore())
+    seen: list[list[str]] = []
+
+    class Spy(InMemoryStore):
+        def create_company(self, c: Any) -> Any:
+            seen.append([e.op for e in ledger.entries()])
+            return raw.create_company(c)
+
+    store = RecordingStore(Spy(), ledger)
+    c = store.create_company(make_company())
+    assert seen == [["pending_create"]]  # on disk before Airtable is called
+    (entry,) = ledger.entries()
+    assert (entry.op, entry.table, entry.id) == ("create", "companies", c.id)
+
+
+def test_pending_suppression_entry_holds_match_keys_only() -> None:
+    raw = LateCrash()
+    store, _, ledger, state = recording(raw)
+    s = Suppression(founder_id="recFOUNDER0000001", reason=SuppressionReason.UNSUBSCRIBE,
+                    email_sha256="a" * 64, at=NOW)  # fmt: skip
+    with pytest.raises(KeyboardInterrupt):
+        store.add_suppression(s)
+    (entry,) = ledger.entries()
+    assert (entry.op, entry.table, entry.id) == ("pending_create", "suppressions", None)
+    assert entry.after == {"founder_id": "recFOUNDER0000001", "reason": "unsubscribe",
+                           "at": "2026-10-21T08:00:00.000Z"}  # fmt: skip
+    assert "a" * 64 not in (state.get("sandbox-ledger") or "")
+    assert len(raw.list_suppressions()) == 1  # created, but unknown to the caller
+
+
+class InterruptingLedger(SandboxLedger):
+    """Ctrl+C right after the inner create, while the create entry is being written."""
+
+    def replace(self, seq: int, *, id: str) -> Any:
+        raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("kind", ["company", "suppression"])
+def test_keyboard_interrupt_between_create_and_ledger_rolls_back(kind: str) -> None:
+    raw = InMemoryStore()
+    ledger = InterruptingLedger(InMemoryStateStore())
+    store = RecordingStore(raw, ledger)
+    s = Suppression(founder_id="recFOUNDER0000001", reason=SuppressionReason.UNSUBSCRIBE,
+                    at=NOW)  # fmt: skip
+    create = (lambda: store.create_company(make_company())) if kind == "company" else (
+        lambda: store.add_suppression(s))  # fmt: skip
+    with pytest.raises(KeyboardInterrupt):  # re-raised, not swallowed
+        create()
+    assert raw.list_companies() == []
+    assert raw.list_suppressions() == []
+    assert ledger.entries() == []  # rolled back: nothing left to undo
+
+
+def test_inner_create_failure_keeps_pending_entry() -> None:
+    """A failed create may still have reached Airtable (timeout): the entry stays."""
+
+    class Down(InMemoryStore):
+        def create_company(self, c: Any) -> Any:
+            raise StateError("timeout")
+
+    store, _, ledger, _ = recording(Down())
+    with pytest.raises(StateError):
+        store.create_company(make_company())
+    assert [e.op for e in ledger.entries()] == ["pending_create"]
+    assert not ledger.is_empty()  # sandbox OFF send stays refused until cleanup
+
+
+def test_counts_include_pending_entries() -> None:
+    ledger = SandboxLedger(InMemoryStateStore())
+    ledger.append(op="pending_create", table="suppressions",
+                  after={"founder_id": None, "reason": "bounce", "at": "x"})  # fmt: skip
+    assert ledger.counts()["suppressions"] == {"created": 0, "updated": 0, "pending": 1}
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{"op": "pending_create", "table": "founders", "id": "recFOUNDER0000001"},
+     {"op": "pending_create", "table": "founders", "before": {"a": 1}},
+     {"op": "pending_create", "table": "suppressions", "after": {"email_sha256": "x"}},
+     {"op": "create", "table": "founders"}],
+)  # fmt: skip
+def test_pending_entry_validation(kw: dict[str, Any]) -> None:
+    ledger = SandboxLedger(InMemoryStateStore())
+    with pytest.raises(StateError, match="bad sandbox ledger entry"):
+        ledger.append(**kw)
+    assert ledger.entries() == []

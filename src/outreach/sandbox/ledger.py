@@ -2,7 +2,11 @@
 (`.state/sandbox-ledger.json`, git-ignored). `outreach sandbox cleanup` undoes it.
 
 Entries hold table names, record ids and, for updates, only the changed field values
-(before and after). A missing ledger is empty; an unreadable or invalid one raises
+(before and after). Creates are write-ahead: a `pending_create` entry (table, time and, for
+suppressions, the founder id, reason and `at` used to find the row again) is saved BEFORE the
+Store create and replaced by a `create` entry with the new id after it. A pending entry left
+behind (crash, Ctrl+C, a create that failed after reaching Airtable) keeps the ledger not
+clean until cleanup resolves it. A missing ledger is empty; an unreadable or invalid one raises
 StateError (fail closed: the Store write does not happen).
 """
 
@@ -18,7 +22,7 @@ from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -28,10 +32,13 @@ from outreach.domain.sandbox import LEDGER_KEY, LEDGER_TABLES, UPDATABLE_TABLES
 from outreach.errors import StateError
 
 Table = Literal["companies", "founders", "drafts", "events", "suppressions"]
-Op = Literal["create", "update"]
+Op = Literal["create", "update", "pending_create"]
 Locker = Callable[[], AbstractContextManager[None]]
 RECORD_ID_PATTERN = r"^rec[A-Za-z0-9]{14}$"
 LOCK_PATH = Path(".state/sandbox-ledger.lock")
+# what a pending suppression create keeps to find the row again (no hashes, no free text)
+PENDING_MATCH_KEYS = frozenset({"founder_id", "reason", "at"})
+RecordId = Annotated[str, Field(pattern=RECORD_ID_PATTERN)]
 
 
 class LedgerEntry(BaseModel):
@@ -41,12 +48,22 @@ class LedgerEntry(BaseModel):
     at: AwareDatetime
     op: Op
     table: Table
-    id: str = Field(pattern=RECORD_ID_PATTERN)
+    id: RecordId | None = None  # None only for pending_create
     before: dict[str, Any] = Field(default_factory=dict)
     after: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _shape(self) -> Self:
+        if self.op == "pending_create":
+            if self.id is not None or self.before:
+                raise ValueError("a pending create has no id and no previous values")
+            if self.after and (
+                self.table != "suppressions" or set(self.after) - PENDING_MATCH_KEYS
+            ):
+                raise ValueError("a pending create keeps only suppression match keys")
+            return self
+        if self.id is None:
+            raise ValueError("a create or update entry needs the record id")
         if self.op == "create":
             if self.before or self.after:
                 raise ValueError("a create entry has no field values")
@@ -82,6 +99,12 @@ def _value(value: Any) -> Any:
 def snapshot(rec: Record) -> dict[str, Any]:
     """Every field except id, as comparable JSON values."""
     return {k: _value(getattr(rec, k)) for k in type(rec).model_fields if k != "id"}
+
+
+def pending_match(s: Record) -> dict[str, Any]:
+    """The keys a pending suppression create keeps to find its row again after a crash."""
+    snap = snapshot(s)
+    return {k: snap[k] for k in sorted(PENDING_MATCH_KEYS)}
 
 
 def changed_fields(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
@@ -183,7 +206,7 @@ class SandboxLedger:
         *,
         op: Op,
         table: Table,
-        id: str,
+        id: str | None = None,
         before: Mapping[str, Any] | None = None,
         after: Mapping[str, Any] | None = None,
     ) -> LedgerEntry:
@@ -200,6 +223,24 @@ class SandboxLedger:
             self._write(data)
             return entry
 
+    def replace(self, seq: int, *, id: str) -> LedgerEntry:
+        """Turn pending entry `seq` into the `create` entry of record `id` (one write)."""
+        with self._held():
+            data = self._read()
+            i = next((n for n, x in enumerate(data.entries)
+                      if x.seq == seq and x.op == "pending_create"), None)  # fmt: skip
+            if i is None:
+                raise StateError(f"sandbox ledger has no pending entry {seq}")
+            e = data.entries[i]
+            try:
+                entry = LedgerEntry(seq=seq, at=e.at, op="create", table=e.table, id=id)
+            except ValidationError as exc:
+                n = exc.error_count()
+                raise StateError(f"bad sandbox ledger entry: {n} error(s)") from None
+            data.entries[i] = entry
+            self._write(data)
+            return entry
+
     def remove(self, seqs: Collection[int]) -> None:
         drop = set(seqs)
         if not drop:
@@ -210,7 +251,8 @@ class SandboxLedger:
             self._write(data)
 
     def counts(self) -> dict[str, dict[str, int]]:
-        out = {t: {"created": 0, "updated": 0} for t in LEDGER_TABLES}
+        out = {t: {"created": 0, "updated": 0, "pending": 0} for t in LEDGER_TABLES}
+        names = {"create": "created", "update": "updated", "pending_create": "pending"}
         for e in self.entries():
-            out[e.table]["created" if e.op == "create" else "updated"] += 1
+            out[e.table][names[e.op]] += 1
         return out

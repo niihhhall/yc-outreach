@@ -1,7 +1,9 @@
 """RecordingStore: the Store every sandbox run uses (factory.build_store wraps it).
 
-Reads pass through. Creates are ledgered right after the inner create; if the ledger write
-fails the new record is deleted again and GuardrailError is raised. Updates (and
+Reads pass through. Creates are write-ahead: a pending entry is saved before the inner
+create and replaced by the create entry (with the new id) after it; if that write fails or is
+interrupted the new record is deleted again. A pending entry left by a crash is resolved or
+reported by cleanup. Updates (and
 mark_stage) are ledgered BEFORE the inner update (write-ahead), with only the changed fields
 and their previous values; updates of records the sandbox created need no entry (cleanup
 deletes them). Pasted Airtable rows are ignored (an adopted row could not be restored) and
@@ -10,17 +12,18 @@ deletes are refused (only `outreach sandbox cleanup` deletes, through the raw st
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from datetime import datetime
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from outreach.adapters.store import Store
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import Company, Draft, Event, Founder, Record, Suppression
 from outreach.domain.stages import check_stage_kind, is_done
 from outreach.errors import GuardrailError
-from outreach.sandbox.ledger import SandboxLedger, Table, changed_fields, snapshot
+from outreach.sandbox.ledger import SandboxLedger, Table, changed_fields, pending_match, snapshot
 
 log = logging.getLogger(__name__)
 
@@ -33,17 +36,40 @@ class RecordingStore:
         self._ledger = ledger
 
     # ---------- write helpers ----------
-    def _created(self, table: Table, saved: R, delete: Callable[[str], None]) -> R:
-        if saved.id is None:  # never from a real store; nothing to ledger or undo
+    def _created(
+        self,
+        table: Table,
+        create: Callable[[], R],
+        delete: Callable[[str], None],
+        match: dict[str, Any] | None = None,
+    ) -> R:
+        """Write-ahead create: pending entry, inner create, then the create entry.
+
+        The pending entry stays when the inner create fails or is interrupted (the row may
+        exist without an id we know); cleanup resolves it. When the create entry cannot be
+        written (any exception, Ctrl+C included) the new row is deleted again and the pending
+        entry removed; a KeyboardInterrupt or other BaseException is re-raised as is."""
+        try:
+            pending = self._ledger.append(op="pending_create", table=table, after=match)
+        except Exception as exc:  # nothing was created
+            log.error("sandbox_ledger_write_failed", extra={"error": type(exc).__name__})
+            raise GuardrailError(("sandbox_ledger_write_failed",)) from exc
+        saved = create()
+        if saved.id is None:  # never from a real store; the pending entry stays
             raise GuardrailError(("sandbox_record_without_id",))
         try:
-            self._ledger.append(op="create", table=table, id=saved.id)
-        except Exception as exc:
+            self._ledger.replace(pending.seq, id=saved.id)
+        except BaseException as exc:
             try:
                 delete(saved.id)
             except Exception:
                 extra = {"table": table, "record_id": saved.id}
                 log.error("sandbox_unledgered_record", extra=extra)
+            else:
+                with contextlib.suppress(Exception):  # left over: cleanup reports it
+                    self._ledger.remove({pending.seq})
+            if not isinstance(exc, Exception):
+                raise
             log.error("sandbox_ledger_write_failed", extra={"error": type(exc).__name__})
             raise GuardrailError(("sandbox_ledger_write_failed",)) from exc
         return saved
@@ -65,7 +91,7 @@ class RecordingStore:
     # ---------- companies ----------
     def create_company(self, c: Company) -> Company:
         inner = self._inner
-        return self._created("companies", inner.create_company(c), inner.delete_company)
+        return self._created("companies", lambda: inner.create_company(c), inner.delete_company)
 
     def get_company(self, id: str) -> Company:
         return self._inner.get_company(id)
@@ -85,7 +111,7 @@ class RecordingStore:
     # ---------- founders ----------
     def create_founder(self, f: Founder) -> Founder:
         inner = self._inner
-        return self._created("founders", inner.create_founder(f), inner.delete_founder)
+        return self._created("founders", lambda: inner.create_founder(f), inner.delete_founder)
 
     def get_founder(self, id: str) -> Founder:
         return self._inner.get_founder(id)
@@ -100,7 +126,7 @@ class RecordingStore:
     # ---------- drafts ----------
     def create_draft(self, d: Draft) -> Draft:
         inner = self._inner
-        return self._created("drafts", inner.create_draft(d), inner.delete_draft)
+        return self._created("drafts", lambda: inner.create_draft(d), inner.delete_draft)
 
     def get_draft(self, id: str) -> Draft:
         return self._inner.get_draft(id)
@@ -129,7 +155,7 @@ class RecordingStore:
     # ---------- events ----------
     def add_event(self, e: Event) -> Event:
         inner = self._inner
-        return self._created("events", inner.add_event(e), inner.delete_event)
+        return self._created("events", lambda: inner.add_event(e), inner.delete_event)
 
     def list_events(self, founder_id: str) -> list[Event]:
         return self._inner.list_events(founder_id)
@@ -137,7 +163,8 @@ class RecordingStore:
     # ---------- suppressions ----------
     def add_suppression(self, s: Suppression) -> Suppression:
         inner = self._inner
-        return self._created("suppressions", inner.add_suppression(s), inner.delete_suppression)
+        return self._created("suppressions", lambda: inner.add_suppression(s),
+                             inner.delete_suppression, pending_match(s))  # fmt: skip
 
     def is_suppressed(
         self,

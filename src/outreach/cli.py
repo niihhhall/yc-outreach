@@ -899,7 +899,8 @@ def sandbox_status(config_dir: ConfigDirOpt = None) -> None:
     print(f"target inbox: {target or '-'}")
     print(f"ledger: {len(entries)} entries")
     for table, c in counts.items():
-        print(f"  {table}: {c['created']} created, {c['updated']} updated")
+        unfinished = f", {c['pending']} unfinished" if c["pending"] else ""
+        print(f"  {table}: {c['created']} created, {c['updated']} updated{unfinished}")
     if entries and target is None:
         print("warning: ledger not clean, run `outreach sandbox cleanup`")
 
@@ -909,6 +910,9 @@ def _print_cleanup(report: CleanupReport) -> None:
         print(f"{a.kind:<9}{a.table} {a.id}" + (f" {a.detail}" if a.detail else ""))
     for fid, still in sorted(report.founders_after.items()):
         print(f"founder {fid} still suppressed: {'yes' if still else 'no'}")
+    for did in report.still_approved:
+        print(f"warning: draft {did} is still approved, untick it in Airtable "
+              "before sandbox is turned off")  # fmt: skip
     prefix = "dry run: would " if report.dry_run else "cleanup: "
     print(f"{prefix}delete {report.count('delete')}, restore {report.count('restore')}, "
           f"{report.count('gone')} gone, {report.count('skip')} skipped, "

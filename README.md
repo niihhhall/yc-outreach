@@ -121,7 +121,9 @@ uv run outreach send --approved
 Set `SANDBOX_EMAIL` (local `.env` only) to run the full flow, CLI, Temporal worker and web
 service, without emailing a real person: every email goes to that one inbox with a
 `[SANDBOX]` subject, every Airtable write is ledgered, and `outreach sandbox cleanup` undoes it.
-All other guardrails still apply. Runbook: [docs/sandbox.md](docs/sandbox.md).
+All other guardrails still apply. The base is shared with production, so pause the production
+`daily-batch` Schedule and suspend the Render worker for the whole test (step 0 of the
+runbook). Runbook: [docs/sandbox.md](docs/sandbox.md).
 
 ## Guardrails
 
