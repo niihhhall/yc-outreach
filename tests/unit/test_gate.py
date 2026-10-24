@@ -229,9 +229,12 @@ def test_no_llm_still_checks() -> None:
     [
         ("Free 2 week trial, stop if there is no result.", "trial"),
         ("It comes with a money back guarantee.", "guarantee"),
-        ("Odds tables are something collectors rarely get to see up front.", "rarely"),
+        ("Odds tables are something collectors rarely get to see up front.", "rare"),
         ("We are the best way to reach collectors.", "best"),
-        ("Founders usually miss this channel.", "usually"),
+        ("Founders usually miss this channel.", "usual"),
+        ("This is rare in the market.", "rare"),
+        ("The usual approach is slower.", "usual"),
+        ("The first tool to do this.", "first"),
         ("Risk free for you.", "risk-free"),
         ("A discount for YC companies.", "discount"),
     ],
@@ -263,3 +266,14 @@ def test_good_draft_still_passes_and_claims_check_is_pure() -> None:
     assert check(GOOD) == ()
     assert unsupported_claims("", [], "") == set()
     assert describe(["unsupported_claim"], Channel.EMAIL)
+
+
+def test_gate_patterns_cover_every_claim_the_writer_prompt_forbids() -> None:
+    """The prompt says: never rare, usual, first, best or fastest, never promise a result. The
+    gate must catch each of those words (any form), or the rule is only a request."""
+    from outreach.actions.draft import SYSTEM
+    from outreach.domain.gate import unsupported_claims
+
+    assert "rare, usual, first, best or fastest" in SYSTEM
+    for word in ("rare", "rarely", "usual", "usually", "first", "best", "fastest"):
+        assert unsupported_claims(f"It is {word} here.", [], ""), word
