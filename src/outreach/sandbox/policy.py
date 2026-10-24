@@ -48,6 +48,9 @@ def is_local_address(address: str) -> bool:
     return host in LOCAL_HOSTS
 
 
-def banner(target: str) -> str:
+def banner(target: str, *, ledger: bool = True) -> str:
+    if not ledger:  # demo mode (SANDBOX_LEDGER=false): nothing is recorded, nothing is undone
+        return (f"SANDBOX MODE: every email goes to {target}; data is kept "
+                "(demo mode, no undo ledger).")  # fmt: skip
     return (f"SANDBOX MODE: every email goes to {target}, records are ledgered, "
             "undo with `outreach sandbox cleanup`.")  # fmt: skip

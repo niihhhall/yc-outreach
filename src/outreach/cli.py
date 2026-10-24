@@ -35,7 +35,7 @@ from outreach.guardrails import find_placeholders
 from outreach.log import setup_logging
 from outreach.sandbox.cleanup import CleanupReport, run_cleanup
 from outreach.sandbox.ledger import SandboxLedger
-from outreach.sandbox.policy import banner, sandbox_target
+from outreach.sandbox.policy import banner, sandbox_ledger_on, sandbox_target
 from outreach.services import factory
 
 app = typer.Typer(
@@ -67,7 +67,9 @@ def _load(config_dir: Path | None) -> tuple[AppConfig, EnvSettings]:
     except ValueError as exc:  # pydantic-settings env validation
         _fail(f"config error: invalid environment: {exc}", 2)
     if target is not None:
-        print(banner(target), file=sys.stderr)  # stderr: stdout stays parseable
+        print(
+            banner(target, ledger=sandbox_ledger_on(env)), file=sys.stderr
+        )  # stderr: stdout stays parseable
     return cfg, env
 
 
