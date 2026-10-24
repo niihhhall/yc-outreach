@@ -482,3 +482,24 @@ def test_update_denied_on_an_existing_record_is_an_auth_error() -> None:
     with pytest.raises(AuthError):
         store_with(rec).update_founder(founder)
     assert rec.requests[0].method == "PATCH"
+
+
+def test_a_failing_probe_falls_back_to_the_original_403() -> None:
+    """The disambiguation read is only a tie-breaker. If it fails (429/5xx, retries used up),
+    the caller still gets the AuthError the 403 means on its own, never a retryable
+    VendorError that hides it."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # the original request
+        *[httpx.Response(503) for _ in range(10)],  # the probe: down for every retry
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+
+
+def test_a_failing_record_probe_on_a_write_falls_back_too() -> None:
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE
+        *[httpx.Response(503) for _ in range(10)],  # the record read is down
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).delete_founder("recFOUNDER0000001")

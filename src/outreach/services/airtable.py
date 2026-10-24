@@ -241,10 +241,14 @@ class AirtableStore:
 
     def _probe(self, method: str, url: str, params: dict[str, str] | None) -> bool:
         request = self._client.build_request(method, url, params=params, headers=self._headers)
-        answer = send_with_retry(
-            self._client, request, vendor=VENDOR, policy=self._policy, idempotent=True,
-            limiter=self._limiter, sleep=self._sleep,
-        )  # fmt: skip
+        try:
+            answer = send_with_retry(
+                self._client, request, vendor=VENDOR, policy=self._policy, idempotent=True,
+                limiter=self._limiter, sleep=self._sleep,
+            )  # fmt: skip
+        except VendorError:
+            # Only a tie-breaker: a failed probe must not replace the meaning of the 403 itself.
+            return False
         return 200 <= answer.status_code < 300
 
     @staticmethod
