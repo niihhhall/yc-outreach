@@ -301,3 +301,50 @@ def test_same_company_typed_twice_is_one_company() -> None:
     assert not again.created_company
     assert len(store.list_companies()) == 1
     assert len(store.list_founders(store.list_companies()[0].id or "")) == 2
+
+
+# ---- a founder cannot join a company that is already planned (PR 17) ----
+
+
+@pytest.mark.parametrize("stage", [Stage.PLAN, Stage.DRAFT, Stage.GATE, Stage.SEND])
+def test_a_founder_cannot_be_added_after_the_plan_stage(stage: Stage) -> None:
+    """The plan fixes the pitch order and the founder list the workflow works through. A later
+    founder would have no rank and never enter the sequence, so it is refused with a reason."""
+    store = InMemoryStore()
+    m = manual(store)
+    add(m)
+    (company,) = store.list_companies()
+    company.stage = stage
+    store.update_company(company)
+    late = add(m, name="Bo Operator", email="bo@example.com")
+    assert late.too_late
+    assert not late.ok
+    assert late.founder is None
+    assert len(store.list_founders(company.id or "")) == 1
+
+
+@pytest.mark.parametrize("stage", [Stage.INTAKE, Stage.RESEARCH, Stage.EMAIL_FIND, Stage.BRIEF])
+def test_a_founder_can_still_be_added_before_the_plan_stage(stage: Stage) -> None:
+    store = InMemoryStore()
+    m = manual(store)
+    add(m)
+    (company,) = store.list_companies()
+    company.stage = stage
+    store.update_company(company)
+    assert add(m, name="Bo Operator", email="bo@example.com").ok
+
+
+def test_cli_explains_a_late_founder(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryStore()
+    monkeypatch.setattr(cli, "get_store", lambda cfg, env: store)
+    add(manual(store))
+    (company,) = store.list_companies()
+    company.stage = Stage.PLAN
+    store.update_company(company)
+    result = runner.invoke(cli.app, [
+        "intake-manual", "--company", "Operator Co", "--website", WEBSITE,
+        "--name", "Bo Operator", "--role", "Founder/CTO", "--email", "bo@example.com", *CFG,
+    ])  # fmt: skip
+    assert result.exit_code == 1
+    assert "already planned" in result.output
+    assert "bo@example.com" not in result.output

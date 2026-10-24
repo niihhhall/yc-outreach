@@ -232,6 +232,11 @@ def intake_manual(
     if report.suppressed:
         print(f"{'suppressed':<10} this address is on the never-contact list; nothing added")
         raise typer.Exit(1)
+    if report.too_late:
+        print(f"{'too late':<10} {report.company.id if report.company else '-'}  this company is "
+              "already planned, so a new founder would never be contacted; add founders before "
+              "the plan stage")  # fmt: skip
+        raise typer.Exit(1)
     if report.duplicate_founder:
         print(f"{'duplicate':<10} {report.company.id if report.company else '-'}  "
               "this founder is already on the company")  # fmt: skip

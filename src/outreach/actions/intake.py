@@ -23,7 +23,7 @@ from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.domain.enums import Confidence, EmailSource, EmailStatus, ModelRole, Stage
 from outreach.domain.manual import MANUAL_BATCH, manual_yc_url
 from outreach.domain.models import Company, Founder
-from outreach.domain.stages import normalize_yc_url
+from outreach.domain.stages import normalize_yc_url, stage_index
 from outreach.domain.yc import YCDirectoryEntry
 from outreach.errors import OutreachError
 from outreach.log import log_context
@@ -244,6 +244,7 @@ class ManualReport:
     founder: Founder | None = None
     created_company: bool = False
     duplicate_founder: bool = False  # this person is already on the company
+    too_late: bool = False  # the company is already planned: the pitch order is fixed
     suppressed: bool = False  # this address or person is on the never-contact list
 
     @property
@@ -309,6 +310,13 @@ class ManualIntake:
                 report.created_company = True
             report.company = existing
             company_id = existing.id or ""
+            # The plan stage fixes the pitch order and the founder list the workflow works
+            # through; a founder added after it has no rank and never enters the sequence.
+            if existing.stage is not None and stage_index(existing.stage) >= stage_index(
+                Stage.PLAN
+            ):
+                report.too_late = True
+                return report
             # The same person is the same email at this company. A name alone is not enough: two
             # founders can share one (the store lowercases and trims the address).
             same = [f for f in self._store.find_founders_by_email(founder.email or "")
