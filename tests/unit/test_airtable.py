@@ -503,3 +503,24 @@ def test_a_failing_record_probe_on_a_write_falls_back_too() -> None:
     )
     with pytest.raises(AuthError):
         store_with(rec).delete_founder("recFOUNDER0000001")
+
+
+def test_an_inconclusive_record_read_never_means_gone() -> None:
+    """DELETE is denied with the 403, the read of that exact record fails (503, retries used
+    up) and the table read works. The record may well exist, so it must stay an AuthError:
+    calling it gone would drop its ledger entry and leave the row behind."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "DELETE":
+            return httpx.Response(403, json=GONE)
+        if path.endswith("/recFOUNDER0000001"):
+            return httpx.Response(503)  # the record read is down
+        return ok({"records": []})  # the table read works
+
+    store = AirtableStore(
+        "patTEST", BASE, client=httpx.Client(transport=httpx.MockTransport(handler)),
+        limiter=RateLimiter(rate=1e9), sleep=lambda _s: None,
+    )  # fmt: skip
+    with pytest.raises(AuthError):
+        store.delete_founder("recFOUNDER0000001")

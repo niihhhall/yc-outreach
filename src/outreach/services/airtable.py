@@ -235,21 +235,26 @@ class AirtableStore:
         table = resp.request.url.path.rstrip("/").split("/")[-2]
         # A token that can read but not write gets this same 403 on a DELETE or PATCH. Read the
         # exact record first: if it answers, the record exists and the write was denied.
-        if resp.request.method != "GET" and self._probe("GET", record_url, None):
+        # Only an answer that says the record is NOT there (403 or 404) lets us go on. It exists
+        # (2xx), or the read failed or was throttled (None, 401, 429, 5xx): then we do not know,
+        # and "unknown" must never turn into "gone", or cleanup would forget a live record.
+        if resp.request.method != "GET" and self._probe(record_url, None) not in (403, 404):
             return False
-        return self._probe("GET", f"{API_URL}{self._base}/{table}", {"maxRecords": "1"})
+        status = self._probe(f"{API_URL}{self._base}/{table}", {"maxRecords": "1"})
+        return status is not None and 200 <= status < 300
 
-    def _probe(self, method: str, url: str, params: dict[str, str] | None) -> bool:
-        request = self._client.build_request(method, url, params=params, headers=self._headers)
+    def _probe(self, url: str, params: dict[str, str] | None) -> int | None:
+        """HTTP status of one GET, or None when it could not be answered at all. Only a
+        tie-breaker: a failed probe never replaces the meaning of the 403 itself."""
+        request = self._client.build_request("GET", url, params=params, headers=self._headers)
         try:
             answer = send_with_retry(
                 self._client, request, vendor=VENDOR, policy=self._policy, idempotent=True,
                 limiter=self._limiter, sleep=self._sleep,
             )  # fmt: skip
         except VendorError:
-            # Only a tie-breaker: a failed probe must not replace the meaning of the 403 itself.
-            return False
-        return 200 <= answer.status_code < 300
+            return None
+        return answer.status_code
 
     @staticmethod
     def _check(resp: httpx.Response, table: str) -> dict[str, Any]:
