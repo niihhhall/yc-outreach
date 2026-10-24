@@ -21,6 +21,7 @@ from outreach.adapters.research import ExtractResult, Researcher
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.domain.enums import FactKind, ModelRole, RecordKind, Stage
+from outreach.domain.manual import is_manual
 from outreach.domain.models import Company, Fact, Founder, StageResult
 from outreach.domain.stages import normalize_linkedin
 from outreach.domain.yc import YCDirectoryEntry, YCFounder, YCProfile
@@ -192,10 +193,42 @@ class Research:
             linkedin_url=yf.linkedin_url, x_handle=yf.x_handle, stage=Stage.RESEARCH,
         )  # fmt: skip
 
+    def _research_manual(self, company: Company) -> StageResult:
+        """A company typed by the operator has no YC page: facts come from its own website
+        only, and its founders stay as typed. No readable website means no facts, and the
+        stage fails, because a draft with no sourced fact must never be written."""
+        notes: list[str] = []
+        facts_raw: list[tuple[FactKind, str, str]] = []
+        per_kind: Counter[FactKind] = Counter()
+        for wf in self._website_facts(company, notes):
+            if len(facts_raw) >= MAX_FACTS:
+                break
+            if per_kind[wf.kind] >= MAX_PER_KIND:
+                continue
+            per_kind[wf.kind] += 1
+            facts_raw.append((wf.kind, wf.text, wf.source_url))
+        company.facts = [
+            Fact(id=f"f{i}", kind=k, text=t, source_url=u)
+            for i, (k, t, u) in enumerate(facts_raw[:MAX_FACTS], start=1)
+            if u.startswith("https://")
+        ]
+        if not company.facts:
+            detail = "; ".join(notes) or "the website gave no usable fact"
+            return StageResult(ok=False, error=f"no facts for a manual company: {detail}")
+        self._store.update_company(company)
+        return StageResult(
+            ok=True,
+            data={"founders_created": 0, "founders_existing": len(
+                self._store.list_founders(company.id or "")
+            ), "founders_suppressed": 0, "facts": len(company.facts), "notes": notes},
+        )  # fmt: skip
+
     # ---------- stage ----------
     def research_company(self, company_id: str) -> StageResult:
         def work() -> StageResult:
             company = self._store.get_company(company_id)
+            if is_manual(company):
+                return self._research_manual(company)
             profile = self._pages.read(company.yc_url)
             if profile is None:
                 return StageResult(ok=False, error="YC company page not found")

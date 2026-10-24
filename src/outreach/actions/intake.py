@@ -13,15 +13,17 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
-from outreach.domain.enums import ModelRole, Stage
-from outreach.domain.models import Company
-from outreach.domain.stages import normalize_yc_url
+from outreach.domain.enums import Confidence, EmailSource, EmailStatus, ModelRole, Stage
+from outreach.domain.manual import MANUAL_BATCH, manual_yc_url
+from outreach.domain.models import Company, Founder
+from outreach.domain.stages import normalize_yc_url, stage_index
 from outreach.domain.yc import YCDirectoryEntry
 from outreach.errors import OutreachError
 from outreach.log import log_context
@@ -233,4 +235,98 @@ class Intake:
                     "n_unresolved": len(report.unresolved), "n_errors": len(report.errors),
                 },
             )  # fmt: skip
+        return report
+
+
+@dataclass
+class ManualReport:
+    company: Company | None = None
+    founder: Founder | None = None
+    created_company: bool = False
+    duplicate_founder: bool = False  # this person is already on the company
+    too_late: bool = False  # the company is already planned: the pitch order is fixed
+    suppressed: bool = False  # this address or person is on the never-contact list
+
+    @property
+    def ok(self) -> bool:
+        return self.founder is not None and not self.duplicate_founder and not self.suppressed
+
+
+def _website(raw: str) -> str:
+    """https URL of the company site. ValueError for anything else: facts must cite an https
+    page (Fact.source_url), so an http site could only ever produce zero facts."""
+    text = raw.strip()
+    parts = urlsplit(text)
+    if parts.scheme != "https" or not parts.netloc or " " in text:
+        raise ValueError("website must be a full address starting with https://")
+    return text
+
+
+class ManualIntake:
+    """A company with no YC page, typed by the operator: name, website and one founder with the
+    role and email the operator gives. No lookup, nothing invented. The company stays at stage
+    `intake` (research reads its website only); the founder is ready at `verify`, because the
+    address came from the operator, and `send` still re-verifies it before any email."""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def add(self, *, company: str, website: str, name: str, role: str, email: str) -> ManualReport:
+        site = _website(website)
+        slug_url = manual_yc_url(company, site)  # ValueError: no usable company name
+        person = " ".join(name.split())
+        if not person:
+            raise ValueError("founder name is required")
+        title = " ".join(role.split()) or None
+        report = ManualReport()
+        with log_context(stage=Stage.INTAKE.value):
+            try:
+                founder = Founder(  # validates and normalizes the email
+                    company_id="pending", name=person, title=title, email=email,
+                    email_source=EmailSource.PUBLISHED, email_status=EmailStatus.UNKNOWN,
+                    confidence=Confidence.CONFIRMED, stage=Stage.VERIFY,
+                )  # fmt: skip
+            except ValidationError as exc:
+                # pydantic's own text repeats the rejected input (the address): field and rule
+                # only, and no chained error either
+                problems = "; ".join(
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                )
+                raise ValueError(problems) from None
+            if self._store.is_suppressed(email=founder.email, founder_id=None):
+                report.suppressed = True
+                return report
+            existing = self._store.find_company_by_yc_url(slug_url)
+            if existing is None:
+                existing = self._store.create_company(
+                    Company(
+                        name=" ".join(company.split()),
+                        yc_url=slug_url,
+                        website=site,
+                        batch=MANUAL_BATCH,
+                        stage=Stage.INTAKE,
+                    )
+                )
+                report.created_company = True
+            report.company = existing
+            company_id = existing.id or ""
+            # The plan stage fixes the pitch order and the founder list the workflow works
+            # through; a founder added after it has no rank and never enters the sequence.
+            if existing.stage is not None and stage_index(existing.stage) >= stage_index(
+                Stage.PLAN
+            ):
+                report.too_late = True
+                return report
+            # The same person is the same email at this company. A name alone is not enough: two
+            # founders can share one (the store lowercases and trims the address).
+            same = [f for f in self._store.find_founders_by_email(founder.email or "")
+                    if f.company_id == company_id]  # fmt: skip
+            if same:
+                report.duplicate_founder = True
+                return report
+            report.founder = self._store.create_founder(
+                founder.model_copy(update={"company_id": company_id})
+            )
+            with log_context(company_id=company_id, founder_id=report.founder.id):
+                log.info("manual_founder_created")
         return report

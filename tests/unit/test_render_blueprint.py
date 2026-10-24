@@ -35,7 +35,9 @@ def _web() -> dict[str, Any]:
     return _services()["outreach-web"]
 
 
-LOCAL_ONLY = {"SANDBOX_EMAIL"}  # local testing only (docs/sandbox.md): never on Render
+# Never in render.yaml, so the Blueprint always describes production. In demo mode (docs/sandbox.md
+# section 10) they are set in the Render dashboard or API only, and removed at go-live.
+LOCAL_ONLY = {"SANDBOX_EMAIL", "SANDBOX_ALLOW_CLOUD", "SANDBOX_LEDGER"}
 
 
 def _env_example_names() -> list[str]:

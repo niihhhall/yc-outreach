@@ -19,7 +19,7 @@ from outreach.config import AppConfig, EnvSettings
 from outreach.errors import ConfigError
 from outreach.sandbox.ledger import SandboxLedger, file_mutex
 from outreach.sandbox.mailer import SandboxMailer, SandboxNotifier
-from outreach.sandbox.policy import sandbox_target
+from outreach.sandbox.policy import sandbox_ledger_on, sandbox_target
 from outreach.sandbox.recording import RecordingStore
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.airtable import AirtableStore
@@ -70,6 +70,10 @@ def build_store(cfg: AppConfig, env: EnvSettings, *, state: StateStore | None = 
     target = sandbox_target(env)
     raw = build_raw_store(cfg, env)
     if target is None:
+        return raw
+    if not sandbox_ledger_on(env):
+        # One-environment demo mode (SANDBOX_LEDGER=false): only the mail side is sandboxed.
+        # Nothing is recorded for undo, data stays, pasted rows are read.
         return raw
     if state is None and cfg.settings.providers.store == "memory":
         state = InMemoryStateStore()

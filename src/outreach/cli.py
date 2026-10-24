@@ -13,7 +13,7 @@ from outreach.actions.brief import BriefAndPlan
 from outreach.actions.draft import Drafter
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
-from outreach.actions.intake import Intake
+from outreach.actions.intake import Intake, ManualIntake
 from outreach.actions.pipeline import Pipeline
 from outreach.actions.research import Research
 from outreach.actions.send import Sender
@@ -35,7 +35,7 @@ from outreach.guardrails import find_placeholders
 from outreach.log import setup_logging
 from outreach.sandbox.cleanup import CleanupReport, run_cleanup
 from outreach.sandbox.ledger import SandboxLedger
-from outreach.sandbox.policy import banner, sandbox_target
+from outreach.sandbox.policy import banner, sandbox_ledger_on, sandbox_target
 from outreach.services import factory
 
 app = typer.Typer(
@@ -67,7 +67,9 @@ def _load(config_dir: Path | None) -> tuple[AppConfig, EnvSettings]:
     except ValueError as exc:  # pydantic-settings env validation
         _fail(f"config error: invalid environment: {exc}", 2)
     if target is not None:
-        print(banner(target), file=sys.stderr)  # stderr: stdout stays parseable
+        print(
+            banner(target, ledger=sandbox_ledger_on(env)), file=sys.stderr
+        )  # stderr: stdout stays parseable
     return cfg, env
 
 
@@ -203,6 +205,47 @@ def intake(
     )
     if not intake_report.ok:
         raise typer.Exit(1)
+
+
+@app.command("intake-manual")
+def intake_manual(
+    company: Annotated[str, typer.Option("--company", help="Company name.")],
+    website: Annotated[str, typer.Option("--website", help="Company website, https://...")],
+    name: Annotated[str, typer.Option("--name", help="Founder name.")],
+    role: Annotated[str, typer.Option("--role", help="Founder title, e.g. Founder/CEO.")],
+    email: Annotated[str, typer.Option("--email", help="The founder's email address.")],
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Stage intake for a company with no YC page (your own, a test company).
+
+    Research then reads its website only. Run it again with another --name to add a second
+    founder to the same company. The address is yours to vouch for; `send` still re-verifies it."""
+    cfg, env = _load(config_dir)
+    try:
+        report = ManualIntake(get_store(cfg, env)).add(
+            company=company, website=website, name=name, role=role, email=email
+        )
+    except ValueError as exc:
+        _fail(f"intake-manual: {exc}", 2)
+    except OutreachError as exc:
+        _fail(f"intake-manual failed: {type(exc).__name__}: {exc}", 1)
+    if report.suppressed:
+        print(f"{'suppressed':<10} this address is on the never-contact list; nothing added")
+        raise typer.Exit(1)
+    if report.too_late:
+        print(f"{'too late':<10} {report.company.id if report.company else '-'}  this company is "
+              "already planned, so a new founder would never be contacted; add founders before "
+              "the plan stage")  # fmt: skip
+        raise typer.Exit(1)
+    if report.duplicate_founder:
+        print(f"{'duplicate':<10} {report.company.id if report.company else '-'}  "
+              "this founder is already on the company")  # fmt: skip
+        raise typer.Exit(0)
+    if report.company is None or report.founder is None:  # not reachable: add() sets both
+        _fail("intake-manual: nothing was added", 1)
+    label = "created" if report.created_company else "added"
+    print(f"{label:<10} {report.company.id}  {report.company.name}  founder {report.founder.id}")
+    print("next: `outreach research --company-id <id>` or `outreach run`")
 
 
 def get_research(

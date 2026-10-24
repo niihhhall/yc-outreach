@@ -86,3 +86,16 @@ def test_sandbox_email_equal_to_agentmail_inbox_refused(monkeypatch: pytest.Monk
 )  # fmt: skip
 def test_is_local_address_exact_host_only(address: str, local: bool) -> None:
     assert is_local_address(address) is local
+
+
+def test_banner_tells_the_truth_about_the_ledger() -> None:
+    """With the ledger on, records are undoable; with SANDBOX_LEDGER=false (demo mode) they stay."""
+    on = banner(TARGET)
+    assert "records are ledgered" in on
+    assert "outreach sandbox cleanup" in on
+    off = banner(TARGET, ledger=False)
+    assert TARGET in off
+    assert "SANDBOX MODE" in off
+    assert "records are ledgered" not in off
+    assert "cleanup" not in off
+    assert "data is kept" in off
