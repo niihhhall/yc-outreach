@@ -90,6 +90,8 @@ Process rules for this test:
 | 12 | Jev gate on Godpack: 0 of 7 drafts passed. 
 o_placeholder failed on LinkedIn notes with no placeholder in them, and claims_supported failed on most drafts, including ones written straight from the facts. All went to the human queue (unchecked). The rules gate (with fixes 3, 9) passed the same 7 | Open: do not turn Jev on yet. Tune the question wording and threshold against a labelled set of good and bad drafts (MARKEYE-88). The rules gate stays the default |
 | 13 | Airtable answers HTTP 403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, not 404, for a record that no longer exists. Every 403 was an AuthError, so the cleanup dry run showed 12 errors on rows that were already deleted | Fixed (commit after  7fa2d3): a record-level 403 with that exact error type is followed by one table read; if it works the record is gone (NotFoundError), if not it stays AuthError. Five tests |
+| 14 | PR review (Alex P1, Greptile P1): the Slack route awaited the alert edit before its 200, so a slow Slack call could miss Slack's 3 second window and show a failed click after a successful approval | Fixed (commit bbfb88): the 200 is sent first and the edit runs as a background task; ASGI-level test asserts the order |
+| 15 | PR review (Greptile P1): a token that can read but not delete gets the same 403 on a DELETE, so the table read alone made cleanup call a still existing record gone and drop its ledger entry | Fixed (commit 6ec0677): for a write the exact record is read first; if it answers the failure stays an AuthError. Tests for a gone record, a denied DELETE and a denied PATCH |
 | 6 | Plyxl drafts keep `{{gift_url}}` and `{{proof}}` because no gift or proof exists | Open: MARKEYE-33 (offer, proof, sender, address) |
 
 ## Log
