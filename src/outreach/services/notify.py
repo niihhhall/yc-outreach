@@ -7,6 +7,7 @@ https://api.slack.com/methods/chat.postMessage
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import httpx
@@ -78,6 +79,24 @@ def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
             },
         }]},
     ]  # fmt: skip
+
+
+def approved_blocks(
+    text: str, user_id: str, unix: float, *, approved: bool
+) -> list[dict[str, Any]]:
+    """The alert after a click: same text, no button, one line saying what happened.
+    `<@id>` and `<!date^...>` are Slack mrkdwn: Slack renders the name and the local time."""
+    when = f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
+    note = (
+        f"Approved by <@{user_id}> at {when}. Only drafts approved in Airtable are sent."
+        if approved
+        else f"No running sequence for this company, it may have finished. "
+        f"Nothing was approved (checked by <@{user_id}> at {when})."
+    )
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": text}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": note}]},
+    ]
 
 
 class SlackNotifier:

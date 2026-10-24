@@ -5,7 +5,7 @@
 | Route | Auth | What it does |
 |---|---|---|
 | `POST /webhooks/agentmail` | Svix signature (`AGENTMAIL_WEBHOOK_SECRET`) | A reply: same rules as `sync-replies`, opt-outs suppressed on every channel, then the `reply(class)` signal to `founder-sequence-<company_id>` (none for `auto_reply`). A bounce: founder marked invalid and suppressed. |
-| `POST /webhooks/slack` | Slack signing secret + `SLACK_APPROVER_IDS` | The `Approve sends` button on the approval alert sends the `approve` signal. Drafts still need `approved` in Airtable. |
+| `POST /webhooks/slack` | Slack signing secret + `SLACK_APPROVER_IDS` | The `Approve sends` button on the approval alert sends the `approve` signal, then the alert is edited to `Approved by @user at <time>` (button removed) through the click's `response_url`; the edit is best-effort and only for `hooks.slack.com/actions` addresses. Drafts still need `approved` in Airtable. |
 | `POST /webhooks/contextdev` | HMAC with `WEBHOOK_SECRET` | Records the event id and name for T19. Nothing else yet. |
 | `GET /dashboard` | HTTP Basic (`DASHBOARD_USER`, `DASHBOARD_PASSWORD`) | Read-only list of unsent drafts and drafts sent today, per company, with the gate result. Emails masked, no bodies, no reply text. |
 | `GET /healthz` | none | `{"ok": true}` and nothing else. |
