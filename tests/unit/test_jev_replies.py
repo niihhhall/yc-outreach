@@ -330,3 +330,20 @@ def test_return_date_uses_the_latest_date_and_leap_day() -> None:
     assert return_date(text, today) == date(2026, 11, 2)
     assert return_date("away from Oct 22 until Nov 2", today) == date(2026, 11, 2)
     assert return_date("back Feb 29", today) == date(2028, 2, 29)
+
+
+def test_malformed_reply_verdict_keeps_rules_class(gcfg: GuardrailsConfig) -> None:
+    class Bad:
+        def classify(self, text: str) -> Any:
+            return type("Bad", (), {})()  # no reply_class / confidence
+
+    store, (ceo, _) = setup()
+    jtracker(store, gcfg, one("Sounds good, Thursday?"), Bad()).sync()
+    assert store.list_events(ceo)[0].reply_class == "interested"
+
+
+def test_return_date_uses_an_explicit_year() -> None:
+    today = date(2026, 10, 23)
+    assert return_date("back Dec 25, 2027", today) == date(2027, 12, 25)
+    assert return_date("back December 25th 2027", today) == date(2027, 12, 25)
+    assert return_date("back Dec 25", today) == date(2026, 12, 25)

@@ -338,3 +338,18 @@ def test_retry_after_wait_is_capped() -> None:
     assert calls["n"] == 2
     assert sleeps
     assert max(sleeps) <= 5.0
+
+
+class _BadVerdictJudge:
+    """Returns a malformed verdict (probabilities is not a mapping) instead of raising."""
+
+    def judge_draft(self, **_kw: Any) -> Any:
+        return type("Bad", (), {"probabilities": None})()
+
+
+def test_malformed_verdict_gives_unchecked_not_a_crash() -> None:
+    g, store, fid, did = gate_with(_BadVerdictJudge())
+    g.gate_founder(fid)
+    d = store.get_draft(did)
+    assert (d.gate_result, d.gate_notes) == (GateResult.UNCHECKED, "jev_unavailable")
+    assert d.approved is False

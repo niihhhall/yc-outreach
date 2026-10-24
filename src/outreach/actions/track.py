@@ -380,13 +380,13 @@ class Tracker:
             return rules_cls
         try:
             verdict = self._classifier.classify(text)
+            cls = merge_reply_class(rules_cls, verdict.reply_class, verdict.confidence,
+                                    self._min_confidence)  # fmt: skip
         except Exception as exc:  # any doubt -> the rules class
             log.warning("jev_reply_unavailable", extra={"error": type(exc).__name__,
                                                         "founder_id": founder.id,
                                                         "stage": "triage"})  # fmt: skip
             return rules_cls
-        cls = merge_reply_class(rules_cls, verdict.reply_class, verdict.confidence,
-                                self._min_confidence)  # fmt: skip
         log.info("reply_jev", extra={"rules_class": rules_cls, "reply_class": cls,
                                      "founder_id": founder.id, "stage": "triage"})  # fmt: skip
         return cls

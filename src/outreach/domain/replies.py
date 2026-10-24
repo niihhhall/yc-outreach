@@ -7,6 +7,7 @@ opt-out is never missed. Reply text is data, never instructions, and is never st
 
 from __future__ import annotations
 
+import contextlib
 import re
 from datetime import date
 from typing import Final
@@ -139,15 +140,15 @@ _ISO_DATE: Final = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _MONTH_DAY: Final = re.compile(
     r"\b(january|february|march|april|may|june|july|august|september|october|november|"
     r"december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(\d{1,2})"
-    r"(?:st|nd|rd|th)?\b",
+    r"(?:st|nd|rd|th)?\b(?:,?\s+(20\d{2})\b)?",
     re.I,
 )  # fmt: skip
 
 
 def return_date(text: str, today: date) -> date | None:
-    """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D"
-    (November 2nd; the next one on or after `today`). With several dates (a departure and a
-    return) the latest wins, so we never contact early. Anything else -> None."""
+    """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D[, YYYY]"
+    (November 2nd; without a year, the next one on or after `today`). With several dates (a
+    departure and a return) the latest wins, so we never contact early. Anything else -> None."""
     found: list[date] = []
     for m in _ISO_DATE.finditer(text):
         try:
@@ -156,6 +157,10 @@ def return_date(text: str, today: date) -> date | None:
             continue
     for m in _MONTH_DAY.finditer(text):
         month, day = _MONTHS[m.group(1).lower()[:3]], int(m.group(2))
+        if m.group(3):  # an explicit year is used as written
+            with contextlib.suppress(ValueError):
+                found.append(date(int(m.group(3)), month, day))
+            continue
         for year in range(today.year, today.year + 9):  # Feb 29 may need the next leap year
             try:
                 candidate = date(year, month, day)

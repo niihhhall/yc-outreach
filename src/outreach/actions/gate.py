@@ -137,11 +137,11 @@ class Gate:
                 facts=[f.text for f in company.facts],
                 copy_values=[v for v in (copy.offer, copy.proof, copy.gift_url) if v],
             )  # fmt: skip
+            failed = decide_jev(dict(verdict.probabilities), self._jev_threshold)
         except Exception as exc:  # any doubt -> human queue, never pass
             log.warning("jev_gate_unchecked", extra={"error": type(exc).__name__,
                                                      "founder_id": founder.id})  # fmt: skip
             return (JEV_UNAVAILABLE,)
-        failed = decide_jev(dict(verdict.probabilities), self._jev_threshold)
         return tuple(f"jev:{q}" for q in failed)
 
     def gate_draft(
