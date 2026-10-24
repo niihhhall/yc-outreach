@@ -271,8 +271,8 @@ class ManualIntake:
         self._store = store
 
     def add(self, *, company: str, website: str, name: str, role: str, email: str) -> ManualReport:
-        slug_url = manual_yc_url(company)  # ValueError: no usable company name
         site = _website(website)
+        slug_url = manual_yc_url(company, site)  # ValueError: no usable company name
         person = " ".join(name.split())
         if not person:
             raise ValueError("founder name is required")

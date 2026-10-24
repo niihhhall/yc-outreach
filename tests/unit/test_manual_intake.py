@@ -47,7 +47,9 @@ def add(m: ManualIntake, **kw: Any) -> Any:
 
 def test_slug_and_url() -> None:
     assert manual_slug("Operator Co!") == "operator-co"
-    assert manual_yc_url("Operator Co").endswith("/companies/manual-operator-co")
+    url = manual_yc_url("Operator Co", WEBSITE)
+    assert url.startswith("https://www.ycombinator.com/companies/manual-operator-co-")
+    assert url == manual_yc_url("  operator   co ", "https://www.operator.example.com/")  # same
     with pytest.raises(ValueError, match="company name"):
         manual_slug("!!!")
 
@@ -238,3 +240,42 @@ def test_only_https_websites_are_accepted_and_the_message_says_so() -> None:
     assert "http" in str(info.value)
     assert store.list_companies() == []
     assert add(manual(store), website="https://operator.example.com").ok
+
+
+# ---- different companies never share a record (PR 17) ----
+
+
+def test_names_that_slug_alike_are_different_companies() -> None:
+    """`A+B` and `A B` both slug to a-b, and a 60 character cut can hide a difference."""
+    store = InMemoryStore()
+    m = manual(store)
+    assert add(m, company="A+B").created_company
+    assert add(m, company="A B", name="Bo Other", email="bo@example.com").created_company
+    long_a = "Very Long Company Name " * 4 + "Alpha"
+    long_b = "Very Long Company Name " * 4 + "Beta"
+    assert manual_slug(long_a) == manual_slug(long_b)  # the 60 character cut
+    assert add(m, company=long_a, name="C One", email="c1@example.com").created_company
+    assert add(m, company=long_b, name="C Two", email="c2@example.com").created_company
+    assert len(store.list_companies()) == 4
+    assert len({c.yc_url for c in store.list_companies()}) == 4
+
+
+def test_same_name_on_a_different_website_is_a_different_company() -> None:
+    store = InMemoryStore()
+    m = manual(store)
+    add(m)
+    other = add(m, website="https://other.example.org", name="Bo Operator", email="bo@example.com")
+    assert other.created_company
+    assert len(store.list_companies()) == 2
+
+
+def test_same_company_typed_twice_is_one_company() -> None:
+    """Case, spaces, www and a trailing slash do not make a new company."""
+    store = InMemoryStore()
+    m = manual(store)
+    add(m)
+    again = add(m, company="  OPERATOR   co ", website="https://WWW.operator.example.com/",
+                name="Bo Operator", email="bo@example.com")  # fmt: skip
+    assert not again.created_company
+    assert len(store.list_companies()) == 1
+    assert len(store.list_founders(store.list_companies()[0].id or "")) == 2
