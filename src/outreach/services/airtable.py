@@ -212,7 +212,33 @@ class AirtableStore:
                 "status": resp.status_code,
             },
         )
+        if record_id is not None and self._deleted_record_403(resp):
+            raise NotFoundError(f"airtable: not found in table {table}")
         return self._check(resp, table)
+
+    def _deleted_record_403(self, resp: httpx.Response) -> bool:
+        """Airtable answers a deleted (or never existing) record id with HTTP 403
+        INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, not 404, the same code a token without access
+        gets. One cheap read of the table tells them apart: if it works, the token is fine and
+        the record is gone. Only that one error type is probed; the answer is never logged."""
+        if resp.status_code != 403:
+            return False
+        try:
+            err = resp.json().get("error")
+        except ValueError:
+            return False
+        if not isinstance(err, dict) or err.get("type") != "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND":
+            return False
+        table = resp.request.url.path.rstrip("/").split("/")[-2]
+        probe = self._client.build_request(
+            "GET", f"{API_URL}{self._base}/{table}", params={"maxRecords": "1"},
+            headers=self._headers,
+        )  # fmt: skip
+        answer = send_with_retry(
+            self._client, probe, vendor=VENDOR, policy=self._policy, idempotent=True,
+            limiter=self._limiter, sleep=self._sleep,
+        )  # fmt: skip
+        return 200 <= answer.status_code < 300
 
     @staticmethod
     def _check(resp: httpx.Response, table: str) -> dict[str, Any]:

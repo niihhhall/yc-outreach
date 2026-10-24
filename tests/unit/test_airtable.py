@@ -407,3 +407,48 @@ def test_find_founders_by_email_formula() -> None:
     found = store_with(rec).find_founders_by_email(" Ada@Example.com ")
     assert [f.id for f in found] == ["recFOUNDER0000001"]
     assert rec.param("filterByFormula") == "LOWER(TRIM({email}))='ada@example.com'"
+
+
+# ---- MARKEYE-86: Airtable answers 403, not 404, for a record that was deleted ----
+
+GONE = {"error": {"type": "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND", "message": "x"}}
+
+
+def test_deleted_record_403_is_not_found_when_the_token_still_works() -> None:
+    """A deleted record id answers HTTP 403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND. One cheap
+    read of the table tells that apart from a token that really lost access."""
+    rec = Recorder(httpx.Response(403, json=GONE), ok({"records": []}))
+    with pytest.raises(NotFoundError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+    assert [r.method for r in rec.requests] == ["GET", "GET"]
+    assert rec.requests[0].url.path.endswith("/recFOUNDER0000001")
+    assert rec.requests[1].url.path.endswith("/founders")
+    assert rec.param("maxRecords") == "1"
+
+
+def test_403_on_a_dead_token_stays_an_auth_error() -> None:
+    rec = Recorder(httpx.Response(403, json=GONE), httpx.Response(403, json=GONE))
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+
+
+def test_403_on_a_table_level_request_is_never_probed() -> None:
+    rec = Recorder(httpx.Response(403, json=GONE))
+    with pytest.raises(AuthError):
+        store_with(rec).list_founders("recCOMPANY0000001")
+    assert len(rec.requests) == 1
+
+
+def test_other_403_types_are_not_probed() -> None:
+    rec = Recorder(httpx.Response(403, json={"error": {"type": "NOT_AUTHORIZED"}}))
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+    assert len(rec.requests) == 1
+
+
+def test_delete_of_a_deleted_record_is_not_found() -> None:
+    """The sandbox cleanup relies on this: an already deleted row is 'gone', not an error."""
+    rec = Recorder(httpx.Response(403, json=GONE), ok({"records": []}))
+    with pytest.raises(NotFoundError):
+        store_with(rec).delete_founder("recFOUNDER0000001")
+    assert rec.requests[0].method == "DELETE"
