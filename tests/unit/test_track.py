@@ -474,6 +474,8 @@ def test_agentmail_list_messages_pages() -> None:
     assert (out[0].references, out[1].references) == (("s0", "s1"), ())
     assert rec.requests[1].url.params["page_token"] == "p2"
     assert rec.requests[0].url.params["after"].startswith("2026-10-21T08:00:00")
+    assert rec.requests[0].url.params["after"].endswith("Z")  # "+00:00" is a live 400
+    assert "+" not in rec.requests[0].url.params["after"]
     assert Channel.EMAIL.value == "email"
 
 

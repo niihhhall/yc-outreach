@@ -407,3 +407,120 @@ def test_find_founders_by_email_formula() -> None:
     found = store_with(rec).find_founders_by_email(" Ada@Example.com ")
     assert [f.id for f in found] == ["recFOUNDER0000001"]
     assert rec.param("filterByFormula") == "LOWER(TRIM({email}))='ada@example.com'"
+
+
+# ---- MARKEYE-86: Airtable answers 403, not 404, for a record that was deleted ----
+
+GONE = {"error": {"type": "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND", "message": "x"}}
+
+
+def test_deleted_record_403_is_not_found_when_the_token_still_works() -> None:
+    """A deleted record id answers HTTP 403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND. One cheap
+    read of the table tells that apart from a token that really lost access."""
+    rec = Recorder(httpx.Response(403, json=GONE), ok({"records": []}))
+    with pytest.raises(NotFoundError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+    assert [r.method for r in rec.requests] == ["GET", "GET"]
+    assert rec.requests[0].url.path.endswith("/recFOUNDER0000001")
+    assert rec.requests[1].url.path.endswith("/founders")
+    assert rec.param("maxRecords") == "1"
+
+
+def test_403_on_a_dead_token_stays_an_auth_error() -> None:
+    rec = Recorder(httpx.Response(403, json=GONE), httpx.Response(403, json=GONE))
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+
+
+def test_403_on_a_table_level_request_is_never_probed() -> None:
+    rec = Recorder(httpx.Response(403, json=GONE))
+    with pytest.raises(AuthError):
+        store_with(rec).list_founders("recCOMPANY0000001")
+    assert len(rec.requests) == 1
+
+
+def test_other_403_types_are_not_probed() -> None:
+    rec = Recorder(httpx.Response(403, json={"error": {"type": "NOT_AUTHORIZED"}}))
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+    assert len(rec.requests) == 1
+
+
+def test_delete_of_a_deleted_record_is_not_found() -> None:
+    """The sandbox cleanup relies on this: an already deleted row is 'gone', not an error.
+    A write is followed by a read of that exact record, then a read of the table."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE
+        httpx.Response(403, json=GONE),  # GET the record: also gone
+        ok({"records": []}),  # GET the table: the token works
+    )
+    with pytest.raises(NotFoundError):
+        store_with(rec).delete_founder("recFOUNDER0000001")
+    assert [r.method for r in rec.requests] == ["DELETE", "GET", "GET"]
+    assert rec.requests[1].url.path.endswith("/recFOUNDER0000001")
+    assert rec.requests[2].url.path.endswith("/founders")
+
+
+def test_delete_denied_on_an_existing_record_is_an_auth_error() -> None:
+    """A token that can read but not delete gets the same 403 on DELETE. The record is still
+    there, so cleanup must not call it gone and drop its ledger entry."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE denied
+        ok(founder_rec(name="Ada Example", company_id="recCOMPANY0000001")),  # the record exists
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).delete_founder("recFOUNDER0000001")
+    assert [r.method for r in rec.requests] == ["DELETE", "GET"]  # no table read needed
+
+
+def test_update_denied_on_an_existing_record_is_an_auth_error() -> None:
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # PATCH denied
+        ok(founder_rec(name="Ada Example", company_id="recCOMPANY0000001")),
+    )
+    founder = make_founder(id="recFOUNDER0000001", company_id="recCOMPANY0000001")
+    with pytest.raises(AuthError):
+        store_with(rec).update_founder(founder)
+    assert rec.requests[0].method == "PATCH"
+
+
+def test_a_failing_probe_falls_back_to_the_original_403() -> None:
+    """The disambiguation read is only a tie-breaker. If it fails (429/5xx, retries used up),
+    the caller still gets the AuthError the 403 means on its own, never a retryable
+    VendorError that hides it."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # the original request
+        *[httpx.Response(503) for _ in range(10)],  # the probe: down for every retry
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).get_founder("recFOUNDER0000001")
+
+
+def test_a_failing_record_probe_on_a_write_falls_back_too() -> None:
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE
+        *[httpx.Response(503) for _ in range(10)],  # the record read is down
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).delete_founder("recFOUNDER0000001")
+
+
+def test_an_inconclusive_record_read_never_means_gone() -> None:
+    """DELETE is denied with the 403, the read of that exact record fails (503, retries used
+    up) and the table read works. The record may well exist, so it must stay an AuthError:
+    calling it gone would drop its ledger entry and leave the row behind."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "DELETE":
+            return httpx.Response(403, json=GONE)
+        if path.endswith("/recFOUNDER0000001"):
+            return httpx.Response(503)  # the record read is down
+        return ok({"records": []})  # the table read works
+
+    store = AirtableStore(
+        "patTEST", BASE, client=httpx.Client(transport=httpx.MockTransport(handler)),
+        limiter=RateLimiter(rate=1e9), sleep=lambda _s: None,
+    )  # fmt: skip
+    with pytest.raises(AuthError):
+        store.delete_founder("recFOUNDER0000001")

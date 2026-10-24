@@ -136,7 +136,8 @@ class AgentMailMailer:
         url = f"{API}/inboxes/{quote(self._inbox, safe='@.')}/messages"
         params: dict[str, str] = {"limit": "100", "ascending": "true"}
         if after is not None:
-            params["after"] = after.astimezone(UTC).isoformat()
+            # AgentMail answers 400 to a "+00:00" offset; the "Z" form is accepted (live-checked).
+            params["after"] = after.astimezone(UTC).isoformat().replace("+00:00", "Z")
         out: list[InboxMessage] = []
         complete = False
         for _ in range(50):  # hard page cap: never loop forever

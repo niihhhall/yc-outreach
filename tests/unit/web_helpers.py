@@ -75,6 +75,19 @@ class FakeSignaler:
         return self.result
 
 
+class FakeSlackUpdate:
+    """Records the message edits the Slack route asks for (url, body); can be made to fail."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.error: Exception | None = None
+
+    async def __call__(self, url: str, body: dict[str, Any]) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append((url, body))
+
+
 class FakeInbox:
     """InboxReader for the webhook: get_message only (bodies by message id)."""
 
@@ -131,8 +144,10 @@ class Web:
         self.state = state or InMemoryStateStore()
         self.signaler = FakeSignaler()
         self.inbox = FakeInbox()
+        self.slack_update = FakeSlackUpdate()
         self.app = create_app(cfg, env, store=self.store, signaler=self.signaler,
-                              inbox=self.inbox, state=self.state, now=now)  # fmt: skip
+                              inbox=self.inbox, state=self.state, now=now,
+                              slack_update=self.slack_update)  # fmt: skip
         self.client = TestClient(self.app, raise_server_exceptions=False)
 
 

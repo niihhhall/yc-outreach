@@ -4,6 +4,9 @@ Verified with the signing secret (v0 HMAC over the raw body, 5 minute window) be
 body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may approve (403 otherwise).
 The click sends the `approve` signal to the company's founder_sequence; drafts.approved in
 Airtable is still required by the Sender, so the button never sends anything on its own.
+After the signal the 200 is sent, and only then is the alert edited through the click's
+response_url (button gone, "Approved by @user at <time>") as a background task: best-effort,
+only for https://hooks.slack.com/actions/ addresses, never on the 3 second answer path.
 Slack does not retry interactivity: a failed signal answers 503 and the operator presses
 again (`approve` is idempotent).
 """
@@ -17,16 +20,19 @@ from typing import Any, Final
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
+from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from outreach.adapters.mailer import APPROVE_ACTION_ID
 from outreach.log import log_context
+from outreach.services.notify import approved_blocks
 from outreach.web.body import read_limited_body
-from outreach.web.deps import get_deps
+from outreach.web.deps import WebDeps, get_deps
 from outreach.web.responses import reply
 from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
 from outreach.web.signing import verify_slack
+from outreach.web.slack_update import is_slack_response_url
 from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
 log = logging.getLogger(__name__)
@@ -85,8 +91,37 @@ async def slack_webhook(request: Request) -> JSONResponse:
         except SignalError as exc:
             log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
             return reply(503)
-        if result is SignalResult.NO_WORKFLOW:
-            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
-        else:
+        approved = result is not SignalResult.NO_WORKFLOW
+        if approved:
             log.info("signal_sent", extra={"signal": SIGNAL_APPROVE})
-    return reply(200)
+        else:
+            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+    response = reply(200)
+    # The edit is a best-effort extra call: it runs after the 200 is sent, so a slow Slack never
+    # pushes the answer past Slack's 3 second window (the operator would see a failed click).
+    response.background = BackgroundTask(_show_outcome, deps, data, str(user_id), approved=approved)
+    return response
+
+
+async def _show_outcome(deps: WebDeps, data: dict[str, Any], user_id: str, *,
+                        approved: bool) -> None:  # fmt: skip
+    """Replace the alert (button gone, who and when) via the click's response_url.
+    Best-effort: a missing or foreign URL or a Slack error never undoes the approval."""
+    url = data.get("response_url")
+    if not is_slack_response_url(url):
+        if url is not None:
+            log.warning("slack_update_skipped", extra={"reason": "foreign_response_url"})
+        return
+    message = data.get("message")
+    text = message.get("text") if isinstance(message, dict) else None
+    if not isinstance(text, str) or not text:
+        text = "Approval alert"
+    try:  # building the body is part of the best-effort edit too
+        body = {
+            "replace_original": True,
+            "text": text,
+            "blocks": approved_blocks(text, user_id, deps.unix(), approved=approved),
+        }
+        await deps.slack_update(str(url), body)
+    except Exception as exc:  # best-effort; never the URL, never a traceback
+        log.warning("slack_update_failed", extra={"error": type(exc).__name__})

@@ -39,20 +39,23 @@ Write four messages: an email (subject + body), a LinkedIn connection note, a Li
 (sent after they accept) and an X DM.
 
 Think first (do not output): people (this founder's role), positioning (why the sender),
-promise (outcome for them), proof (only if given), priority (why now), process (how the
-trial works).
+promise (outcome for them, only what the Offer says), proof (only if given), priority (why
+now).
 
 Rules:
 - Open with the fact given as "Open with": their own fact. Never open with "I".
 - Present the company ONLY through the given facts, accurately, in plain words. No praise,
   no guessing what they need, no claims about other companies, "most tools" or the market.
+  Never say something is rare, usual, first, best or fastest, and never promise a result.
 - Offer: say it in one sentence, adapted to this founder's role.
 - Gift: if a gift link is given, say "I put together a short piece for <Company>" plus the
   link, before the offer. Never say what it contains. If NO gift is given, do not mention
   one; the call to action becomes: "Want me to put a short version together for <Company>?"
 - Proof: if a proof is given, use it once, word for word in meaning. If NO proof is given,
   write no result line and use no numbers except those in the facts.
-- Trial line: "Free 2 week trial, stop if there is no result." Put it before the call to action.
+- Offer terms: price, trial, guarantee, timeline, discount or any promise appears ONLY if it
+  is written in the Offer or the Proof above. Otherwise do not mention one. No fixed closing
+  line: every message is written fresh for this founder from their own facts.
 - If earlier contacts are listed, add exactly one line before the call to action:
   "I also reached out to <names> this week." Never say what was sent to them.
 - Exactly one call to action, the last line, one question, low effort and specific,
@@ -185,6 +188,12 @@ class Drafter:
         def work() -> StageResult:
             founder = self._store.get_founder(founder_id)
             company = self._store.get_company(founder.company_id)
+            if self._store.is_suppressed(
+                email=founder.email, founder_id=founder.id,
+                linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+            ):  # fmt: skip
+                # An opt-out stops everything: no new text, no model call, nothing to approve.
+                return StageResult(ok=True, data={"channels": [], "note": "suppressed"})
             if not company.brief:
                 return StageResult(ok=False, error="no brief: run `outreach brief` first")
             wanted = channels_for(founder)

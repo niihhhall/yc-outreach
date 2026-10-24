@@ -172,7 +172,7 @@ def test_rewrite_prompt_includes_founder_copy_values() -> None:
     assert "Offer: We run outbound for you" in user
     assert "Proof: Saved 20 hours a week" in user
     assert "Gift link: https://example.org/ada-gift" in user
-    assert "Allowed numbers: 15, 2, 1, 4, Winter 2027" in user
+    assert "Allowed numbers: 15, 1, 4, Winter 2027" in user
 
 
 def test_fail_after_rewrite_goes_to_human_with_notes() -> None:
@@ -219,3 +219,74 @@ def test_no_llm_still_checks() -> None:
     g, store, fid, did = _setup("Hi Ada, nice.")
     assert g.gate_founder(fid).data["drafts"][0]["rewritten"] is False
     assert store.get_draft(did).gate_result is GateResult.HUMAN
+
+
+# ---- MARKEYE-86: no invented promises or market claims ----
+
+
+@pytest.mark.parametrize(
+    ("sentence", "term"),
+    [
+        ("Free 2 week trial, stop if there is no result.", "trial"),
+        ("It comes with a money back guarantee.", "guarantee"),
+        ("Odds tables are something collectors rarely get to see up front.", "rare"),
+        ("We are the best way to reach collectors.", "best"),
+        ("Founders usually miss this channel.", "usual"),
+        ("This is rare in the market.", "rare"),
+        ("The usual approach is slower.", "usual"),
+        ("The first tool to do this.", "first"),
+        ("Risk free for you.", "risk-free"),
+        ("A discount for YC companies.", "discount"),
+    ],
+)
+def test_unsupported_claims_are_flagged(sentence: str, term: str) -> None:
+    from outreach.domain.gate import unsupported_claims
+
+    assert term in unsupported_claims(sentence, FACTS, "We run outbound for you")
+    assert "unsupported_claim" in check(GOOD.replace("Slack.", "Slack. " + sentence))
+
+
+def test_a_claim_is_allowed_when_a_fact_or_the_offer_says_it() -> None:
+    from outreach.domain.gate import unsupported_claims
+
+    facts = [
+        Fact(id="f1", kind=FactKind.GTM, source_url="https://example.com/",
+             text="Free accounts via Apple, Google or email, plus a free demo"),
+    ]  # fmt: skip
+    # "free" is in a fact, so "free accounts" is fine; a "trial" is not in any fact
+    assert unsupported_claims("Free accounts and a free demo.", facts, "") == set()
+    assert unsupported_claims("Free 2 week trial.", facts, "") == {"trial"}
+    # the operator's own offer may promise a trial: then the draft may say so
+    assert unsupported_claims("A 2 week trial.", facts, "Offer: a 2 week trial") == set()
+
+
+def test_good_draft_still_passes_and_claims_check_is_pure() -> None:
+    from outreach.domain.gate import describe, unsupported_claims
+
+    assert check(GOOD) == ()
+    assert unsupported_claims("", [], "") == set()
+    assert describe(["unsupported_claim"], Channel.EMAIL)
+
+
+def test_gate_patterns_cover_every_claim_the_writer_prompt_forbids() -> None:
+    """The prompt says: never rare, usual, first, best or fastest, never promise a result. The
+    gate must catch each of those words (any form), or the rule is only a request."""
+    from outreach.actions.draft import SYSTEM
+    from outreach.domain.gate import unsupported_claims
+
+    assert "rare, usual, first, best or fastest" in SYSTEM
+    for word in ("rare", "rarely", "usual", "usually", "first", "best", "fastest"):
+        assert unsupported_claims(f"It is {word} here.", [], ""), word
+
+
+def test_words_inside_a_link_are_not_claims() -> None:
+    """The operator's gift link can contain a claim word (free-guide, best-practices). Only the
+    prose is checked, as the call to action check already does for its question mark."""
+    gift = "https://example.org/free-guide/best-practices?first=1"
+    body = GOOD.replace("https://example.org/gift", gift)
+    assert gift in body
+    assert "unsupported_claim" not in check(body)
+    # the same words as prose still fail
+    assert "unsupported_claim" in check(GOOD.replace("Slack.", "Slack. The best way."))
+    # and a claim next to a link is still found
+    assert "unsupported_claim" in check(body.replace("A short piece", "A free short piece"))

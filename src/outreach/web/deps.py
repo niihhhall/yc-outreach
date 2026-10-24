@@ -17,6 +17,7 @@ from outreach.config import AppConfig
 from outreach.web.dedupe import ProcessedEvents
 from outreach.web.settings import WebSettings
 from outreach.web.signals import Signaler
+from outreach.web.slack_update import SlackUpdate
 
 
 @dataclass
@@ -31,6 +32,7 @@ class WebDeps:
     tracker: Tracker
     dedupe_agentmail: ProcessedEvents
     dedupe_contextdev: ProcessedEvents
+    slack_update: SlackUpdate  # edits the alert after a click (best-effort)
     # one AgentMail event at a time: org- and inbox-level deliveries of one event never race
     agentmail_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # one Context.dev delivery at a time: the events list is read and rewritten whole

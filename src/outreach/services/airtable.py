@@ -212,7 +212,49 @@ class AirtableStore:
                 "status": resp.status_code,
             },
         )
+        if record_id is not None and self._deleted_record_403(resp):
+            raise NotFoundError(f"airtable: not found in table {table}")
         return self._check(resp, table)
+
+    def _deleted_record_403(self, resp: httpx.Response) -> bool:
+        """Airtable answers a deleted (or never existing) record id with HTTP 403
+        INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, not 404, the same code a token without access
+        gets. For a read, one cheap read of the table tells them apart: if it works, the token
+        is fine and the record is gone. For a write (DELETE, PATCH) the exact record is read
+        first: if it answers, the record exists and the write was denied (AuthError, never
+        gone). Only that one error type is probed; the answers are never logged."""
+        if resp.status_code != 403:
+            return False
+        try:
+            err = resp.json().get("error")
+        except ValueError:
+            return False
+        if not isinstance(err, dict) or err.get("type") != "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND":
+            return False
+        record_url = str(resp.request.url)
+        table = resp.request.url.path.rstrip("/").split("/")[-2]
+        # A token that can read but not write gets this same 403 on a DELETE or PATCH. Read the
+        # exact record first: if it answers, the record exists and the write was denied.
+        # Only an answer that says the record is NOT there (403 or 404) lets us go on. It exists
+        # (2xx), or the read failed or was throttled (None, 401, 429, 5xx): then we do not know,
+        # and "unknown" must never turn into "gone", or cleanup would forget a live record.
+        if resp.request.method != "GET" and self._probe(record_url, None) not in (403, 404):
+            return False
+        status = self._probe(f"{API_URL}{self._base}/{table}", {"maxRecords": "1"})
+        return status is not None and 200 <= status < 300
+
+    def _probe(self, url: str, params: dict[str, str] | None) -> int | None:
+        """HTTP status of one GET, or None when it could not be answered at all. Only a
+        tie-breaker: a failed probe never replaces the meaning of the 403 itself."""
+        request = self._client.build_request("GET", url, params=params, headers=self._headers)
+        try:
+            answer = send_with_retry(
+                self._client, request, vendor=VENDOR, policy=self._policy, idempotent=True,
+                limiter=self._limiter, sleep=self._sleep,
+            )  # fmt: skip
+        except VendorError:
+            return None
+        return answer.status_code
 
     @staticmethod
     def _check(resp: httpx.Response, table: str) -> dict[str, Any]:

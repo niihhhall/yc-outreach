@@ -44,8 +44,8 @@ JEV_UNAVAILABLE: Final = "jev_unavailable"
 JEV_MIN_THRESHOLD: Final = 0.8  # same floor as settings.jev.gate_threshold
 
 SYSTEM: Final = """You fix one outreach message so it passes every check listed.
-Keep the meaning, the opening fact, the gift link, the trial line ("free 2 week trial, stop if
-no result"), any "I also reached out to ..." line and the call to action. If a line comes
+Keep the meaning, the opening fact, the gift link, any "I also reached out to ..." line and
+the call to action. If a line comes
 after the call to action, move it before the call to action; never delete it. Change as
 little as possible. Use ONLY the facts and copy values given; never add numbers or claims.
 Keep every
