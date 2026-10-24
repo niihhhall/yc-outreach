@@ -703,3 +703,54 @@ def test_web_runs_uvicorn_on_render_port(
     ((app, host, got),) = called
     assert (host, got) == ("0.0.0.0", port)  # noqa: S104 (Render routes to 0.0.0.0:$PORT)
     assert app.state.deps.settings.inbox == "ada@send.example.com"
+
+
+def test_status_and_notify_count_unchecked_drafts(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.domain import GateResult
+    from outreach.services import factory
+    from tests.conftest import make_draft
+
+    posts: list[str] = []
+
+    class Recording:
+        def post(self, text: str) -> None:
+            posts.append(text)
+
+    monkeypatch.setattr(factory, "build_notifier", lambda _env: Recording())
+    c = mem_store.create_company(make_company(name="Unchecked Co"))
+    assert c.id is not None
+    f = mem_store.create_founder(make_founder(id=None, company_id=c.id))
+    assert f.id is not None
+    unchecked = GateResult.UNCHECKED
+    mem_store.create_draft(make_draft(id=None, founder_id=f.id, gate_result=unchecked,
+                                      approved=False))  # fmt: skip
+    (row,) = cli.company_status(mem_store)
+    assert (row["unchecked"], row["waiting_unchecked"]) == (1, 1)
+    result = runner.invoke(cli.app, ["notify", *CFG])
+    assert result.exit_code == 0, result.output
+    (text,) = posts
+    assert "- Unchecked Co: 0 pass, 1 need review" in text
+
+
+def test_status_prints_the_unchecked_column(
+    mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.domain import GateResult
+    from tests.conftest import make_draft
+
+    c = mem_store.create_company(make_company(name="Unchecked Co"))
+    assert c.id is not None
+    f = mem_store.create_founder(make_founder(id=None, company_id=c.id))
+    assert f.id is not None
+    unchecked = GateResult.UNCHECKED
+    mem_store.create_draft(make_draft(id=None, founder_id=f.id, gate_result=unchecked,
+                                      approved=False))  # fmt: skip
+    monkeypatch.setattr(cli, "get_store", lambda _cfg, _env: mem_store)
+    result = runner.invoke(cli.app, ["status", *CFG])
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if not ln.startswith("{")]
+    header, row = lines[:2]
+    assert header.split()[-5:] == ["pass", "human", "unchecked", "approved", "sent"]
+    assert row.split()[-6:] == ["1", "0", "0", "1", "0", "0"]

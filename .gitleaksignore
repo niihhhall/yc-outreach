@@ -5,3 +5,5 @@
 # tests/unit/test_web_signing.py: Svix and Slack published signature test vectors
 7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_web_signing.py:generic-api-key:17
 7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_web_signing.py:generic-api-key:24
+# tests/unit/test_jev.py: runtime-built dummy key (historic commit), not a credential
+8b07d643d05647abc7b818d41091fc37c8a99f8c:tests/unit/test_jev.py:generic-api-key:28

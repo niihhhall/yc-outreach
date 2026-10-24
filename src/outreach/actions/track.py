@@ -14,6 +14,10 @@ sync (idempotent, keyed by the inbox message id in events.payload_ref):
     we emailed -> event `error` class `human` for operator review; never marks invalid
 Effects run before the event is recorded, so a failed effect is retried next sync.
 Reply text is classified in memory and never stored or logged.
+P2 (providers.replies: jev): the keyword class of a matched founder's reply is refined by
+Jev (domain.replies.merge_reply_class): a rules opt-out always wins and is never sent to
+Jev, a Jev failure keeps the rules class, low confidence is `human`, and Jev alone never
+creates an opt-out. Alert classes get a Slack alert (class and ids only).
 
 ingest / ingest_bounce (Phase 2 webhook, outreach.web): the same rules for one pushed
 message, with targeted Store lookups instead of a full scan; sync stays the backstop.
@@ -43,10 +47,11 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final, Literal
 
-from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxReader
+from outreach.adapters.judge import ReplyClassifier
+from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxReader, Notifier
 from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
@@ -54,13 +59,16 @@ from outreach.domain.enums import Channel, EmailStatus, EventType, SuppressionRe
 from outreach.domain.models import Draft, Event, Founder, identity_hashes, suppression_for
 from outreach.domain.pitch import role_group
 from outreach.domain.replies import (
+    OPT_OUT_CLASSES,
     address_of,
     cites,
     classify_reply,
     is_bounce,
     is_dsn_content,
     is_dsn_sender,
+    merge_reply_class,
     reply_text,
+    return_date,
 )
 from outreach.errors import NotFoundError, StateError
 from outreach.guardrails import reply_policy
@@ -76,6 +84,7 @@ BOUNCE_EVENT_PREFIX: Final = "agentmail-event:"  # payload_ref of a webhook boun
 # A bounce for an unknown message id while the recipient has an email claim this recent
 # (send_attempt_at set, sent_at not yet) is pending: the Sender may still be recording it.
 BOUNCE_PENDING: Final = timedelta(minutes=30)
+MIN_CONFIDENCE: Final = 0.6  # Jev reply class below this -> `human` (floor of settings.jev)
 
 
 def _parse_time(timestamp: object) -> datetime | None:
@@ -119,6 +128,7 @@ class Triage:
     company_id: str | None = None
     reply_class: str | None = None
     stop: bool = False  # a stop class: every identity of the founder is suppressed
+    retry_on: date | None = None  # auto_reply: the return date it gave, if any (not stored)
 
 
 @dataclass
@@ -155,13 +165,24 @@ class Tracker:
         sender_address: str = "",
         state: StateStore | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        classifier: ReplyClassifier | None = None,
+        min_confidence: float = 0.6,
+        notifier: Notifier | None = None,
+        alert_classes: Iterable[str] = (),
     ) -> None:
+        """`classifier` (providers.replies: jev) refines the keyword class of a matched
+        founder's reply (see merge_reply_class); a rules opt-out never reaches it.
+        `notifier` + `alert_classes`: a Slack alert (class and ids only) per new reply."""
         self._store = store
         self._inbox = inbox
         self._cfg = cfg
         self._sender = sender_address.strip().lower()
         self._state = state
         self._now = now
+        self._classifier = classifier
+        self._min_confidence = max(min_confidence, MIN_CONFIDENCE)  # never looser
+        self._notifier = notifier
+        self._alert_classes = frozenset(alert_classes)
 
     def _load_cursor(self) -> _Cursor | None:
         """The stored cursor for this inbox, or None (then the scan starts at the earliest
@@ -332,17 +353,55 @@ class Tracker:
                 return Triage("unmatched")
             self._review(named, m, report)  # opt-out from a stranger naming a founder
             return Triage("review", named.id, named.company_id)
+        cls = self._refine(cls, text, founder)  # Jev (opt-in); a rules opt-out never changes
+        stop = stop or reply_policy(cls, self._cfg) == "stop"
+        at = self._at(m.timestamp)
+        retry_on = return_date(text, at.date()) if cls == "auto_reply" else None
+        if retry_on is not None:
+            log.info("auto_reply_return_date", extra={"founder_id": founder.id,
+                                                      "retry_on": retry_on.isoformat(),
+                                                      "stage": "triage"})  # fmt: skip
         if stop:  # effect before the event (retry-safe)
             self._stop(founder, _stop_reason(cls))
             report.suppressed += 1
         self._store.add_event(Event(founder_id=founder.id, type=EventType.REPLY,
                                     reply_class=cls, payload_ref=m.message_id,
-                                    sent_message_id=thread,
-                                    at=self._at(m.timestamp)))  # fmt: skip
+                                    sent_message_id=thread, at=at))  # fmt: skip
         report.replies[cls] += 1
         log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
                                           "stage": "triage"})  # fmt: skip
-        return Triage("reply", founder.id, founder.company_id, cls, stop)
+        self._alert(cls, founder)
+        return Triage("reply", founder.id, founder.company_id, cls, stop, retry_on)
+
+    def _refine(self, rules_cls: str, text: str, founder: Founder) -> str:
+        """The Jev class merged with the rules class. Jev is not asked for a rules opt-out;
+        any Jev failure keeps the rules class. `text` stays in memory (never logged)."""
+        if self._classifier is None or rules_cls in OPT_OUT_CLASSES:
+            return rules_cls
+        try:
+            verdict = self._classifier.classify(text)
+            cls = merge_reply_class(rules_cls, verdict.reply_class, verdict.confidence,
+                                    self._min_confidence)  # fmt: skip
+        except Exception as exc:  # any doubt -> the rules class
+            log.warning("jev_reply_unavailable", extra={"error": type(exc).__name__,
+                                                        "founder_id": founder.id,
+                                                        "stage": "triage"})  # fmt: skip
+            return rules_cls
+        log.info("reply_jev", extra={"rules_class": rules_cls, "reply_class": cls,
+                                     "founder_id": founder.id, "stage": "triage"})  # fmt: skip
+        return cls
+
+    def _alert(self, cls: str, founder: Founder) -> None:
+        """Slack alert for an alert class: class and ids only, never reply text. A notifier
+        failure never breaks tracking (the event is already recorded)."""
+        if self._notifier is None or cls not in self._alert_classes:
+            return
+        try:
+            self._notifier.post(f"Reply needs you: class {cls}, company {founder.company_id}, "
+                                f"founder {founder.id}")  # fmt: skip
+        except Exception as exc:  # never breaks tracking
+            log.warning("reply_alert_failed", extra={"error": type(exc).__name__,
+                                                     "founder_id": founder.id})  # fmt: skip
 
     # ---------- webhook path (one message at a time, targeted lookups) ----------
 

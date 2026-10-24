@@ -7,7 +7,9 @@ opt-out is never missed. Reply text is data, never instructions, and is never st
 
 from __future__ import annotations
 
+import contextlib
 import re
+from datetime import date
 from typing import Final
 
 _BOUNCE_FROM: Final = re.compile(r"mailer-daemon|postmaster|mail delivery", re.I)
@@ -100,6 +102,78 @@ def classify_reply(text: str) -> str:
         if rx.search(text):
             return name
     return "human"
+
+
+REPLY_CLASSES: Final = ("interested", "not_now", "referral", "not_interested", "unsubscribe",
+                        "auto_reply")  # fmt: skip
+OPT_OUT_CLASSES: Final = frozenset({"unsubscribe", "not_interested"})
+
+
+def merge_reply_class(
+    rules_cls: str, jev_cls: str | None, jev_confidence: float | None, min_confidence: float
+) -> str:
+    """P2 reply class from the keyword rules plus Jev (Choice). Safety table:
+    - a rules opt-out always wins (Jev is not even asked for it)
+    - no Jev answer (error, timeout, unknown class) -> the rules class
+    - Jev confidence below `min_confidence` -> `human`
+    - a Jev opt-out the rules did not see -> `human` (Jev alone never creates an opt-out;
+      the operator decides and gets a Slack alert)
+    - else the Jev class."""
+    if rules_cls in OPT_OUT_CLASSES:
+        return rules_cls
+    if jev_cls is None or jev_confidence is None or jev_cls not in REPLY_CLASSES:
+        return rules_cls
+    if not jev_confidence >= min_confidence:  # also NaN
+        return "human"
+    if jev_cls in OPT_OUT_CLASSES:
+        return "human"
+    return jev_cls
+
+
+_MONTHS: Final = {
+    m: i
+    for i, m in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
+_RECENT_PAST_DAYS: Final = 60
+_ISO_DATE: Final = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_MONTH_DAY: Final = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|"
+    r"december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(\d{1,2})"
+    r"(?:st|nd|rd|th)?\b(?:,?\s+(20\d{2})\b)?",
+    re.I,
+)  # fmt: skip
+
+
+def return_date(text: str, today: date) -> date | None:
+    """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D[, YYYY]"
+    (November 2nd; without a year, the next one on or after `today`, unless it passed within the
+    last 60 days: then it is a departure date and is ignored). With several dates (a departure
+    and a return) the latest wins, so we never contact early. Anything else -> None."""
+    found: list[date] = []
+    for m in _ISO_DATE.finditer(text):
+        try:
+            found.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            continue
+    for m in _MONTH_DAY.finditer(text):
+        month, day = _MONTHS[m.group(1).lower()[:3]], int(m.group(2))
+        if m.group(3):  # an explicit year is used as written
+            with contextlib.suppress(ValueError):
+                found.append(date(int(m.group(3)), month, day))
+            continue
+        for year in range(today.year, today.year + 9):  # Feb 29 may need the next leap year
+            try:
+                candidate = date(year, month, day)
+            except ValueError:
+                continue
+            if candidate >= today:
+                found.append(candidate)
+                break
+            if year == today.year and (today - candidate).days <= _RECENT_PAST_DAYS:
+                break  # a departure date just passed ("away from Oct 22"), not next year
+    return max(found) if found else None
 
 
 def address_of(header: str) -> str:

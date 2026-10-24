@@ -18,7 +18,8 @@ from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, Response
 
 from outreach.actions.track import Tracker
-from outreach.adapters.mailer import InboxReader
+from outreach.adapters.judge import ReplyClassifier
+from outreach.adapters.mailer import InboxReader, Notifier
 from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
@@ -34,6 +35,8 @@ from outreach.workers.client import TemporalSettings
 
 log = logging.getLogger(__name__)
 
+WEBHOOK_ALERT_CLASSES = ("human",)
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -48,6 +51,8 @@ def create_app(
     inbox: InboxReader | None = None,
     state: StateStore | None = None,
     now: Callable[[], datetime] | None = None,
+    classifier: ReplyClassifier | None = None,
+    notifier: Notifier | None = None,
 ) -> FastAPI:
     env = env or EnvSettings()
     cfg = cfg or load_config(env.OUTREACH_CONFIG_DIR)
@@ -58,6 +63,12 @@ def create_app(
     state = state or factory.build_state_store()
     signaler = signaler or TemporalSignaler(temporal)
     clock = now or _now
+    classifier = classifier or factory.build_reply_classifier(cfg, env)  # None: rules only
+    notifier = notifier or factory.build_notifier(env)
+    # Only `human` alerts here: founder_sequence already alerts on interested and referral.
+    tracker = Tracker(store, inbox, cfg.guardrails, sender_address=settings.inbox, now=clock,
+                      classifier=classifier, min_confidence=cfg.settings.jev.reply_min_confidence,
+                      notifier=notifier, alert_classes=WEBHOOK_ALERT_CLASSES)  # fmt: skip
 
     def unix() -> float:
         return clock().timestamp()
@@ -65,7 +76,7 @@ def create_app(
     deps = WebDeps(
         settings=settings, cfg=cfg, store=store, inbox=inbox, signaler=signaler, state=state,
         now=clock,
-        tracker=Tracker(store, inbox, cfg.guardrails, sender_address=settings.inbox, now=clock),
+        tracker=tracker,
         dedupe_agentmail=ProcessedEvents(state, "webhook_dedupe_agentmail", unix),
         dedupe_contextdev=ProcessedEvents(state, "webhook_dedupe_contextdev", unix),
     )  # fmt: skip

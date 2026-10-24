@@ -73,8 +73,8 @@ def get_store(cfg: AppConfig, env: EnvSettings) -> Store:
 @app.command("check-config")
 def check_config(config_dir: ConfigDirOpt = None) -> None:
     """Validate config/*.yaml and print warnings."""
-    cfg, _ = _load(config_dir)
-    for w in cfg.warnings:
+    cfg, env = _load(config_dir)
+    for w in [*cfg.warnings, *factory.jev_warnings(cfg, env)]:
         print(f"warning: {w}")
     print("config ok")
 
@@ -99,7 +99,8 @@ def get_pipeline(cfg: AppConfig, env: EnvSettings) -> tuple[Pipeline, list[str]]
         warnings.append(f"brief/draft/gate off: {exc}")
     brief = BriefAndPlan(store, llm) if llm else None
     drafter = Drafter(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
-    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook) if llm else None
+    gate = Gate(store, llm, cfg.settings.copy_, cfg.playbook, judge=factory.build_judge(cfg, env),
+                jev_threshold=cfg.settings.jev.gate_threshold) if llm else None  # fmt: skip
     intake = Intake(store, factory.build_directory(cfg), factory.build_page_reader(cfg), llm)
     return Pipeline(store, intake, research, emails, brief, drafter, gate), warnings
 
@@ -451,7 +452,9 @@ def get_gate(cfg: AppConfig, env: EnvSettings) -> Gate:
         llm = factory.build_llm(cfg, env)
     except ConfigError:
         llm = None
-    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook)
+    return Gate(get_store(cfg, env), llm, cfg.settings.copy_, cfg.playbook,
+                judge=factory.build_judge(cfg, env),
+                jev_threshold=cfg.settings.jev.gate_threshold)  # fmt: skip
 
 
 @app.command()
@@ -502,7 +505,8 @@ def gate(
 
 def company_status(store: Store) -> list[dict[str, Any]]:
     """One row per company: stage, founders, sendable emails, drafts by gate result, approved,
-    sent, and waiting_pass / waiting_human (not approved, not sent: what notify asks about)."""
+    sent, and waiting_pass / waiting_human / waiting_unchecked (not approved, not sent: what
+    notify asks about)."""
     rows = []
     # Bounded reads: suppressions and drafts once each, founders once per company.
     suppressions = store.list_suppressions()
@@ -527,10 +531,12 @@ def company_status(store: Store) -> list[dict[str, Any]]:
             "founders": len(founders), "emails": sendable, "drafts": len(drafts),
             "pass": sum(1 for d in drafts if d.gate_result is GateResult.PASS),
             "human": sum(1 for d in drafts if d.gate_result is GateResult.HUMAN),
+            "unchecked": sum(1 for d in drafts if d.gate_result is GateResult.UNCHECKED),
             "approved": sum(1 for d in drafts if d.approved and d.sent_at is None),
             "sent": sum(1 for d in drafts if d.sent_at is not None),
             "waiting_pass": sum(1 for d in waiting if d.gate_result is GateResult.PASS),
             "waiting_human": sum(1 for d in waiting if d.gate_result is GateResult.HUMAN),
+            "waiting_unchecked": sum(1 for d in waiting if d.gate_result is GateResult.UNCHECKED),
         })  # fmt: skip
     return rows
 
@@ -544,10 +550,13 @@ def status(config_dir: ConfigDirOpt = None) -> None:
     except OutreachError as exc:
         _fail(f"status failed: {type(exc).__name__}: {exc}", 1)
     print(f"{'company':<16}{'stage':<11}{'founders':>9}{'emails':>7}{'drafts':>7}"
-          f"{'pass':>6}{'human':>6}{'approved':>9}{'sent':>6}")  # fmt: skip
+          f"{'pass':>6}{'human':>6}{'unchecked':>10}{'approved':>9}{'sent':>6}")  # fmt: skip
     for r in rows:
         left = f"{r['name'][:15]:<16}{r['stage']:<11}{r['founders']:>9}{r['emails']:>7}"
-        right = f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['approved']:>9}{r['sent']:>6}"
+        right = (
+            f"{r['drafts']:>7}{r['pass']:>6}{r['human']:>6}{r['unchecked']:>10}"
+            f"{r['approved']:>9}{r['sent']:>6}"
+        )
         print(left + right)
 
 
@@ -609,11 +618,18 @@ def send(
 
 
 def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracker:
-    """Seam for tests."""
+    """Seam for tests. sync-replies alerts interested, referral and human replies."""
     inbox = factory.build_inbox(env) if with_inbox else None
     sender = env.value("AGENTMAIL_INBOX") or ""
     return Tracker(get_store(cfg, env), inbox, cfg.guardrails, sender_address=sender,
-                   state=factory.build_state_store())  # fmt: skip
+                   state=factory.build_state_store(),
+                   classifier=factory.build_reply_classifier(cfg, env) if with_inbox else None,
+                   min_confidence=cfg.settings.jev.reply_min_confidence,
+                   notifier=factory.build_notifier(env) if with_inbox else None,
+                   alert_classes=SYNC_ALERT_CLASSES)  # fmt: skip
+
+
+SYNC_ALERT_CLASSES = ("interested", "referral", "human")
 
 
 @app.command("sync-replies")
@@ -665,9 +681,10 @@ def notify(config_dir: ConfigDirOpt = None) -> None:
     cfg, env = _load(config_dir)
     try:
         rows = company_status(get_store(cfg, env))
-        waiting = [r for r in rows if r["waiting_pass"] + r["waiting_human"]]
+        review = {r["id"]: r["waiting_human"] + r["waiting_unchecked"] for r in rows}
+        waiting = [r for r in rows if r["waiting_pass"] + review[r["id"]]]
         lines = ["Drafts waiting for approval (Airtable > drafts, tick `approved`):"]
-        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {r['waiting_human']} need review"
+        lines += [f"- {r['name']}: {r['waiting_pass']} pass, {review[r['id']]} need review"
                   for r in waiting]  # fmt: skip
         if not waiting:
             lines = ["No drafts waiting for approval."]

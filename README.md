@@ -186,7 +186,8 @@ read-only dashboard) is the second Blueprint service: see [docs/web.md](docs/web
 | Done | Temporal workflows and schedule |
 | Done | Render worker deployment |
 | Done | Webhooks and dashboard |
-| Planned | LLM gate and reply triage, careers-page monitors, opt-in social plugin, ramp to 20 founders a day |
+| Done | Jev gate and reply triage, opt-in via `providers.gate` / `providers.replies` (default `rules`, see docs/jev.md) |
+| Planned | Careers-page monitors, opt-in social plugin, ramp to 20 founders a day |
 
 ## Development
 
