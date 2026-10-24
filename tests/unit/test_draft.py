@@ -321,3 +321,33 @@ def test_trial_number_is_not_whitelisted_for_the_gate() -> None:
     assert "2" not in ALLOWED_NUMBERS
     assert invented_numbers("A 2 week trial for you", [], "") == {"2"}
     assert invented_numbers("A 2 week trial for you", [], "Offer: a 2 week pilot") == set()
+
+
+def test_suppressed_founder_gets_no_new_drafts() -> None:
+    """MARKEYE-86: a founder who said unsubscribe must not get fresh drafts from a re-run
+    (the send step already blocks them, but they should never reach the approval queue)."""
+    from datetime import UTC, datetime
+
+    from outreach.domain import SuppressionReason
+    from outreach.domain.models import Suppression
+
+    d, store, (ada, bo), llm = _setup()
+    # by founder id only: the two fixture founders share a default email and LinkedIn
+    store.add_suppression(
+        Suppression(founder_id=ada, reason=SuppressionReason.UNSUBSCRIBE, at=datetime.now(UTC))
+    )
+    results = d.run([store.get_founder(ada).company_id])
+    assert results[ada].ok
+    assert results[ada].data["channels"] == []
+    assert results[ada].data["note"] == "suppressed"
+    assert store.list_drafts(founder_id=ada) == []
+    # the other founder of the company is unaffected, and only they reached the model
+    assert results[bo].data["channels"] == ["email", "li_note", "li_dm"]
+    assert len(llm.calls) == 1
+    # a redraft (the CLI resets the stage to verify) does not bring the suppressed founder back
+    f = store.get_founder(ada)
+    f.stage = Stage.VERIFY
+    store.update_founder(f)
+    again = d.run([store.get_founder(ada).company_id])
+    assert store.list_drafts(founder_id=ada) == []
+    assert again[ada].data.get("note") == "suppressed"

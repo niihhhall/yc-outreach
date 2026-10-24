@@ -188,6 +188,12 @@ class Drafter:
         def work() -> StageResult:
             founder = self._store.get_founder(founder_id)
             company = self._store.get_company(founder.company_id)
+            if self._store.is_suppressed(
+                email=founder.email, founder_id=founder.id,
+                linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+            ):  # fmt: skip
+                # An opt-out stops everything: no new text, no model call, nothing to approve.
+                return StageResult(ok=True, data={"channels": [], "note": "suppressed"})
             if not company.brief:
                 return StageResult(ok=False, error="no brief: run `outreach brief` first")
             wanted = channels_for(founder)
