@@ -70,14 +70,36 @@ def test_creates_company_and_founder_ready_for_research() -> None:
     assert founder.stage is Stage.VERIFY  # the email stages are skipped, send re-verifies it
 
 
-def test_same_company_twice_is_a_duplicate_not_a_second_company() -> None:
+def test_same_person_twice_is_a_duplicate_not_a_second_company() -> None:
+    """A person is the same when the email is the same (case and spaces ignored)."""
     store = InMemoryStore()
     m = manual(store)
     assert add(m).ok
-    again = add(m)
+    again = add(m, email="  OPERATOR@Example.com ")
     assert again.duplicate_founder
     assert len(store.list_companies()) == 1
     assert len(store.list_founders(store.list_companies()[0].id or "")) == 1
+
+
+def test_two_different_people_with_the_same_name_can_both_be_added() -> None:
+    """Two 'Alex Kim' at one company are two people: the email tells them apart."""
+    store = InMemoryStore()
+    m = manual(store)
+    assert add(m, name="Alex Kim", email="alex.one@example.com").ok
+    second = add(m, name="Alex Kim", email="alex.two@example.com")
+    assert second.ok
+    assert not second.duplicate_founder
+    (company,) = store.list_companies()
+    assert len(store.list_founders(company.id or "")) == 2
+
+
+def test_the_same_email_on_another_company_is_not_a_duplicate_here() -> None:
+    store = InMemoryStore()
+    m = manual(store)
+    assert add(m).ok
+    other = add(m, company="Second Co", website="https://second.example.org")
+    assert other.ok
+    assert len(store.list_companies()) == 2
 
 
 def test_second_founder_joins_the_same_company() -> None:

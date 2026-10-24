@@ -309,8 +309,11 @@ class ManualIntake:
                 report.created_company = True
             report.company = existing
             company_id = existing.id or ""
-            key = person.casefold()
-            if any(f.name.casefold() == key for f in self._store.list_founders(company_id)):
+            # The same person is the same email at this company. A name alone is not enough: two
+            # founders can share one (the store lowercases and trims the address).
+            same = [f for f in self._store.find_founders_by_email(founder.email or "")
+                    if f.company_id == company_id]  # fmt: skip
+            if same:
                 report.duplicate_founder = True
                 return report
             report.founder = self._store.create_founder(
