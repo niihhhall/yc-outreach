@@ -17,6 +17,10 @@ from outreach.adapters.store import Store
 from outreach.adapters.yc import CompanyDirectory, CompanyPageReader
 from outreach.config import AppConfig, EnvSettings
 from outreach.errors import ConfigError
+from outreach.sandbox.ledger import SandboxLedger, file_mutex
+from outreach.sandbox.mailer import SandboxMailer, SandboxNotifier
+from outreach.sandbox.policy import sandbox_target
+from outreach.sandbox.recording import RecordingStore
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.airtable import AirtableStore
 from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
@@ -26,7 +30,7 @@ from outreach.services.finders import GetProspectFinder, HunterFinder, ProspeoFi
 from outreach.services.getprospect import GetProspectCsv
 from outreach.services.jev import JevClient, JevGate, JevReplyClassifier, UnavailableJudge
 from outreach.services.lockfile import FileRunLock
-from outreach.services.memory_store import InMemoryStore
+from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
 from outreach.services.notify import GoogleDoh, SlackNotifier, StdoutNotifier
 from outreach.services.openai_compat import OpenAICompatLLM
 from outreach.services.statefile import FileStateStore
@@ -43,11 +47,33 @@ from outreach.services.yc_page import YCPageReader
 log = logging.getLogger(__name__)
 
 
-def build_store(cfg: AppConfig, env: EnvSettings) -> Store:
+def build_raw_store(cfg: AppConfig, env: EnvSettings) -> Store:
+    """The store without the sandbox recorder. Only build_store and `outreach sandbox
+    cleanup` call it (a test enforces that)."""
     if cfg.settings.providers.store == "memory":
         return InMemoryStore()
     env.require("AIRTABLE_TOKEN", "AIRTABLE_BASE_ID")
     return AirtableStore(env.value("AIRTABLE_TOKEN") or "", env.value("AIRTABLE_BASE_ID") or "")
+
+
+def build_ledger(state: StateStore | None = None) -> SandboxLedger:
+    """The sandbox ledger in `.state/sandbox-ledger.json`, guarded by a lock file shared by
+    the CLI, the worker and the web service. An injected `state` (tests) needs no lock file."""
+    if state is None:
+        return SandboxLedger(build_state_store(), locker=file_mutex())
+    return SandboxLedger(state)
+
+
+def build_store(cfg: AppConfig, env: EnvSettings, *, state: StateStore | None = None) -> Store:
+    """Sandbox ON: every write goes through RecordingStore (no way to get the raw store
+    here). A memory store keeps its ledger in memory too: nothing persists to clean up."""
+    target = sandbox_target(env)
+    raw = build_raw_store(cfg, env)
+    if target is None:
+        return raw
+    if state is None and cfg.settings.providers.store == "memory":
+        state = InMemoryStateStore()
+    return RecordingStore(raw, build_ledger(state))
 
 
 def build_llm(cfg: AppConfig, env: EnvSettings, *, client: httpx.Client | None = None) -> LLM:
@@ -168,14 +194,30 @@ def build_email_sources(
     return fetchers, searchers, warnings
 
 
-def build_mailer(env: EnvSettings) -> Mailer:
+def _agentmail(env: EnvSettings, *, sandbox: str | None) -> AgentMailMailer:
+    """The only place an AgentMail client is built. In sandbox it accepts an agentmail.to
+    inbox and refuses any recipient but the sandbox address."""
     env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
-    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+    if sandbox is None:
+        return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"),
+                           allow_agentmail_domain=True, only_recipient=sandbox)  # fmt: skip
+
+
+def build_mailer(env: EnvSettings, *, state: StateStore | None = None) -> Mailer:
+    """Sandbox ON: always a SandboxMailer (every email to SANDBOX_EMAIL). OFF with a sandbox
+    ledger that is not clean: refuse, so a draft approved during the sandbox is never sent
+    to the real founder before `outreach sandbox cleanup`."""
+    target = sandbox_target(env)
+    if target is not None:
+        return SandboxMailer(_agentmail(env, sandbox=target), target)
+    if not build_ledger(state).is_empty():
+        raise ConfigError("sandbox ledger not clean: run `outreach sandbox cleanup` first")
+    return _agentmail(env, sandbox=None)
 
 
 def build_inbox(env: EnvSettings) -> InboxReader:
-    env.require("AGENTMAIL_API_KEY", "AGENTMAIL_INBOX")
-    return AgentMailMailer(env.value("AGENTMAIL_API_KEY"), env.value("AGENTMAIL_INBOX"))
+    return _agentmail(env, sandbox=sandbox_target(env))
 
 
 def build_dns() -> DnsResolver:
@@ -193,10 +235,13 @@ def build_state_store() -> StateStore:
 
 
 def build_notifier(env: EnvSettings) -> Notifier:
-    """Slack when configured, else stdout."""
+    """Slack when configured, else stdout. Sandbox: every post starts with `[SANDBOX] `."""
+    notifier: Notifier
     if env.value("SLACK_BOT_TOKEN") and env.value("SLACK_APPROVAL_CHANNEL"):
-        return SlackNotifier(env.value("SLACK_BOT_TOKEN"), env.value("SLACK_APPROVAL_CHANNEL"))
-    return StdoutNotifier()
+        notifier = SlackNotifier(env.value("SLACK_BOT_TOKEN"), env.value("SLACK_APPROVAL_CHANNEL"))
+    else:
+        notifier = StdoutNotifier()
+    return SandboxNotifier(notifier) if sandbox_target(env) is not None else notifier
 
 
 def _jev_client(cfg: AppConfig, env: EnvSettings, client: httpx.Client | None) -> JevClient:

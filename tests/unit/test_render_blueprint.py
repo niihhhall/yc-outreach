@@ -35,9 +35,20 @@ def _web() -> dict[str, Any]:
     return _services()["outreach-web"]
 
 
+LOCAL_ONLY = {"SANDBOX_EMAIL"}  # local testing only (docs/sandbox.md): never on Render
+
+
 def _env_example_names() -> list[str]:
     text = (REPO / ".env.example").read_text("utf-8")
-    return re.findall(r"^([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE)
+    names = re.findall(r"^([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE)
+    return [n for n in names if n not in LOCAL_ONLY]
+
+
+def test_render_yaml_never_sets_sandbox_email() -> None:
+    assert "SANDBOX" not in (REPO / "render.yaml").read_text("utf-8")
+    text = (REPO / ".env.example").read_text("utf-8")
+    names = set(re.findall(r"^([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE))
+    assert names >= LOCAL_ONLY
 
 
 def test_one_pipeline_worker() -> None:

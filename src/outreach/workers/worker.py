@@ -19,6 +19,7 @@ from temporalio.worker import Worker
 
 from outreach.config import AppConfig, EnvSettings
 from outreach.log import log_context
+from outreach.sandbox.policy import sandbox_target
 from outreach.workers.activities import PipelineActivities, SocialActivities
 from outreach.workflows.contract import ACTIVITY_TIMEOUT, PIPELINE_QUEUE, SOCIAL_QUEUE
 from outreach.workflows.daily_batch import DailyBatch
@@ -129,6 +130,13 @@ async def run_worker(
     with ThreadPoolExecutor(max_workers=4) as executor:
         worker = build_worker(client, queue, cfg, env, executor=executor)
         with log_context(stage="worker"), shutdown_signals(stop, loop) as received:
-            log.info("worker_started", extra={"queue": queue, "namespace": client.namespace})
+            log.info(
+                "worker_started",
+                extra={
+                    "queue": queue,
+                    "namespace": client.namespace,
+                    "sandbox": sandbox_target(env) is not None,
+                },
+            )
             await serve(worker, stop, received)
             log.info("worker_stopped", extra={"queue": queue})

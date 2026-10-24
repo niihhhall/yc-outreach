@@ -7,3 +7,5 @@
 7a71b9a676247d24bbe91518efe0c1e9b9cae57d:tests/unit/test_web_signing.py:generic-api-key:24
 # tests/unit/test_jev.py: runtime-built dummy key (historic commit), not a credential
 8b07d643d05647abc7b818d41091fc37c8a99f8c:tests/unit/test_jev.py:generic-api-key:28
+# tests/unit/test_sandbox_factory.py: synthetic Airtable base id (appBASE0000000001)
+87fbc538c9943f6f9ae42fdb63159c67fa75932b:tests/unit/test_sandbox_factory.py:airtable-api-key:85

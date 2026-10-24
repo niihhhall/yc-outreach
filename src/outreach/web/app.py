@@ -23,6 +23,7 @@ from outreach.adapters.mailer import InboxReader, Notifier
 from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.sandbox.policy import sandbox_target
 from outreach.services import factory
 from outreach.web import agentmail, contextdev, dashboard, slack
 from outreach.web.body import PayloadTooLargeError
@@ -56,6 +57,7 @@ def create_app(
 ) -> FastAPI:
     env = env or EnvSettings()
     cfg = cfg or load_config(env.OUTREACH_CONFIG_DIR)
+    sandbox = sandbox_target(env) is not None  # ConfigError: refuse to start
     settings = WebSettings.from_env(env)  # ConfigError: refuse to start
     temporal = TemporalSettings.from_env(env)
     store = store or factory.build_store(cfg, env)
@@ -114,4 +116,5 @@ def create_app(
 
     for router in (agentmail.router, slack.router, contextdev.router, dashboard.router):
         app.include_router(router)
+    log.info("web_started", extra={"sandbox": sandbox})
     return app

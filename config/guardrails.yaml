@@ -23,5 +23,6 @@ compliance:                       # CAN-SPAM: appended to every email by compose
   unsubscribe_text: "Not interested? Reply \"unsubscribe\" and I won't email again."
   postal_address: "{{sender postal address}}"   # must be a real address before any send
   list_unsubscribe: true          # mailer sets List-Unsubscribe: <mailto:<sender>?subject=unsubscribe>
+  sandbox_postal_address: "Sandbox test, not a real send"  # footer only when SANDBOX_EMAIL is set (docs/sandbox.md)
 data:
   retention_days: 90              # founder personal data; suppressions are exempt (opt-out is forever)

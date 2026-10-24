@@ -74,6 +74,28 @@ class InMemoryStore:
             table[rec.id] = rec.model_copy(deep=True)
             return rec.model_copy(deep=True)
 
+    def _delete(self, table: dict[str, R], kind: str, id: str) -> None:
+        with self._lock:
+            if id not in table:
+                raise NotFoundError(f"{kind} {id} not found")
+            del table[id]
+
+    # ---- deletes (sandbox cleanup) ----
+    def delete_company(self, id: str) -> None:
+        self._delete(self._companies, "company", id)
+
+    def delete_founder(self, id: str) -> None:
+        self._delete(self._founders, "founder", id)
+
+    def delete_draft(self, id: str) -> None:
+        self._delete(self._drafts, "draft", id)
+
+    def delete_event(self, id: str) -> None:
+        self._delete(self._events, "event", id)
+
+    def delete_suppression(self, id: str) -> None:
+        self._delete(self._suppressions, "suppression", id)
+
     # ---- companies ----
     def create_company(self, c: Company) -> Company:
         return self._create(self._companies, c)

@@ -117,6 +117,15 @@ def list_unsubscribe_headers(cfg: ComplianceConfig, sender_address: str) -> dict
     return {"List-Unsubscribe": f"<mailto:{sender_address.strip()}?subject=unsubscribe>"}
 
 
+def sandbox_guardrails(cfg: GuardrailsConfig) -> GuardrailsConfig:
+    """Sandbox mode only: the footer carries compliance.sandbox_postal_address instead of
+    the postal address. Every other value is unchanged."""
+    compliance = cfg.compliance.model_copy(
+        update={"postal_address": cfg.compliance.sandbox_postal_address}
+    )
+    return cfg.model_copy(update={"compliance": compliance})
+
+
 def can_send_email(
     draft: Draft,
     founder: Founder,
@@ -126,7 +135,10 @@ def can_send_email(
     cfg: GuardrailsConfig,
     sender_address: str,
     suppressed: bool,
+    sandbox: bool = False,
 ) -> Decision:
+    """Every failed rule. `sandbox` (SandboxMailer only) skips agentmail_domain and
+    domain_not_warmed; every other rule still applies."""
     _aware(now)
     reasons: list[str] = []
     # 1. right record
@@ -169,9 +181,9 @@ def can_send_email(
         domain = None
         reasons.append("bad_sender_address")
     if domain is not None:
-        if is_agentmail(domain):
+        if is_agentmail(domain) and not sandbox:
             reasons.append("agentmail_domain")
-        if domain not in cfg.email.warmed_domains:
+        if domain not in cfg.email.warmed_domains and not sandbox:
             reasons.append("domain_not_warmed")
         if counters.by_sending_domain.get(domain, 0) >= cfg.email.max_per_domain_per_day:
             reasons.append("domain_cap")
@@ -198,10 +210,12 @@ def require_send_email(
     cfg: GuardrailsConfig,
     sender_address: str,
     suppressed: bool,
+    sandbox: bool = False,
 ) -> None:
     decision = can_send_email(
-        draft, founder, counters, now, cfg=cfg, sender_address=sender_address, suppressed=suppressed
-    )
+        draft, founder, counters, now, cfg=cfg, sender_address=sender_address,
+        suppressed=suppressed, sandbox=sandbox,
+    )  # fmt: skip
     if not decision.allowed:
         raise GuardrailError(decision.reasons)
 

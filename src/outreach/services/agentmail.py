@@ -20,7 +20,7 @@ from urllib.parse import quote
 import httpx
 
 from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxScan, SentMessage
-from outreach.errors import AuthError, ConfigError, VendorError
+from outreach.errors import AuthError, ConfigError, GuardrailError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
 log = logging.getLogger(__name__)
@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 API: Final = "https://api.agentmail.to/v0"
 VENDOR: Final = "agentmail"
 IDEMPOTENCY_KEY: Final = re.compile(r"[A-Za-z0-9._~-]{1,256}")
+_RECIPIENT_HEADERS: Final = frozenset(
+    {"to", "cc", "bcc", "reply-to", "from", "sender", "return-path"}
+)
 
 
 def _json(resp: httpx.Response) -> Any:
@@ -46,16 +49,26 @@ class AgentMailMailer:
         *,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        allow_agentmail_domain: bool = False,
+        only_recipient: str | None = None,
     ) -> None:
+        """`allow_agentmail_domain` and `only_recipient` are set by the factory in sandbox
+        mode only: an agentmail.to inbox is accepted, and send() refuses any recipient other
+        than `only_recipient` (second line of defence after SandboxMailer)."""
         if not api_key or not api_key.strip():
             raise ConfigError("AGENTMAIL_API_KEY is missing")
         if not inbox or "@" not in inbox:
             raise ConfigError("AGENTMAIL_INBOX is missing (the sending inbox address)")
         domain = inbox.strip().lower().rsplit("@", 1)[1]
-        if domain == "agentmail.to" or domain.endswith(".agentmail.to"):
+        if (domain == "agentmail.to" or domain.endswith(".agentmail.to")) and not (
+            allow_agentmail_domain
+        ):
             raise ConfigError(
                 "AGENTMAIL_INBOX must be on your warmed custom domain, not agentmail.to"
             )
+        if only_recipient is not None and "@" not in only_recipient:
+            raise ConfigError("only_recipient must be an email address")
+        self._only = only_recipient.strip().lower() if only_recipient is not None else None
         self._inbox = inbox.strip().lower()
         self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
         self._client = client or httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
@@ -77,6 +90,11 @@ class AgentMailMailer:
         labels: list[str],
         idempotency_key: str | None = None,
     ) -> SentMessage:
+        if self._only is not None:
+            if to.strip().lower() != self._only:
+                raise GuardrailError(("sandbox_recipient_blocked",))
+            if any(k.strip().lower() in _RECIPIENT_HEADERS for k in headers):
+                raise GuardrailError(("sandbox_recipient_header_blocked",))
         request_headers = dict(self._headers)
         if idempotency_key is not None:
             if not IDEMPOTENCY_KEY.fullmatch(idempotency_key):

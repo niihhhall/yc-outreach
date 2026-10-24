@@ -29,11 +29,17 @@ sync-replies does not take the `send` lock: suppressions are add-only and are re
 before the claim, and the lock is non-blocking, so sharing it would make sync-replies fail
 (and opt-outs wait) whenever a send run is in progress. Phase 2 serializes via Temporal.
 Phase 2 calls run(founder_ids=[id]) per founder; every check above still applies.
+
+Sandbox (docs/sandbox.md): only when the mailer is a SandboxMailer (built by the factory when
+SANDBOX_EMAIL is set), the agentmail.to sender is allowed, the warmed domain and DNS checks
+are skipped and the footer uses compliance.sandbox_postal_address. Every other check above
+still applies, and the SandboxMailer sends to the sandbox inbox only.
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -54,16 +60,23 @@ from outreach.guardrails import (
     is_agentmail,
     list_unsubscribe_headers,
     local_day,
+    sandbox_guardrails,
     sending_domain,
 )
 from outreach.log import log_context
+from outreach.sandbox.mailer import SandboxIntent, SandboxMailer
 
 log = logging.getLogger(__name__)
 
 
-def check_sending_domain(domain: str, cfg: GuardrailsConfig, dns: DnsResolver | None) -> list[str]:
-    """Reasons the sending domain is not ready (empty list = ready)."""
+def check_sending_domain(
+    domain: str, cfg: GuardrailsConfig, dns: DnsResolver | None, *, sandbox: bool = False
+) -> list[str]:
+    """Reasons the sending domain is not ready (empty list = ready). `sandbox` (a
+    SandboxMailer only) skips the agentmail, warmed and DNS checks."""
     reasons: list[str] = []
+    if sandbox:
+        return reasons
     if is_agentmail(domain):
         reasons.append("agentmail_domain")
     if domain not in cfg.email.warmed_domains:
@@ -124,7 +137,13 @@ class Sender:
         self._setup_warnings = list(warnings)  # e.g. verifier setup notes, shown in each report
         self._store = store
         self._mailer = mailer
-        self._cfg = cfg
+        # sandbox relaxations are unlocked by the SandboxMailer type only, never by a flag
+        # one source of truth: the flag, the relaxed guardrails and the send call all follow it
+        self._sandbox_mailer: SandboxMailer | None = (
+            mailer if isinstance(mailer, SandboxMailer) else None
+        )
+        self._sandbox = self._sandbox_mailer is not None
+        self._cfg = sandbox_guardrails(cfg) if self._sandbox else cfg
         self._sender_name = sender_name.strip()
         self._verifier = verifier
         self._dns = dns
@@ -192,6 +211,9 @@ class Sender:
 
     def _run(self, *, dry_run: bool, founder_ids: Collection[str] | None = None) -> SendReport:
         report = SendReport(warnings=list(self._setup_warnings))
+        run_token = uuid.uuid4().hex[:12]  # sandbox only: one key per run, stable inside it
+        if self._sandbox:
+            report.warnings.append("sandbox: every message goes to the sandbox inbox")
         if dry_run and self._verifier is None:
             report.warnings.append("no_verifier: a real send will block")
         sender = self._mailer.sender_address
@@ -200,7 +222,8 @@ class Sender:
         except ValueError:
             report.domain_problems = ["bad_sender_address"]
         else:
-            report.domain_problems = check_sending_domain(domain, self._cfg, self._dns)
+            report.domain_problems = check_sending_domain(domain, self._cfg, self._dns,
+                                                          sandbox=self._sandbox)  # fmt: skip
         queue, orphans = self._queue(founder_ids)
         for d in orphans:
             report.blocked[d.id or "?"] = ["founder_not_found"]
@@ -231,7 +254,8 @@ class Sender:
                     linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
                 )  # fmt: skip
                 decision = can_send_email(d, founder, counters, now, cfg=self._cfg,
-                                          sender_address=sender, suppressed=suppressed)  # fmt: skip
+                                          sender_address=sender, suppressed=suppressed,
+                                          sandbox=self._sandbox)  # fmt: skip
                 if not decision.allowed:
                     report.blocked[did] = list(decision.reasons)
                     if "send_attempt_unresolved" in decision.reasons:
@@ -285,7 +309,8 @@ class Sender:
                     linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
                 )  # fmt: skip
                 decision = can_send_email(d, founder, counters, now, cfg=self._cfg,
-                                          sender_address=sender, suppressed=suppressed)  # fmt: skip
+                                          sender_address=sender, suppressed=suppressed,
+                                          sandbox=self._sandbox)  # fmt: skip
                 if not decision.allowed or d.id is None or not founder.email:
                     report.blocked[did] = list(decision.reasons)
                     if "send_attempt_unresolved" in decision.reasons:
@@ -305,12 +330,22 @@ class Sender:
                 day.rows.append(d.model_copy(update={"sent_at": now, "sent_from": sender}))
                 if founder.id:
                     founders[founder.id] = founder
+                headers = list_unsubscribe_headers(self._cfg.compliance, sender)
+                key = d.send_key.replace(":", ".")
+                if self._sandbox:  # cleanup restores drafts: a repeated key would replay
+                    key = f"{key}.{run_token}"  # the first message instead of sending
                 try:
-                    msg = self._mailer.send(
-                        to=founder.email, subject=d.subject or "", text=self.text_for(d),
-                        headers=list_unsubscribe_headers(self._cfg.compliance, sender),
-                        labels=["yc-outreach"], idempotency_key=d.send_key.replace(":", "."),
-                    )  # fmt: skip
+                    if self._sandbox_mailer is not None:  # to: replaced by the sandbox
+                        msg = self._sandbox_mailer.send(
+                            to=founder.email, subject=d.subject or "", text=self.text_for(d),
+                            headers=headers, labels=["yc-outreach"], idempotency_key=key,
+                            intended=SandboxIntent(founder.id, founder.name),
+                        )  # fmt: skip
+                    else:
+                        msg = self._mailer.send(
+                            to=founder.email, subject=d.subject or "", text=self.text_for(d),
+                            headers=headers, labels=["yc-outreach"], idempotency_key=key,
+                        )  # fmt: skip
                 except OutreachError as exc:
                     report.error = f"{type(exc).__name__}: {exc}"
                     log.error("send_failed_stopping", extra={"error": type(exc).__name__})

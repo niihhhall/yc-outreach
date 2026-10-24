@@ -33,6 +33,9 @@ from outreach.domain.text import word_count
 from outreach.errors import ConfigError, NotFoundError, OutreachError
 from outreach.guardrails import find_placeholders
 from outreach.log import setup_logging
+from outreach.sandbox.cleanup import CleanupReport, run_cleanup
+from outreach.sandbox.ledger import SandboxLedger
+from outreach.sandbox.policy import banner, sandbox_target
 from outreach.services import factory
 
 app = typer.Typer(
@@ -58,10 +61,13 @@ def _load(config_dir: Path | None) -> tuple[AppConfig, EnvSettings]:
     try:
         env = EnvSettings()
         cfg = load_config(config_dir or env.OUTREACH_CONFIG_DIR)
+        target = sandbox_target(env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
     except ValueError as exc:  # pydantic-settings env validation
         _fail(f"config error: invalid environment: {exc}", 2)
+    if target is not None:
+        print(banner(target), file=sys.stderr)  # stderr: stdout stays parseable
     return cfg, env
 
 
@@ -708,10 +714,10 @@ async def get_temporal_client(env: EnvSettings) -> Any:
 
 
 def _require_temporal_env(env: EnvSettings) -> None:
-    from outreach.workers.client import TEMPORAL_ENV
+    from outreach.workers.client import required_temporal_env
 
     try:
-        env.require(*TEMPORAL_ENV)
+        env.require(*required_temporal_env(env))
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
 
@@ -857,6 +863,80 @@ def suppress(
     except OutreachError as exc:
         _fail(f"suppress failed: {type(exc).__name__}: {exc}", 1)
     print(f"suppressed: {saved.id}")
+
+
+# ---------- sandbox (docs/sandbox.md) ----------
+
+sandbox_app = typer.Typer(
+    no_args_is_help=True,
+    help="Sandbox mode (SANDBOX_EMAIL): every email goes to one test inbox; undo with cleanup.",
+)
+app.add_typer(sandbox_app, name="sandbox")
+
+
+def get_ledger() -> SandboxLedger:
+    """Seam for tests."""
+    return factory.build_ledger()
+
+
+def get_cleanup_store(cfg: AppConfig, env: EnvSettings) -> Store:
+    """Seam for tests. The raw store: cleanup must reach the records, not the recorder."""
+    return factory.build_raw_store(cfg, env)
+
+
+@sandbox_app.command("status")
+def sandbox_status(config_dir: ConfigDirOpt = None) -> None:
+    """Sandbox ON/OFF, the target inbox and what the ledger holds."""
+    _cfg, env = _load(config_dir)
+    target = sandbox_target(env)
+    try:
+        ledger = get_ledger()
+        entries = ledger.entries()
+        counts = ledger.counts()
+    except OutreachError as exc:
+        _fail(f"sandbox status failed: {type(exc).__name__}: {exc}", 1)
+    print(f"sandbox: {'ON' if target else 'OFF'}")
+    print(f"target inbox: {target or '-'}")
+    print(f"ledger: {len(entries)} entries")
+    for table, c in counts.items():
+        unfinished = f", {c['pending']} unfinished" if c["pending"] else ""
+        print(f"  {table}: {c['created']} created, {c['updated']} updated{unfinished}")
+    if entries and target is None:
+        print("warning: ledger not clean, run `outreach sandbox cleanup`")
+
+
+def _print_cleanup(report: CleanupReport) -> None:
+    for a in report.actions:
+        print(f"{a.kind:<9}{a.table} {a.id}" + (f" {a.detail}" if a.detail else ""))
+    for fid, still in sorted(report.founders_after.items()):
+        print(f"founder {fid} still suppressed: {'yes' if still else 'no'}")
+    for did in report.still_approved:
+        print(f"warning: draft {did} is still approved, untick it in Airtable "
+              "before sandbox is turned off")  # fmt: skip
+    prefix = "dry run: would " if report.dry_run else "cleanup: "
+    print(f"{prefix}delete {report.count('delete')}, restore {report.count('restore')}, "
+          f"{report.count('gone')} gone, {report.count('skip')} skipped, "
+          f"{report.count('conflict')} conflicts, {report.count('error')} errors")  # fmt: skip
+
+
+@sandbox_app.command("cleanup")
+def sandbox_cleanup(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show what cleanup would do; change nothing.")
+    ] = False,
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Delete the records the sandbox created and restore the fields it changed."""
+    cfg, env = _load(config_dir)
+    if cfg.settings.providers.store == "memory":
+        _fail("sandbox cleanup: providers.store is memory, nothing persists", 2)
+    try:
+        report = run_cleanup(get_cleanup_store(cfg, env), get_ledger(), dry_run=dry_run)
+    except OutreachError as exc:
+        _fail(f"sandbox cleanup failed: {type(exc).__name__}: {exc}", 1)
+    _print_cleanup(report)
+    if not report.ok:
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

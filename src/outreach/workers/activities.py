@@ -35,6 +35,7 @@ from outreach.domain.models import StageResult
 from outreach.domain.stages import is_done
 from outreach.errors import ConfigError, OutreachError
 from outreach.log import log_context
+from outreach.sandbox.policy import sandbox_target
 from outreach.services import factory
 from outreach.workers.errors import to_application_error
 from outreach.workflows.contract import (
@@ -255,7 +256,8 @@ class PipelineActivities:
     def load_sequence_settings(self) -> SequenceSettings:
         seq, g = self._cfg.settings.sequence, self._cfg.guardrails
         return SequenceSettings(
-            social_enabled=bool(self._env.SOCIAL_ENABLED),
+            # sandbox: never LinkedIn or X
+            social_enabled=bool(self._env.SOCIAL_ENABLED) and sandbox_target(self._env) is None,
             founder_gap_days=seq.founder_gap_days,
             not_now_pause_days=seq.not_now_pause_days,
             stop_classes=tuple(g.stop_contact_on_reply),
