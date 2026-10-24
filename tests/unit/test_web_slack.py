@@ -290,3 +290,22 @@ def test_the_200_is_sent_before_the_alert_is_edited(web: Web) -> None:
     assert statuses == [200]
     assert order == ["response_complete", "edit_started"]
     assert web.signaler.calls == [(f"founder-sequence-{COMPANY}", "approve", None)]
+
+
+def test_an_error_building_the_edit_never_fails_the_approval(
+    web: Web, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The whole edit is best-effort, including building its body. If that raises, the approval
+    that already went through must still answer 200."""
+    from outreach.web import slack as slack_route
+
+    def boom(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        raise ValueError("bad blocks")
+
+    monkeypatch.setattr(slack_route, "approved_blocks", boom)
+    with caplog.at_level(logging.WARNING):
+        resp = post(web, click())
+    assert (resp.status_code, resp.json()) == (200, {"ok": True})
+    assert len(web.signaler.calls) == 1
+    assert web.slack_update.calls == []
+    assert "slack_update_failed" in caplog.text

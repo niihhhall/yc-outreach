@@ -116,12 +116,12 @@ async def _show_outcome(deps: WebDeps, data: dict[str, Any], user_id: str, *,
     text = message.get("text") if isinstance(message, dict) else None
     if not isinstance(text, str) or not text:
         text = "Approval alert"
-    body = {
-        "replace_original": True,
-        "text": text,
-        "blocks": approved_blocks(text, user_id, deps.unix(), approved=approved),
-    }
-    try:
+    try:  # building the body is part of the best-effort edit too
+        body = {
+            "replace_original": True,
+            "text": text,
+            "blocks": approved_blocks(text, user_id, deps.unix(), approved=approved),
+        }
         await deps.slack_update(str(url), body)
     except Exception as exc:  # best-effort; never the URL, never a traceback
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
