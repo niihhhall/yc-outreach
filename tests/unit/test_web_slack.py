@@ -240,3 +240,53 @@ def test_real_updater_posts_json_without_following_redirects(
     )  # fmt: skip
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(slack_update.post_to_response_url(RESPONSE_URL, {}))
+
+
+def test_the_200_is_sent_before_the_alert_is_edited(web: Web) -> None:
+    """Slack gives interactivity 3 seconds. The edit is a best-effort extra call that can be
+    slow, so the reply must be complete first and the edit must run after it."""
+    import asyncio
+
+    from tests.unit.web_helpers import sign_slack as sign
+
+    order: list[str] = []
+    statuses: list[int] = []
+
+    async def slow_edit(url: str, body: dict[str, Any]) -> None:
+        order.append("edit_started")
+        await asyncio.sleep(0)
+
+    web.app.state.deps.slack_update = slow_edit
+    body = click()
+    headers = [
+        (b"x-slack-request-timestamp", str(UNIX).encode()),
+        (b"x-slack-signature", sign(UNIX, body).encode()),
+        (b"content-type", b"application/x-www-form-urlencoded"),
+        (b"content-length", str(len(body)).encode()),
+    ]
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "path": "/webhooks/slack", "raw_path": b"/webhooks/slack", "query_string": b"",
+        "headers": headers, "server": ("test", 80), "client": ("test", 1), "scheme": "http",
+        "root_path": "",
+    }  # fmt: skip
+    sent_request = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(3600)  # the app never asks again; this is only a disconnect stand-in
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            order.append("response_complete")
+
+    asyncio.run(web.app(scope, receive, send))  # type: ignore[arg-type]
+    assert statuses == [200]
+    assert order == ["response_complete", "edit_started"]
+    assert web.signaler.calls == [(f"founder-sequence-{COMPANY}", "approve", None)]

@@ -4,8 +4,9 @@ Verified with the signing secret (v0 HMAC over the raw body, 5 minute window) be
 body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may approve (403 otherwise).
 The click sends the `approve` signal to the company's founder_sequence; drafts.approved in
 Airtable is still required by the Sender, so the button never sends anything on its own.
-After the signal the alert is edited through the click's response_url (button gone, "Approved
-by @user at <time>"), best-effort and only for https://hooks.slack.com/actions/ addresses.
+After the signal the 200 is sent, and only then is the alert edited through the click's
+response_url (button gone, "Approved by @user at <time>") as a background task: best-effort,
+only for https://hooks.slack.com/actions/ addresses, never on the 3 second answer path.
 Slack does not retry interactivity: a failed signal answers 503 and the operator presses
 again (`approve` is idempotent).
 """
@@ -19,6 +20,7 @@ from typing import Any, Final
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
+from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from outreach.adapters.mailer import APPROVE_ACTION_ID
@@ -94,8 +96,11 @@ async def slack_webhook(request: Request) -> JSONResponse:
             log.info("signal_sent", extra={"signal": SIGNAL_APPROVE})
         else:
             log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
-    await _show_outcome(deps, data, str(user_id), approved=approved)
-    return reply(200)
+    response = reply(200)
+    # The edit is a best-effort extra call: it runs after the 200 is sent, so a slow Slack never
+    # pushes the answer past Slack's 3 second window (the operator would see a failed click).
+    response.background = BackgroundTask(_show_outcome, deps, data, str(user_id), approved=approved)
+    return response
 
 
 async def _show_outcome(deps: WebDeps, data: dict[str, Any], user_id: str, *,
