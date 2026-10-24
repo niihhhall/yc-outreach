@@ -26,8 +26,10 @@ Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`, `Blocked
 - One task per PR where possible. If PRs are stacked, say so in the description and name the base PR.
 - Never push to `main`; never merge without the operator's yes.
 
-## Bot reviews (Greptile, Alex)
+## Bot reviews (Greptile, Alex, Macroscope)
 - Every PR gets reviewed by Greptile and Alex. Read both before asking to merge.
+- Macroscope (GitHub app, installed for all repos) is a third, advisory reviewer. Trigger it by commenting @macroscope-app review on the PR. Read its findings like the others and fix real ones with a regression test; its output is not a merge gate (no score is required) until its format is known. Say here what it reports once it has reviewed a PR.
+- Bot triggers: post /alex and @greptileai as their own comments, each alone on the line. A trigger buried inside a longer comment is ignored by Alex.
 - Confidence 3/5 or lower, or any P1 → do not merge. Fix with a regression test per finding, push, then ask for re-review (comment `/alex` and `@greptileai`).
 - Exception (operator approved): a P1 proven to be a false positive (shown by running the tool or a test, explained in a PR comment) does not block the merge, as long as the other bot scores 4/5 or higher, CI is green and no other P1 is open. Note it in the Linear review comment.
 - After a review, comment on the Linear issue: score from each bot, P1/P2 counts, one line per P1, PR link.

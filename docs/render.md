@@ -69,3 +69,35 @@ Service > Deploys page > pick an earlier deploy > Rollback. Render reuses that d
 - Logs: https://render.com/docs/logging
 - Regions: https://render.com/docs/regions
 - uv forwards SIGTERM to the child: https://github.com/astral-sh/uv/issues/12108
+
+## 9. Demo mode on Render (the one-system setup)
+
+Until go-live, both services run in demo mode: every email goes only to the sandbox address
+(docs/sandbox.md section 10). The three switches are set on BOTH services through the Render API
+or dashboard, never in `render.yaml`, and they are set when the service is created so no process
+ever starts without them:
+
+| Name | Value |
+|---|---|
+| `SANDBOX_EMAIL` | the operator's own address |
+| `SANDBOX_ALLOW_CLOUD` | `true` (lets sandbox mode use Temporal Cloud) |
+| `SANDBOX_LEDGER` | `false` (no undo ledger, data stays) |
+
+Checks after every deploy, because "live" only means the process started:
+
+1. Compare the env var NAMES on each service with `render.yaml`. Lines in the Blueprint can carry a
+   trailing comment; a script that reads the names must allow for it, or a variable is silently
+   skipped (this left `WEBHOOK_SECRET` and `FIREWORKS_API_KEY` unset on the first deploy).
+2. The worker log shows `worker_started` on the Cloud namespace and the demo banner.
+3. The web address answers `/healthz` 200, an unsigned webhook 401, the dashboard without a login
+   401 and an oversized body 413.
+4. Slack: Interactivity Request URL is `https://<web service>.onrender.com/webhooks/slack`
+   (Socket Mode off). AgentMail: one webhook for the sending inbox pointing at
+   `https://<web service>.onrender.com/webhooks/agentmail`, its secret in `AGENTMAIL_WEBHOOK_SECRET`.
+
+Approval order for a draft: tick `approved` on the draft in Airtable FIRST, then press Approve
+sends in Slack. The button only wakes the waiting workflow; a workflow that wakes with no approved
+draft finishes with `nothing_to_send` and sends nothing.
+
+Go-live is removing `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD` and `SANDBOX_LEDGER` from both services
+and redeploying.
