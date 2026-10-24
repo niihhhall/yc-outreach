@@ -233,11 +233,10 @@ class AirtableStore:
             return False
         record_url = str(resp.request.url)
         table = resp.request.url.path.rstrip("/").split("/")[-2]
-        if resp.request.method != "GET":
-            # A token that can read but not write gets this same 403 on a DELETE or PATCH. Read
-            # the exact record first: if it answers, the record exists and the write was denied.
-            if self._probe("GET", record_url, None):
-                return False
+        # A token that can read but not write gets this same 403 on a DELETE or PATCH. Read the
+        # exact record first: if it answers, the record exists and the write was denied.
+        if resp.request.method != "GET" and self._probe("GET", record_url, None):
+            return False
         return self._probe("GET", f"{API_URL}{self._base}/{table}", {"maxRecords": "1"})
 
     def _probe(self, method: str, url: str, params: dict[str, str] | None) -> bool:
