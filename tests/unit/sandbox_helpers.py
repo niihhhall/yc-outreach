@@ -2,21 +2,49 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from datetime import datetime
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from outreach.actions.send import Sender
+from outreach.adapters.email import Verification
 from outreach.adapters.mailer import SentMessage
 from outreach.config import EnvSettings, GuardrailsConfig
+from outreach.domain import EmailStatus
 from outreach.errors import OutreachError
 from outreach.sandbox.ledger import SandboxLedger
 from outreach.sandbox.mailer import SandboxMailer
 from outreach.sandbox.recording import RecordingStore
 from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
-from tests.unit.test_send import NOW, FakeLock, FakeVerifier
+
+NOW = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
+
+
+class FakeLock:
+    """RunLock that records the names it was asked to hold."""
+
+    def __init__(self) -> None:
+        self.held: list[str] = []
+
+    @contextmanager
+    def hold(self, name: str) -> Iterator[None]:
+        self.held.append(name)
+        yield
+
+
+class FakeVerifier:
+    def __init__(self, status: EmailStatus = EmailStatus.VALID, skipped: bool = False) -> None:
+        self.status = status
+        self.skipped = skipped
+        self.calls: list[str] = []
+
+    def verify(self, email: str) -> Verification:
+        self.calls.append(email)
+        return Verification(self.status, "fake", skipped=self.skipped)
+
 
 TARGET = "founder@sandbox.example.com"
 AM_INBOX = "tester@agentmail.to"

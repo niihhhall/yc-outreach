@@ -138,7 +138,11 @@ class Sender:
         self._store = store
         self._mailer = mailer
         # sandbox relaxations are unlocked by the SandboxMailer type only, never by a flag
-        self._sandbox = isinstance(mailer, SandboxMailer)
+        # one source of truth: the flag, the relaxed guardrails and the send call all follow it
+        self._sandbox_mailer: SandboxMailer | None = (
+            mailer if isinstance(mailer, SandboxMailer) else None
+        )
+        self._sandbox = self._sandbox_mailer is not None
         self._cfg = sandbox_guardrails(cfg) if self._sandbox else cfg
         self._sender_name = sender_name.strip()
         self._verifier = verifier
@@ -331,8 +335,8 @@ class Sender:
                 if self._sandbox:  # cleanup restores drafts: a repeated key would replay
                     key = f"{key}.{run_token}"  # the first message instead of sending
                 try:
-                    if isinstance(self._mailer, SandboxMailer):  # to: replaced by the sandbox
-                        msg = self._mailer.send(
+                    if self._sandbox_mailer is not None:  # to: replaced by the sandbox
+                        msg = self._sandbox_mailer.send(
                             to=founder.email, subject=d.subject or "", text=self.text_for(d),
                             headers=headers, labels=["yc-outreach"], idempotency_key=key,
                             intended=SandboxIntent(founder.id, founder.name),

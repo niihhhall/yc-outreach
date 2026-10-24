@@ -15,9 +15,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import threading
 import time
-import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -31,6 +31,11 @@ from outreach.adapters.state import StateStore
 from outreach.domain.models import Record
 from outreach.domain.sandbox import LEDGER_KEY, LEDGER_TABLES, UPDATABLE_TABLES
 from outreach.errors import StateError
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 Table = Literal["companies", "founders", "drafts", "events", "suppressions"]
 Op = Literal["create", "update", "pending_create"]
@@ -112,59 +117,63 @@ def changed_fields(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
     return [k for k in new if old.get(k) != new[k]]
 
 
+def _try_lock(fd: int) -> bool:
+    """Take the exclusive OS lock on the file without waiting (True = this fd holds it)."""
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def file_mutex(
     path: Path = LOCK_PATH,
     *,
-    timeout_s: float = 60.0,
-    stale_s: float = 120.0,
+    timeout_s: float = 300.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Locker:
     """Cross-process mutex for one ledger read-modify-write (an update also holds it across
-    the Store write): a lock file created with O_CREAT | O_EXCL that holds the owner's token,
-    and only the owner removes it. A lock older than `stale_s` is broken; waiting longer
-    than `timeout_s` raises StateError."""
+    the Store write, which may retry on Airtable rate limits for ~90 s, so the wait is long).
+
+    The mutex is an operating-system lock on `path` (fcntl.flock, or msvcrt.locking on
+    Windows). The OS drops it the moment its holder exits or crashes, so there is no stale
+    lock to guess about, nothing to break and nothing to delete: the file stays in place and
+    only its lock changes hands. Waiting longer than `timeout_s` raises StateError."""
 
     @contextlib.contextmanager
     def hold() -> Iterator[None]:
         deadline = time.monotonic() + timeout_s
-        token = uuid.uuid4().hex.encode()  # who owns the lock file
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT)
         except OSError as exc:
-            raise StateError(f"could not create {path.parent}: {type(exc).__name__}") from exc
-        while True:
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                try:
-                    age = time.time() - path.stat().st_mtime
-                except FileNotFoundError:
-                    continue  # released meanwhile: try again
-                except OSError as exc:
-                    raise StateError(f"could not read {path}: {type(exc).__name__}") from exc
-                if age > stale_s:
-                    with contextlib.suppress(FileNotFoundError):
-                        path.unlink()
-                    continue
+            raise StateError(f"could not open {path}: {type(exc).__name__}") from exc
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")  # a locked byte must exist on Windows
+            while not _try_lock(fd):
                 if time.monotonic() >= deadline:
                     raise StateError(f"sandbox ledger lock busy: {path}") from None
                 sleep(0.05)
-                continue
-            except OSError as exc:
-                raise StateError(f"could not lock {path}: {type(exc).__name__}") from exc
             try:
-                os.write(fd, token)
+                yield
             finally:
-                os.close(fd)
-            break
-        try:
-            yield
+                with contextlib.suppress(OSError):
+                    _unlock(fd)
         finally:
-            # release only a lock this holder still owns: after a stale break the file
-            # belongs to the writer that took over
-            with contextlib.suppress(OSError):
-                if path.read_bytes() == token:
-                    path.unlink()
+            os.close(fd)
 
     return hold
 
@@ -182,6 +191,9 @@ class SandboxLedger:
         self._lock = threading.RLock()
         self._depth = 0
         self._now = now
+        # the parsed ledger, kept only while the lock is held (nobody else can change the
+        # file then), so a transaction parses it once instead of on every call
+        self._cache: _File | None = None
 
     @contextlib.contextmanager
     def _held(self) -> Iterator[None]:
@@ -195,22 +207,34 @@ class SandboxLedger:
                 yield
             finally:
                 self._depth -= 1
+                if self._depth == 0:
+                    self._cache = None  # the file lock is released: others may write
 
     def transaction(self) -> AbstractContextManager[None]:
         """Hold the ledger lock (this process and the file lock) until the block ends."""
         return self._held()
 
     def _read(self) -> _File:
+        if self._cache is not None:
+            return self._cache
         raw = self._state.get(LEDGER_KEY)
         if raw is None or not raw.strip():
-            return _File()
-        try:
-            return _File.model_validate(json.loads(raw))
-        except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
-            raise StateError(f"sandbox ledger unreadable: {type(exc).__name__}") from None
+            data = _File()
+        else:
+            try:
+                data = _File.model_validate(json.loads(raw))
+            except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
+                raise StateError(f"sandbox ledger unreadable: {type(exc).__name__}") from None
+        self._cache = data
+        return data
 
     def _write(self, data: _File) -> None:
-        self._state.put(LEDGER_KEY, data.model_dump_json(indent=1))
+        try:
+            self._state.put(LEDGER_KEY, data.model_dump_json(indent=1))
+        except BaseException:
+            self._cache = None  # the caller changed `data` but the file did not: re-read
+            raise
+        self._cache = data
 
     def entries(self) -> list[LedgerEntry]:
         with self._held():

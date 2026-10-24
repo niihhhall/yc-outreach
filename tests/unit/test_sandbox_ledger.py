@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -20,8 +19,7 @@ from outreach.sandbox.recording import RecordingStore
 from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
 from outreach.services.statefile import FileStateStore
 from tests.conftest import make_company, make_draft, make_founder
-from tests.unit.sandbox_helpers import recording
-from tests.unit.test_send import NOW
+from tests.unit.sandbox_helpers import NOW, recording
 
 
 def _ops(ledger: SandboxLedger) -> list[tuple[str, str]]:
@@ -236,21 +234,6 @@ def test_ledger_holds_no_free_text(gcfg: Any) -> None:
         assert forbidden not in text
 
 
-def test_file_mutex_times_out_and_breaks_stale_lock(tmp_path: Path) -> None:
-    lock = tmp_path / "x.lock"
-    lock.write_text("", encoding="utf-8")
-    hold = file_mutex(lock, timeout_s=0.1, stale_s=30.0)
-    started = time.monotonic()
-    with pytest.raises(StateError, match="lock busy"), hold():
-        pass
-    assert time.monotonic() - started < 5
-    old = time.time() - 60
-    os.utime(lock, (old, old))
-    with hold():
-        assert lock.exists()
-    assert not lock.exists()  # released
-
-
 # ---------- write-ahead creates (review B2) ----------
 
 
@@ -357,21 +340,6 @@ def test_pending_entry_validation(kw: dict[str, Any]) -> None:
     assert ledger.entries() == []
 
 
-def test_file_mutex_release_keeps_a_lock_taken_over_after_stale_break(tmp_path: Path) -> None:
-    """A holder that ran past stale_s must not delete the lock of the writer that broke it."""
-    lock = tmp_path / "x.lock"
-    hold = file_mutex(lock, timeout_s=1.0, stale_s=30.0)
-    first, second = hold(), hold()
-    first.__enter__()
-    old = time.time() - 60
-    os.utime(lock, (old, old))  # the first holder is now stale
-    second.__enter__()  # breaks it and takes the lock
-    first.__exit__(None, None, None)  # late release of the first holder
-    assert lock.exists()  # the second writer still holds the lock
-    second.__exit__(None, None, None)
-    assert not lock.exists()
-
-
 def test_recording_serializes_ledger_append_and_store_write() -> None:
     """A second update of the same record waits for the first one's store write, so the
     ledger order is the write order (no false conflicts in cleanup)."""
@@ -407,3 +375,92 @@ def test_recording_serializes_ledger_append_and_store_write() -> None:
     first, second = ledger.entries()
     assert first.after == {"title": "CEO"}
     assert second.before == {"title": "CEO"}
+
+
+def test_created_reads_the_ledger_once_per_transaction() -> None:
+    """Review P2: created() inside a transaction does not re-parse the ledger every call."""
+
+    class Counting(InMemoryStateStore):
+        gets = 0
+
+        def get(self, key: str) -> str | None:
+            Counting.gets += 1
+            return super().get(key)
+
+    ledger = SandboxLedger(Counting())
+    ledger.append(op="create", table="companies", id="recAAAAAAAAAAAAAA")
+    Counting.gets = 0
+    with ledger.transaction():
+        for _ in range(5):
+            assert ledger.created("companies", "recAAAAAAAAAAAAAA")
+        ledger.append(op="create", table="founders", id="recBBBBBBBBBBBBBB")
+        assert ledger.created("founders", "recBBBBBBBBBBBBBB")
+    assert Counting.gets <= 2
+    assert ledger.created("founders", "recBBBBBBBBBBBBBB")
+
+
+def test_sandbox_helpers_do_not_import_test_modules() -> None:
+    """Review P2: shared helpers must not reach into another test module's fixtures."""
+    src = (Path(__file__).parent / "sandbox_helpers.py").read_text(encoding="utf-8")
+    assert "tests.unit.test_" not in src
+
+
+# ---------- the cross-process lock (review: stale-lock races) ----------
+
+
+def test_file_mutex_is_exclusive_and_releases_on_exit(tmp_path: Path) -> None:
+    lock = tmp_path / "x.lock"
+    hold = file_mutex(lock, timeout_s=0.2)
+    with hold():
+        started = time.monotonic()
+        with pytest.raises(StateError, match="lock busy"), hold():
+            pass
+        assert time.monotonic() - started < 5
+    with hold():  # free again after the first holder left
+        pass
+    assert lock.exists()  # the file stays; only its OS lock changes hands
+
+
+def test_file_mutex_has_no_stale_lock_logic_and_waits_out_airtable_retries() -> None:
+    """Review P1s: nothing is broken or deleted by timeout, and a writer that waits behind an
+    Airtable write retrying on rate limits (~90 s) does not give up."""
+    import inspect
+
+    params = inspect.signature(file_mutex).parameters
+    assert "stale_s" not in params
+    assert params["timeout_s"].default >= 180.0
+
+
+def test_file_mutex_is_released_when_the_holder_process_dies(tmp_path: Path) -> None:
+    """A crashed or killed run never leaves a lock behind that blocks later runs."""
+    import subprocess
+    import sys
+
+    lock = tmp_path / "x.lock"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from outreach.sandbox.ledger import file_mutex\n"
+            "with file_mutex(Path(sys.argv[1]))():\n"
+            "    print('locked', flush=True)\n"
+            "    time.sleep(120)\n",
+            str(lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "locked"
+        with pytest.raises(StateError, match="lock busy"), file_mutex(lock, timeout_s=0.2)():
+            pass  # the live holder blocks us
+    finally:
+        child.kill()
+        child.wait(timeout=30)
+        if child.stdout:
+            child.stdout.close()
+    with file_mutex(lock, timeout_s=10.0)():  # the dead holder's lock is gone
+        pass
