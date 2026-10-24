@@ -96,6 +96,7 @@ o_placeholder failed on LinkedIn notes with no placeholder in them, and claims_s
 | 17 | PR review (Alex P1): the claim check ran on raw text, so an operator gift link like /free-guide tripped unsupported_claim | Fixed: URLs are removed before the claim check; prose next to a link is still checked |
 | 18 | PR review (Alex P2): a failed disambiguation read in the Airtable 403 handling replaced the real result with a retryable VendorError | Fixed: a failed probe falls back to the 403's own meaning; tests for both reads |
 | 19 | PR review (Alex P2): building the Slack edit body sat outside the try, so an error there could 500 after a successful approval | Fixed: the body is built inside the guarded block; test |
+| 20 | PR review (Greptile P1, round 3): if the exact-record read after a denied DELETE failed transiently, the code went on to the table read and called a possibly live record gone | Fixed: the record read is three-valued; only 403 or 404 means not there, anything else stays an AuthError. Test |
 | 6 | Plyxl drafts keep `{{gift_url}}` and `{{proof}}` because no gift or proof exists | Open: MARKEYE-33 (offer, proof, sender, address) |
 
 ## Log
