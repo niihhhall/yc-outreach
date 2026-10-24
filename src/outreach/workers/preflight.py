@@ -5,18 +5,22 @@ degrade without them and the notifier falls back to stdout."""
 from __future__ import annotations
 
 from outreach.config import AppConfig, EnvSettings
-from outreach.workers.client import TEMPORAL_ENV
+from outreach.workers.client import required_temporal_env
 from outreach.workflows.contract import PIPELINE_QUEUE, SOCIAL_QUEUE
 
 
-def required_worker_env(queue: str, cfg: AppConfig) -> tuple[str, ...]:
-    """Env names the worker on `queue` needs, derived from `providers` (same as the factory)."""
+def required_worker_env(
+    queue: str, cfg: AppConfig, env: EnvSettings | None = None
+) -> tuple[str, ...]:
+    """Env names the worker on `queue` needs, derived from `providers` (same as the factory).
+    A local Temporal dev server address needs no namespace or API key."""
+    temporal = required_temporal_env(env)
     if queue == SOCIAL_QUEUE:
-        return TEMPORAL_ENV
+        return temporal
     if queue != PIPELINE_QUEUE:
         raise ValueError(f"unknown queue {queue!r}: use one of {PIPELINE_QUEUE}, {SOCIAL_QUEUE}")
     providers = cfg.settings.providers
-    names = list(TEMPORAL_ENV)
+    names = list(temporal)
     if providers.store == "airtable":
         names += ["AIRTABLE_TOKEN", "AIRTABLE_BASE_ID"]
     names.append("CF_AIG_TOKEN" if providers.llm == "ai_gateway" else "FIREWORKS_API_KEY")
@@ -27,4 +31,4 @@ def required_worker_env(queue: str, cfg: AppConfig) -> tuple[str, ...]:
 
 def check_worker_env(queue: str, cfg: AppConfig, env: EnvSettings) -> None:
     """ConfigError naming every missing variable, TEMPORAL_* first (never values)."""
-    env.require(*required_worker_env(queue, cfg))
+    env.require(*required_worker_env(queue, cfg, env))

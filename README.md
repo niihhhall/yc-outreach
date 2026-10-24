@@ -113,6 +113,15 @@ uv run outreach send --approved
 | `outreach worker --queue pipeline` · `schedule apply` | Phase 2 Temporal worker and daily schedule. |
 | `outreach web [--port N]` | Phase 2 webhooks and read-only dashboard ([docs](docs/web.md)). |
 | `outreach check-config` | Validate configuration and list warnings. |
+| `outreach sandbox status` | Sandbox ON/OFF, the target inbox and the ledger counts ([docs](docs/sandbox.md)). |
+| `outreach sandbox cleanup [--dry-run]` | Delete what the sandbox created, restore what it changed. |
+
+### Sandbox mode
+
+Set `SANDBOX_EMAIL` (local `.env` only) to run the full flow, CLI, Temporal worker and web
+service, without emailing a real person: every email goes to that one inbox with a
+`[SANDBOX]` subject, every Airtable write is ledgered, and `outreach sandbox cleanup` undoes it.
+All other guardrails still apply. Runbook: [docs/sandbox.md](docs/sandbox.md).
 
 ## Guardrails
 
@@ -187,6 +196,7 @@ read-only dashboard) is the second Blueprint service: see [docs/web.md](docs/web
 | Done | Render worker deployment |
 | Done | Webhooks and dashboard |
 | Done | Jev gate and reply triage, opt-in via `providers.gate` / `providers.replies` (default `rules`, see docs/jev.md) |
+| Done | Sandbox mode for end-to-end tests without real sends (docs/sandbox.md) |
 | Planned | Careers-page monitors, opt-in social plugin, ramp to 20 founders a day |
 
 ## Development

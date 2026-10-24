@@ -13,13 +13,13 @@ from pydantic import SecretStr
 
 from outreach.config import EnvSettings
 from outreach.errors import ConfigError
-from outreach.workers.client import TEMPORAL_ENV
+from outreach.workers.client import TEMPORAL_ENV, required_temporal_env
 
-WEB_ENV: Final = (
+WEB_SECRETS: Final = (
     "AGENTMAIL_WEBHOOK_SECRET", "SLACK_SIGNING_SECRET", "SLACK_APPROVER_IDS", "WEBHOOK_SECRET",
     "DASHBOARD_USER", "DASHBOARD_PASSWORD", "AGENTMAIL_API_KEY", "AGENTMAIL_INBOX",
-    *TEMPORAL_ENV,
 )  # fmt: skip
+WEB_ENV: Final = (*WEB_SECRETS, *TEMPORAL_ENV)  # a local Temporal address needs fewer
 # Request body limits in bytes (AgentMail payloads carry the HTML of a mail).
 BODY_LIMITS: Final = {"agentmail": 262_144, "slack": 65_536, "contextdev": 65_536}
 SIGNATURE_TOLERANCE: Final = 300  # seconds, both directions (Svix, Slack and Context.dev)
@@ -64,7 +64,7 @@ class WebSettings:
 
     @classmethod
     def from_env(cls, env: EnvSettings) -> WebSettings:
-        env.require(*WEB_ENV)
+        env.require(*WEB_SECRETS, *required_temporal_env(env))
         bad: list[str] = []
         raw_svix = env.value("AGENTMAIL_WEBHOOK_SECRET") or ""
         try:

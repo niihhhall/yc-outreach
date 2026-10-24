@@ -25,6 +25,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from outreach.domain.enums import ModelRole
+from outreach.domain.sandbox import DEFAULT_SANDBOX_POSTAL, parse_sandbox_email
 from outreach.errors import ConfigError
 
 log = logging.getLogger(__name__)
@@ -225,6 +226,18 @@ class ComplianceConfig(_Strict):
     unsubscribe_text: NonEmpty
     postal_address: NonEmpty
     list_unsubscribe: bool = True
+    # footer line used instead of postal_address in sandbox mode only (SANDBOX_EMAIL set)
+    sandbox_postal_address: NonEmpty = DEFAULT_SANDBOX_POSTAL
+
+    @field_validator("sandbox_postal_address")
+    @classmethod
+    def _sandbox_postal(cls, value: str) -> str:
+        text = value.strip()
+        if not text or "{{" in text:
+            raise ValueError("sandbox_postal_address must be plain text, no {{placeholders}}")
+        if "\u2014" in text or "\u2013" in text:
+            raise ValueError("no em dash or en dash")
+        return text
 
 
 class DataConfig(_Strict):
@@ -307,7 +320,13 @@ class EnvSettings(BaseSettings):
     DASHBOARD_USER: SecretStr | None = None
     DASHBOARD_PASSWORD: SecretStr | None = None
     SOCIAL_ENABLED: bool = False
+    SANDBOX_EMAIL: str | None = None  # set = sandbox mode (docs/sandbox.md); local only
     OUTREACH_CONFIG_DIR: Path = Path("config")
+
+    @field_validator("SANDBOX_EMAIL")
+    @classmethod
+    def _sandbox_email(cls, value: str | None) -> str | None:
+        return parse_sandbox_email(value)  # ValueError: refuse to start
 
     def value(self, name: str) -> str | None:
         """Plain value of a field, or None when unset or blank."""

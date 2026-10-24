@@ -475,6 +475,27 @@ class AirtableStore:
         )  # fmt: skip
         return from_record(Company, body)
 
+    # ---------- deletes (sandbox cleanup only) ----------
+    def _delete(self, model: type[Record], id: str) -> None:
+        """DELETE one record (https://airtable.com/developers/web/api/delete-record).
+        A bad id raises ValueError before any request; 404 is NotFoundError."""
+        self._request("DELETE", TABLES[model], record_id=check_record_id(id))
+
+    def delete_company(self, id: str) -> None:
+        self._delete(Company, id)
+
+    def delete_founder(self, id: str) -> None:
+        self._delete(Founder, id)
+
+    def delete_draft(self, id: str) -> None:
+        self._delete(Draft, id)
+
+    def delete_event(self, id: str) -> None:
+        self._delete(Event, id)
+
+    def delete_suppression(self, id: str) -> None:
+        self._delete(Suppression, id)
+
     # ---------- stages ----------
     def get_stage(self, kind: RecordKind, record_id: str) -> Stage | None:
         if kind is RecordKind.COMPANY:
