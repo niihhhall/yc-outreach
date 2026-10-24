@@ -447,8 +447,38 @@ def test_other_403_types_are_not_probed() -> None:
 
 
 def test_delete_of_a_deleted_record_is_not_found() -> None:
-    """The sandbox cleanup relies on this: an already deleted row is 'gone', not an error."""
-    rec = Recorder(httpx.Response(403, json=GONE), ok({"records": []}))
+    """The sandbox cleanup relies on this: an already deleted row is 'gone', not an error.
+    A write is followed by a read of that exact record, then a read of the table."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE
+        httpx.Response(403, json=GONE),  # GET the record: also gone
+        ok({"records": []}),  # GET the table: the token works
+    )
     with pytest.raises(NotFoundError):
         store_with(rec).delete_founder("recFOUNDER0000001")
-    assert rec.requests[0].method == "DELETE"
+    assert [r.method for r in rec.requests] == ["DELETE", "GET", "GET"]
+    assert rec.requests[1].url.path.endswith("/recFOUNDER0000001")
+    assert rec.requests[2].url.path.endswith("/founders")
+
+
+def test_delete_denied_on_an_existing_record_is_an_auth_error() -> None:
+    """A token that can read but not delete gets the same 403 on DELETE. The record is still
+    there, so cleanup must not call it gone and drop its ledger entry."""
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # DELETE denied
+        ok(founder_rec(name="Ada Example", company_id="recCOMPANY0000001")),  # the record exists
+    )
+    with pytest.raises(AuthError):
+        store_with(rec).delete_founder("recFOUNDER0000001")
+    assert [r.method for r in rec.requests] == ["DELETE", "GET"]  # no table read needed
+
+
+def test_update_denied_on_an_existing_record_is_an_auth_error() -> None:
+    rec = Recorder(
+        httpx.Response(403, json=GONE),  # PATCH denied
+        ok(founder_rec(name="Ada Example", company_id="recCOMPANY0000001")),
+    )
+    founder = make_founder(id="recFOUNDER0000001", company_id="recCOMPANY0000001")
+    with pytest.raises(AuthError):
+        store_with(rec).update_founder(founder)
+    assert rec.requests[0].method == "PATCH"

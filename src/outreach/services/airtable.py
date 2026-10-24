@@ -219,8 +219,10 @@ class AirtableStore:
     def _deleted_record_403(self, resp: httpx.Response) -> bool:
         """Airtable answers a deleted (or never existing) record id with HTTP 403
         INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, not 404, the same code a token without access
-        gets. One cheap read of the table tells them apart: if it works, the token is fine and
-        the record is gone. Only that one error type is probed; the answer is never logged."""
+        gets. For a read, one cheap read of the table tells them apart: if it works, the token
+        is fine and the record is gone. For a write (DELETE, PATCH) the exact record is read
+        first: if it answers, the record exists and the write was denied (AuthError, never
+        gone). Only that one error type is probed; the answers are never logged."""
         if resp.status_code != 403:
             return False
         try:
@@ -229,13 +231,19 @@ class AirtableStore:
             return False
         if not isinstance(err, dict) or err.get("type") != "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND":
             return False
+        record_url = str(resp.request.url)
         table = resp.request.url.path.rstrip("/").split("/")[-2]
-        probe = self._client.build_request(
-            "GET", f"{API_URL}{self._base}/{table}", params={"maxRecords": "1"},
-            headers=self._headers,
-        )  # fmt: skip
+        if resp.request.method != "GET":
+            # A token that can read but not write gets this same 403 on a DELETE or PATCH. Read
+            # the exact record first: if it answers, the record exists and the write was denied.
+            if self._probe("GET", record_url, None):
+                return False
+        return self._probe("GET", f"{API_URL}{self._base}/{table}", {"maxRecords": "1"})
+
+    def _probe(self, method: str, url: str, params: dict[str, str] | None) -> bool:
+        request = self._client.build_request(method, url, params=params, headers=self._headers)
         answer = send_with_retry(
-            self._client, probe, vendor=VENDOR, policy=self._policy, idempotent=True,
+            self._client, request, vendor=VENDOR, policy=self._policy, idempotent=True,
             limiter=self._limiter, sleep=self._sleep,
         )  # fmt: skip
         return 200 <= answer.status_code < 300
