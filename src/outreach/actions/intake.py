@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
@@ -278,11 +278,19 @@ class ManualIntake:
         title = " ".join(role.split()) or None
         report = ManualReport()
         with log_context(stage=Stage.INTAKE.value):
-            founder = Founder(  # validates and normalizes the email (ValueError)
-                company_id="pending", name=person, title=title, email=email,
-                email_source=EmailSource.PUBLISHED, email_status=EmailStatus.UNKNOWN,
-                confidence=Confidence.CONFIRMED, stage=Stage.VERIFY,
-            )  # fmt: skip
+            try:
+                founder = Founder(  # validates and normalizes the email
+                    company_id="pending", name=person, title=title, email=email,
+                    email_source=EmailSource.PUBLISHED, email_status=EmailStatus.UNKNOWN,
+                    confidence=Confidence.CONFIRMED, stage=Stage.VERIFY,
+                )  # fmt: skip
+            except ValidationError as exc:
+                # pydantic's own text repeats the rejected input (the address): field and rule
+                # only, and no chained error either
+                problems = "; ".join(
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                )
+                raise ValueError(problems) from None
             if self._store.is_suppressed(email=founder.email, founder_id=None):
                 report.suppressed = True
                 return report

@@ -200,3 +200,31 @@ def test_cli_intake_manual_rejects_bad_input(monkeypatch: pytest.MonkeyPatch) ->
     ])  # fmt: skip
     assert result.exit_code == 2
     assert store.list_companies() == []
+
+
+# ---- review fixes (PR 17) ----
+
+BAD_EMAIL = "typo.person@@host.example"
+
+
+def test_a_rejected_email_is_never_echoed_by_add() -> None:
+    store = InMemoryStore()
+    with pytest.raises(ValueError, match="email") as info:
+        add(manual(store), email=BAD_EMAIL)
+    assert "typo.person" not in str(info.value)
+    assert "host.example" not in str(info.value)
+    assert info.value.__cause__ is None  # the pydantic error that holds the input is not chained
+    assert store.list_companies() == []
+
+
+def test_cli_does_not_print_a_rejected_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryStore()
+    monkeypatch.setattr(cli, "get_store", lambda cfg, env: store)
+    result = runner.invoke(cli.app, [
+        "intake-manual", "--company", "Operator Co", "--website", WEBSITE,
+        "--name", "Ada Operator", "--role", "Founder/CEO", "--email", BAD_EMAIL, *CFG,
+    ])  # fmt: skip
+    assert result.exit_code == 2
+    assert "typo.person" not in result.output
+    assert "host.example" not in result.output
+    assert "email" in result.output
