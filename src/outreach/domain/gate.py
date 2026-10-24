@@ -224,7 +224,8 @@ def check_draft(
         reasons.append("dash")
     if invented_numbers(full, facts, copy_text + " " + allowed_numbers_text):
         reasons.append("invented_number")
-    if unsupported_claims(full, facts, copy_text):
+    # Words inside a link (the operator's gift URL: /free-guide, /best-practices) are not claims.
+    if unsupported_claims(_URL.sub(" ", full), facts, copy_text):
         reasons.append("unsupported_claim")
     low = full.lower()
     if any(b in low for b in BANNED):

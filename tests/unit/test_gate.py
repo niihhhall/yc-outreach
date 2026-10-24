@@ -277,3 +277,16 @@ def test_gate_patterns_cover_every_claim_the_writer_prompt_forbids() -> None:
     assert "rare, usual, first, best or fastest" in SYSTEM
     for word in ("rare", "rarely", "usual", "usually", "first", "best", "fastest"):
         assert unsupported_claims(f"It is {word} here.", [], ""), word
+
+
+def test_words_inside_a_link_are_not_claims() -> None:
+    """The operator's gift link can contain a claim word (free-guide, best-practices). Only the
+    prose is checked, as the call to action check already does for its question mark."""
+    gift = "https://example.org/free-guide/best-practices?first=1"
+    body = GOOD.replace("https://example.org/gift", gift)
+    assert gift in body
+    assert "unsupported_claim" not in check(body)
+    # the same words as prose still fail
+    assert "unsupported_claim" in check(GOOD.replace("Slack.", "Slack. The best way."))
+    # and a claim next to a link is still found
+    assert "unsupported_claim" in check(body.replace("A short piece", "A free short piece"))
