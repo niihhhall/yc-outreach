@@ -76,6 +76,9 @@ NO_BOT_NOTE: Final = "SLACK_BOT_TOKEN is not set on the web service, so the form
 FORM_FAILED_NOTE: Final = "The reject form could not be opened. Press Reject again."
 WORKING_NOTE: Final = "Working on it..."
 SAVE_APPROVE_NOTE: Final = "Could not save, press Approve again"
+SIGNAL_APPROVE_NOTE: Final = (
+    "Approval saved, but the sequence could not be notified. Press Approve again"
+)
 SAVE_REJECT_NOTE: Final = "Could not save, open the form again"
 LOAD_FAILED_NOTE: Final = "Could not read that draft, try again."
 # The draft is in a final state; its message already shows it, so a refused click must not
@@ -293,7 +296,7 @@ async def _approve_locked(
                                                 timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
         except SignalError as exc:
             log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
-            return "signal_failed", SAVE_APPROVE_NOTE, None
+            return "signal_failed", SIGNAL_APPROVE_NOTE, None
         if result is SignalResult.NO_WORKFLOW:
             log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
         else:  # only a delivered signal is cached; a later click retries otherwise

@@ -186,6 +186,7 @@ def test_failed_write_restores_the_original_message_and_does_not_signal(web: Web
     assert restored["replace_original"] is True
     blocks = restored["blocks"]
     assert "Could not save, press Approve again" in json.dumps(blocks[0])
+    assert "sequence could not be notified" not in json.dumps(blocks[0])
     assert blocks[1:] == ORIGINAL_BLOCKS  # the buttons are back, untouched
 
 
@@ -194,7 +195,10 @@ def test_failed_signal_restores_the_original_message(web: Web) -> None:
     web.signaler.error = SignalError("temporal down")
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
     restored = web.slack_update.calls[-1][1]
-    assert "press Approve again" in json.dumps(restored["blocks"][0])
+    note = json.dumps(restored["blocks"][0])
+    assert "Approval saved, but the sequence could not be notified" in note
+    assert "Could not save" not in note  # the draft WAS written
+    assert seed.draft.approved is True
     assert restored["blocks"][1:] == ORIGINAL_BLOCKS
 
 
