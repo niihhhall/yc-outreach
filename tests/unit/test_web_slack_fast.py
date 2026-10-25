@@ -789,3 +789,28 @@ async def test_reject_cancel_keeps_the_draft_lock_until_the_cleanup_is_done(web:
         await drain
     assert held_during_cleanup
     assert seed.draft.review_status is ReviewStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_the_test_drain_also_runs_when_the_request_raises() -> None:
+    """The test-only ASGI wrapper must drain background tasks on the error path too."""
+    from outreach.web.deps import TaskRegistry
+    from tests.unit.web_helpers import _Draining
+
+    finished: list[str] = []
+
+    async def work() -> None:
+        await asyncio.sleep(0.05)
+        finished.append("done")
+
+    class App:
+        def __init__(self) -> None:
+            self.state = type("S", (), {"deps": type("D", (), {"tasks": TaskRegistry()})()})()
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            self.state.deps.tasks.spawn(work())
+            raise RuntimeError("handler broke")
+
+    with pytest.raises(RuntimeError):
+        await _Draining(App())({"type": "http"}, None, None)
+    assert finished == ["done"]

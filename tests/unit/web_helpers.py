@@ -167,9 +167,11 @@ class _Draining:
         self._app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        await self._app(scope, receive, send)
-        if scope["type"] == "http":
-            await self._app.state.deps.tasks.drain()
+        try:
+            await self._app(scope, receive, send)
+        finally:  # also on the error path: a raising request may have spawned tasks
+            if scope["type"] == "http":
+                await self._app.state.deps.tasks.drain()
 
 
 class Web:
