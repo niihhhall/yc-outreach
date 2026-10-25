@@ -736,6 +736,7 @@ def test_fresh_refuses_when_round_changed(web: Web) -> None:
     assert seed.draft.approved is False
     assert web.signaler.calls == []
 
+
 def test_round_limit_note_names_the_domain_limit() -> None:
     """Review (Alex P2): the round-limit note is built from MAX_CHANGE_ROUNDS, not a literal."""
     from outreach.domain.review import MAX_CHANGE_ROUNDS
