@@ -930,3 +930,22 @@ async def test_review_timeout_resets_the_lock_waits_for_the_next_founder(
     assert result.status == "completed"
     assert result.blocked == {"f1": ["review_timeout"]}
     assert fakes.sends() == ["f1", *["f2"] * (LOCK_RETRY_MAX + 1), "f3"]
+
+
+async def test_wake_up_during_review_state_read_is_not_lost(wf_env: WorkflowEnvironment) -> None:
+    """Review (Macroscope): an approval signal that lands while review_state runs (the read
+    returns the older `waiting`) must re-read at once, not sleep until the 6 hour poll."""
+    fakes = Fakes()
+    fakes.review_hold_once = hold = asyncio.Event()
+    fakes.review_script = {"f1": [WAIT, READY]}
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await eventually(lambda: fakes.review_calls() == 1)
+        await handle.signal(FounderSequence.review, "d-f1")  # while the read is in flight
+        await asyncio.sleep(0.2)
+        released = await wf_env.get_current_time()
+        hold.set()
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert datetime.fromisoformat(result.sent["f1"]) - released < timedelta(hours=1)

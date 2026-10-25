@@ -263,6 +263,7 @@ class FounderSequence:
         """ready | closed | review_timeout | stopped. Re-reads the store on every wake-up."""
         deadline = workflow.now() + REVIEW_WAIT_MAX
         while not self._stopped:
+            seen = self._review_seq  # before the read: a wake-up during it re-reads at once
             try:
                 rs: ReviewState = await self._act(
                     ACT_REVIEW_STATE, ReviewStateInput(self._state.company_id, founder_id),
@@ -286,7 +287,7 @@ class FounderSequence:
             self._state.status = "awaiting_approval"
             self._state.waiting_for = founder_id
             with contextlib.suppress(TimeoutError):
-                await workflow.wait_condition(self._woken(self._review_seq),
+                await workflow.wait_condition(self._woken(seen),
                                               timeout=min(REVIEW_POLL, remaining))  # fmt: skip
         self._state.waiting_for = None
         return "stopped"
