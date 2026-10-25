@@ -117,6 +117,7 @@ class Fakes:
         self.stage_hold: dict[str, asyncio.Event] = {}  # pipeline stage waits for it
         self.revise_failed_raises = False
         self.alert_fail_kinds: set[str] = set()
+        self.review_hold_once: asyncio.Event | None = None  # the first review_state waits
 
     def names(self) -> list[str]:
         return [n for n, _ in self.calls]
@@ -176,6 +177,9 @@ class Fakes:
         @activity.defn(name=ACT_REVIEW_STATE)
         async def review_state(inp: ReviewStateInput) -> ReviewState:
             self.calls.append((ACT_REVIEW_STATE, inp))
+            if self.review_hold_once is not None:
+                hold, self.review_hold_once = self.review_hold_once, None
+                await hold.wait()
             script = self.review_script.get(inp.founder_id)
             if script:
                 rs = script.pop(0) if len(script) > 1 else script[0]
@@ -860,4 +864,52 @@ async def test_review_timeout_blocks_founder_and_moves_on(wf_env: WorkflowEnviro
         result = await handle.result()
     assert result.blocked == {"f1": ["review_timeout"]}
     assert fakes.sends() == ["f2", "f3"]
-    assert datetime.fromisoformat(result.sent["f2"]) - waited >= timedelta(days=14)
+    # `waited` is read a moment after the wait began: allow a minute of clock slack
+    assert datetime.fromisoformat(result.sent["f2"]) - waited >= timedelta(days=14, minutes=-1)
+
+
+def _f1_reviews_before_sends(fakes: Fakes) -> list[list[str]]:
+    """f1's review_state rules between f1's sends (one list per send_email call)."""
+    out: list[list[str]] = []
+    current: list[str] = []
+    returns = iter(fakes.review_returns)
+    for name, arg in fakes.calls:
+        if name == ACT_REVIEW_STATE:
+            founder, rule = next(returns)
+            if founder == "f1":
+                current.append(rule)
+        elif name == ACT_SEND_EMAIL and arg.founder_id == "f1":
+            out.append(current)
+            current = []
+    return out
+
+
+async def test_pause_after_passing_recheck_rechecks_before_send(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    fakes = Fakes()
+    fakes.review_hold_once = hold = asyncio.Event()
+    fakes.review_script = {"f1": [READY, ReviewState("waiting", "recheck_failed"), READY]}
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await eventually(lambda: fakes.review_calls() == 1)
+        await handle.signal(FounderSequence.reply, "not_now")  # while review_state runs
+        await asyncio.sleep(0.2)
+        hold.set()
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert _f1_reviews_before_sends(fakes) == [["approved", "recheck_failed", "approved"]]
+    assert result.status == "completed"
+
+
+async def test_lock_retry_rechecks_before_send(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes(lock_held=1)
+    fakes.review_script = {"f1": [READY, ReviewState("waiting", "recheck_failed"), READY]}
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        result = await handle.result()
+    assert fakes.sends() == ["f1", *FOUNDERS]
+    assert _f1_reviews_before_sends(fakes) == [["approved"], ["recheck_failed", "approved"]]
+    assert result.status == "completed"

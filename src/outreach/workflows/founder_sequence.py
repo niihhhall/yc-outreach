@@ -82,6 +82,7 @@ from outreach.workflows.contract import (
 # revise_draft results that need no alert: the request is handled or no longer matters.
 SILENT_SKIPS = frozenset({"skipped:not_requested", "skipped:sent", "skipped:suppressed",
                           "skipped:round_limit", "skipped:wrong_company"})  # fmt: skip
+RECHECK = "recheck"  # _send: the lock wait is over, re-read the review state first
 REVISE_DONE = frozenset({"revised", "human_queue"})
 POST_FAILED_HINT = (
     ": the revised draft is saved, review it in Airtable or wait for the next Slack wake"
@@ -380,40 +381,45 @@ class FounderSequence:
             if stage == ACT_PLAN:
                 self._state.founder_ids = list(out.founder_ids)
 
-    async def _send(self, founder_id: str) -> SendOutcome | None:
-        """send_email; when another send run holds the lock, wait and try again (bounded).
-        Replies during the wait count: a stop returns None (no retry), a pause holds the
-        retry until it ends."""
+    async def _send(self, founder_id: str, lock_waits: int) -> SendOutcome | str | None:
+        """One send_email. When another send run holds the lock (at most LOCK_RETRY_MAX
+        times per founder), wait, hold through a pause, then return RECHECK: the caller
+        re-reads the review state before it tries again. A stop during the wait gives None."""
         arg = SendInput(self._state.company_id, founder_id)
-        attempt = 0
+        try:
+            out: SendOutcome = await self._act(ACT_SEND_EMAIL, arg, result_type=SendOutcome)
+            return out
+        except ActivityError as err:
+            if _cause_type(err) == ERR_LOCK_HELD and lock_waits < LOCK_RETRY_MAX:
+                self._log("send_lock_held_waiting", founder_id, attempt=lock_waits + 1)
+                await self._wait_stopped(LOCK_RETRY_DELAY)
+                await self._hold_while_paused()
+                return None if self._stopped else RECHECK
+            await self._fail(ACT_SEND_EMAIL, err, ALERT_SEND_STOPPED)
+
+    async def _review_then_hold(self, founder_id: str) -> str:
+        """The review state, re-read after every wait: a pause that began after the re-check
+        passed (a not_now reply) means the store is read again before anything is sent."""
         while True:
-            try:
-                out: SendOutcome = await self._act(ACT_SEND_EMAIL, arg, result_type=SendOutcome)
-                return out
-            except ActivityError as err:
-                if _cause_type(err) == ERR_LOCK_HELD and attempt < LOCK_RETRY_MAX:
-                    attempt += 1
-                    self._log("send_lock_held_waiting", founder_id, attempt=attempt)
-                    await self._wait_stopped(LOCK_RETRY_DELAY)
-                    await self._hold_while_paused()
-                    if self._stopped:
-                        return None
-                    self._state.status = "sending"
-                    continue
-                await self._fail(ACT_SEND_EMAIL, err, ALERT_SEND_STOPPED)
+            review = await self._await_review(founder_id)
+            waited = self._paused_until is not None
+            await self._hold_while_paused()
+            if self._stopped:
+                return "stopped"
+            if not waited or review == "review_timeout":
+                return review
 
     async def _send_all(self) -> None:
         settings = self._cfg
         founders = self._state.founder_ids
-        deferrals = 0
+        deferrals = lock_waits = 0
         while self._state.next_index < len(founders):
             await self._hold_while_paused()
             if self._stopped:
                 return
             founder_id = founders[self._state.next_index]
-            review = await self._await_review(founder_id)
-            await self._hold_while_paused()  # a not_now that arrived during the review wait
-            if self._stopped:
+            review = await self._review_then_hold(founder_id)
+            if review == "stopped":
                 return
             if review == "review_timeout":  # nobody reviewed it: the next founder goes
                 self._state.blocked[founder_id] = ["review_timeout"]
@@ -423,9 +429,12 @@ class FounderSequence:
             self._state.approved = True
             self._state.status = "sending"
             self._state.stage = "send"
-            out = await self._send(founder_id)
+            out = await self._send(founder_id, lock_waits)
             if out is None:  # stopped by a reply while waiting for the send lock
                 return
+            if isinstance(out, str):  # lock wait over: re-check the review, then send
+                lock_waits += 1
+                continue
             acted = bool(out.sent)
             if out.sent:
                 self._state.sent[founder_id] = workflow.now().isoformat()
@@ -450,6 +459,6 @@ class FounderSequence:
                     await self._fail(ACT_SOCIAL_STEP, err, ALERT_STAGE_FAILED)
                 acted = True
             self._state.next_index += 1
-            deferrals = 0
+            deferrals = lock_waits = 0
             if acted and self._state.next_index < len(founders):
                 await self._gap()
