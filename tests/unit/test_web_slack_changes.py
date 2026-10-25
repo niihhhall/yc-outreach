@@ -227,7 +227,7 @@ def test_changes_lock_failure_logs_lock_failed(
 # ---------- approver, signature, company ----------
 
 
-@pytest.mark.parametrize("action", ["request_changes_draft", "redraft_draft"])
+@pytest.mark.parametrize("action", ["request_changes_draft", "redraft_draft", "retry_redraft"])
 def test_new_clicks_need_an_approver_and_a_signature(web: Web, action: str) -> None:
     seed = Seed(web)
     assert post(web, click_body(action, seed.value, user="U9999EVIL")).status_code == 403
@@ -315,3 +315,51 @@ def test_redraft_submit_at_the_limit_is_refused(web: Web) -> None:
     assert "reached 3 change rounds" in web.slack_views.ephemerals[-1][2]
     assert seed.draft.review_status is ReviewStatus.REJECTED
     assert web.signaler.calls == []
+
+
+# ---------- Retry redraft ----------
+
+
+def changes_seed(web: Web, **kw: Any) -> Seed:
+    return Seed(web, review_status=ReviewStatus.CHANGES_REQUESTED, review_note=NOTE,
+                reviewed_by="U1AAA", reviewed_at=NOW, **kw)  # fmt: skip
+
+
+def test_retry_resends_revise_without_a_write_or_a_form(web: Web) -> None:
+    seed = changes_seed(web, gate_notes="revise_failed")
+    writes: list[Any] = []
+    real = web.store.update_draft
+    web.store.update_draft = lambda d: (writes.append(d), real(d))[1]  # type: ignore[method-assign]
+    assert post(web, click_body("retry_redraft", seed.value)).status_code == 200
+    assert web.signaler.calls == [(wf(seed), "revise", seed.draft_id)]
+    assert writes == []
+    assert web.slack_views.modals == []
+    ((_, body),) = web.slack_update.calls
+    assert body["replace_original"] is True
+    shown = json.dumps(body["blocks"])
+    assert f"Redraft retried by <@{APPROVER}>. A revised draft will follow" in shown
+    assert all(b["type"] != "actions" for b in body["blocks"])
+
+
+def test_retry_on_a_pending_draft_is_refused(web: Web) -> None:
+    seed = Seed(web)
+    assert post(web, click_body("retry_redraft", seed.value)).status_code == 200
+    assert web.signaler.calls == []
+    assert "no redraft to retry" in web.slack_update.calls[-1][1]["text"]
+
+
+def test_retry_signal_error_keeps_the_button(web: Web) -> None:
+    seed = changes_seed(web)
+    web.signaler.error = SignalError("temporal down")
+    assert post(web, click_body("retry_redraft", seed.value)).status_code == 200
+    blocks = web.slack_update.calls[-1][1]["blocks"]
+    assert "the redraft could not be started" in json.dumps(blocks)
+    ((button,),) = [b["elements"] for b in blocks if b["type"] == "actions"]
+    assert button["action_id"] == "retry_redraft"
+
+
+def test_retry_no_workflow_says_so(web: Web) -> None:
+    seed = changes_seed(web)
+    web.signaler.result = SignalResult.NO_WORKFLOW
+    post(web, click_body("retry_redraft", seed.value))
+    assert "no sequence is running" in json.dumps(web.slack_update.calls[-1][1]["blocks"])

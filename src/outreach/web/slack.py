@@ -32,6 +32,7 @@ from outreach.adapters.mailer import (
     REDRAFT_ACTION_ID,
     REJECT_DRAFT_ACTION_ID,
     REQUEST_CHANGES_ACTION_ID,
+    RETRY_REDRAFT_ACTION_ID,
 )
 from outreach.log import log_context
 from outreach.services.notify import approved_blocks
@@ -45,6 +46,7 @@ from outreach.web.slack_changes import (
     CHANGES_CALLBACK_ID,
     changes_submission,
     open_changes_form,
+    retry_redraft,
 )
 from outreach.web.slack_review import (
     approve_draft,
@@ -61,7 +63,8 @@ router = APIRouter()
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SLOW_RESPONSE_MS: Final = 500.0  # warn when the handler alone takes longer than this
 ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID,
-                     REQUEST_CHANGES_ACTION_ID, REDRAFT_ACTION_ID)  # fmt: skip
+                     REQUEST_CHANGES_ACTION_ID, REDRAFT_ACTION_ID,
+                     RETRY_REDRAFT_ACTION_ID)  # fmt: skip
 
 
 def _first_action(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -134,6 +137,8 @@ async def _handle(request: Request, started: float) -> JSONResponse:
         return await open_changes_form(deps, data, action.get("value"), started)
     if action_id == REDRAFT_ACTION_ID:
         return await open_changes_form(deps, data, action.get("value"), started, mode="redraft")
+    if action_id == RETRY_REDRAFT_ACTION_ID:
+        return await retry_redraft(deps, data, action.get("value"), started)
     company_id = action.get("value")
     if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
         log.warning("webhook_bad_payload", extra={"source": "slack"})

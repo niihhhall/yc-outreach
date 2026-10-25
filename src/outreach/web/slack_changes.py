@@ -7,6 +7,8 @@ the draft's lock re-checks the draft (company, unsent, gated, not suppressed, th
 the mode, content hash and change round), stores the change request on that one draft and
 sends `revise(draft_id)` to the company's sequence: the redraft itself runs in the worker.
 At the round limit the draft goes to the human queue instead (a `review` wake-up, no revise).
+Retry redraft (after a revise signal that failed, or a redraft that failed) writes nothing and
+opens no form: it re-checks the draft and sends `revise(draft_id)` again with the stored note.
 Logs carry ids, outcomes and durations only: never the note, draft text, a Slack user id,
 the token or a response_url.
 """
@@ -49,6 +51,7 @@ from outreach.web.slack_review import (
     fresh,
     log_click,
     note_only,
+    post_to_response_url,
     slack_id,
     tell,
     user_id_of,
@@ -333,3 +336,61 @@ async def _edit(deps: WebDeps, channel: str, ts: str, shown: Shown) -> None:
         return
     log.log(logging.INFO if ok else logging.WARNING, "review_message_edited",
             extra={"action": "changes", "ok": ok})  # fmt: skip
+
+
+async def retry_redraft(deps: WebDeps, data: dict[str, Any], value: object,
+                        started: float | None = None) -> JSONResponse:  # fmt: skip
+    """Retry redraft click: answer 200 at once; the check and the signal run afterwards."""
+    started = started or time.monotonic()
+    ref = parse_draft_value(value)
+    if ref is None:
+        log.warning("webhook_bad_payload", extra={"source": "slack"})
+        return reply(400)
+    deps.tasks.spawn(_retry_task(deps, data, ref, started))
+    return reply(200)
+
+
+async def _retry_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
+                      started: float) -> None:  # fmt: skip
+    with log_context(company_id=ref.company_id, stage="review"):
+        outcome = "lock_failed"
+        locked = False
+        try:
+            async with deps.review_locks.hold(ref.draft_id):
+                locked = True
+                outcome = await _retry_locked(deps, data, ref)
+        except asyncio.CancelledError:
+            log_click("retry_redraft", ref.draft_id, "cancelled", started)
+            raise
+        except Exception as exc:
+            phase = "work" if locked else "lock"
+            log.error("review_task_failed", extra={"error": type(exc).__name__, "phase": phase})
+            outcome = "save_failed" if locked else "lock_failed"
+            await note_only(deps, data, LOAD_FAILED_NOTE)
+        log_click("retry_redraft", ref.draft_id, outcome, started)
+
+
+async def _retry_locked(deps: WebDeps, data: dict[str, Any], ref: DraftRef) -> str:
+    checked = await check(deps, ref, action="retry")
+    if checked is None:
+        await note_only(deps, data, LOAD_FAILED_NOTE)
+        return "load_failed"
+    loaded, code = checked
+    if code is not None or loaded.draft is None:
+        log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
+                                             "action": "retry_redraft"})  # fmt: skip
+        await note_only(deps, data, NOTES.get(code or "missing", NOTES["missing"]))
+        return f"refused:{code or 'missing'}"
+    changed = await fresh(deps, ref, loaded.draft, action="retry")
+    if changed is not None:
+        note = LOAD_FAILED_NOTE if changed == "unreadable" else NOTES.get(changed, NOTES["stale"])
+        await note_only(deps, data, note)
+        return "load_failed" if changed == "unreadable" else f"refused:{changed}"
+    user_id = user_id_of(data)
+    header = f"{CHANNEL_LABELS[loaded.draft.channel]} draft"
+    sent = f"Redraft retried by <@{user_id}>. A revised draft will follow as a new message."
+    outcome, (text, blocks) = await send_revise(deps, ref, loaded.draft, header, sent,
+                                                f"Retry by <@{user_id}>")  # fmt: skip
+    await post_to_response_url(deps, data, {"replace_original": True, "text": text,
+                                            "blocks": blocks}, "retry")  # fmt: skip
+    return outcome
