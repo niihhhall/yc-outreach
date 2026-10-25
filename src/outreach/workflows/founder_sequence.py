@@ -135,7 +135,7 @@ class FounderSequence:
     def revise(self, draft_id: str) -> None:
         """Redraft `draft_id` with its stored change request (queued once)."""
         if self._closing:
-            if draft_id not in self._dropped:
+            if draft_id not in self._dropped and draft_id not in self._revisions:
                 self._dropped.append(draft_id)
             self._log("revise_dropped", draft_id=draft_id)
             return

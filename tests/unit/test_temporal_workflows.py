@@ -949,3 +949,28 @@ async def test_wake_up_during_review_state_read_is_not_lost(wf_env: WorkflowEnvi
         result = await handle.result()
     assert fakes.sends() == FOUNDERS
     assert datetime.fromisoformat(result.sent["f1"]) - released < timedelta(hours=1)
+
+
+async def test_revise_while_closing_for_a_queued_draft_is_answered_once(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    """Review (Alex P2): a revise for a draft already queued, arriving while the sequence
+    closes, must not queue it twice (one revise_failed, one stage_failed alert)."""
+    fakes = Fakes()
+    fakes.revise_hold = asyncio.Event()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        await handle.signal(FounderSequence.revise, "d-f2")
+        await handle.signal(FounderSequence.reply, "unsubscribe")
+        await asyncio.sleep(0.3)  # closing: run() waits for the redraft in flight
+        await handle.signal(FounderSequence.revise, "d-f2")  # already queued
+        await asyncio.sleep(0.2)
+        fakes.revise_hold.set()
+        result = await handle.result()
+    assert result.status == "stopped"
+    assert fakes.revise_failures() == ["d-f2"]
+    details = [a.detail for a in fakes.kinds("stage_failed")]
+    assert details == ["revise failed for d-f2 (skipped:closed)"]
