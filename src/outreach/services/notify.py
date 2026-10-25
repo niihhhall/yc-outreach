@@ -21,7 +21,7 @@ from outreach.adapters.mailer import (
     DraftReview,
 )
 from outreach.domain.enums import Channel
-from outreach.domain.review import draft_value, revise_failed_text
+from outreach.domain.review import MAX_CHANGE_ROUNDS, draft_value, revise_failed_text
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -76,7 +76,6 @@ SUBJECT_SHOWN: Final = 300
 TRUNCATED: Final = "...(truncated, full text in Airtable)"
 
 
-MAX_ROUNDS_SHOWN: Final = 3  # domain.review.MAX_CHANGE_ROUNDS
 LAST_ROUND_NOTE: Final = "Last change round: another request sends it to the human queue."
 LIMIT_NOTE: Final = "Change limit reached, edit it in Airtable."
 
@@ -87,7 +86,7 @@ def review_header(review: DraftReview) -> str:
     label = CHANNEL_LABELS[review.channel]
     head = f"{review.banner}{label} draft for {review.founder_first_name} at {review.company_name}"
     if review.round > 0:
-        head += f", revised (change round {review.round} of {MAX_ROUNDS_SHOWN})"
+        head += f", revised (change round {review.round} of {MAX_CHANGE_ROUNDS})"
     return head
 
 
@@ -115,7 +114,7 @@ def draft_review_blocks(review: DraftReview) -> list[dict[str, Any]]:
         {"type": "section",
          "text": {"type": "plain_text", "text": _shown(review.body, BODY_SHOWN) or "(empty)"}},
         {"type": "context", "elements": [{"type": "plain_text", "text": gate}]},
-        *(last if review.round >= MAX_ROUNDS_SHOWN else []),
+        *(last if review.round >= MAX_CHANGE_ROUNDS else []),
         {"type": "actions", "elements": [
             {
                 "type": "button", "action_id": APPROVE_DRAFT_ACTION_ID, "value": value,

@@ -91,6 +91,17 @@ def test_round_label(rnd: int, header: str) -> None:
     assert (last in json.dumps(blocks)) is (rnd == 3)
 
 
+def test_round_label_follows_the_domain_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review (Alex P2): the header and the last-round note follow MAX_CHANGE_ROUNDS, they
+    do not restate it."""
+    from outreach.services import notify
+
+    monkeypatch.setattr(notify, "MAX_CHANGE_ROUNDS", 5)
+    r = review(round=3)
+    assert review_header(r).endswith("(change round 3 of 5)")
+    assert "Last change round" not in json.dumps(draft_review_blocks(r))
+
+
 def test_rejected_blocks_offer_redraft_below_the_limit() -> None:
     value = "recCO1|recDR1|abcdef012345"
     below = rejected_blocks("Email draft", "Rejected by <@U1>: too long", value, can_redraft=True)
