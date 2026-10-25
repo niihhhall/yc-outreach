@@ -246,6 +246,43 @@ def test_approve_logs_carry_no_draft_text_or_user(
     assert RESPONSE_URL not in caplog.text
 
 
+def _not_edited(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.message == "review_message_not_edited"]
+
+
+def test_skip_log_has_url_true_for_foreign_url(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web)
+    payload = json.loads(urlencode_payload(click_body("approve_draft", seed.value)))
+    payload["response_url"] = "https://evil.example.com/hook"
+    with caplog.at_level(logging.WARNING):
+        assert post(web, form(payload)).status_code == 200
+    assert any(getattr(r, "reason", None) == "foreign_response_url" for r in caplog.records)
+    records = _not_edited(caplog)
+    assert records
+    assert all(getattr(r, "has_url", None) is True for r in records)
+
+
+def test_skip_log_has_url_false_when_missing(web: Web, caplog: pytest.LogCaptureFixture) -> None:
+    seed = Seed(web)
+    payload = json.loads(urlencode_payload(click_body("approve_draft", seed.value)))
+    del payload["response_url"]
+    with caplog.at_level(logging.WARNING):
+        assert post(web, form(payload)).status_code == 200
+    records = _not_edited(caplog)
+    assert records
+    assert all(getattr(r, "has_url", None) is False for r in records)
+
+
+def urlencode_payload(body: bytes) -> str:
+    """The JSON payload inside a form body built by `form`."""
+    from urllib.parse import parse_qs
+
+    (raw,) = parse_qs(body.decode())["payload"]
+    return raw
+
+
 # ---------- Reject click ----------
 
 

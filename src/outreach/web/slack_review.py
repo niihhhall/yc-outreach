@@ -143,7 +143,8 @@ async def post_to_response_url(
     if not is_slack_response_url(url):
         if url is not None:
             log.warning("slack_update_skipped", extra={"reason": "foreign_response_url"})
-        log.warning("review_message_not_edited", extra={"action": action, "has_url": False})
+        log.warning("review_message_not_edited",
+                    extra={"action": action, "has_url": url is not None})  # fmt: skip
         return
     try:
         await deps.slack_update(str(url), body)
