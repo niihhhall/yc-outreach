@@ -735,3 +735,10 @@ def test_fresh_refuses_when_round_changed(web: Web) -> None:
     asyncio.run(click())
     assert seed.draft.approved is False
     assert web.signaler.calls == []
+
+def test_round_limit_note_names_the_domain_limit() -> None:
+    """Review (Alex P2): the round-limit note is built from MAX_CHANGE_ROUNDS, not a literal."""
+    from outreach.domain.review import MAX_CHANGE_ROUNDS
+    from outreach.web.slack_review import NOTES
+
+    assert NOTES["round_limit"].startswith(f"This draft reached {MAX_CHANGE_ROUNDS} change rounds.")

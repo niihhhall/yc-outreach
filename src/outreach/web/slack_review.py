@@ -76,7 +76,8 @@ NOTES: Final = {
     "stale": "The draft changed after this message was posted. Use the newest message.",
     "already_reviewed": "That draft was already approved. Nothing changed.",
     "round_limit": (
-        "This draft reached 3 change rounds. It is in the human queue: edit it in Airtable."
+        f"This draft reached {MAX_CHANGE_ROUNDS} change rounds. "
+        "It is in the human queue: edit it in Airtable."
     ),
     "not_rejected": "That draft is not rejected. Nothing changed.",
     "nothing_to_retry": "There is no redraft to retry for that draft. Nothing changed.",
