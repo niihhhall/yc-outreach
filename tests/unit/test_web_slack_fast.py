@@ -1,0 +1,407 @@
+"""Slack review clicks answer at once; store and Temporal work runs in the background
+(MARKEYE-92 slice B2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+
+from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.domain import ReviewStatus
+from outreach.errors import VendorError
+from outreach.web import slack as slack_route
+from outreach.web.signals import SignalError
+from outreach.web.slack_review import approve_draft, open_reject_form, reject_submission
+from tests.conftest import REPO_CONFIG
+from tests.unit.test_web_slack_review import (
+    HEADER,
+    REASON,
+    RESPONSE_URL,
+    SECRET_BODY,
+    Seed,
+    form,
+    metadata,
+    post,
+    submission_body,
+)
+from tests.unit.web_helpers import APPROVER, NOW, Web, web_env
+
+ORIGINAL_BLOCKS: list[dict[str, Any]] = [
+    {"type": "section", "block_id": "b1", "text": {"type": "plain_text", "text": HEADER}},
+    {"type": "actions", "block_id": "b2", "elements": [
+        {"type": "button", "action_id": "approve_draft", "text": {"type": "plain_text",
+                                                                  "text": "Approve"}},
+        {"type": "button", "action_id": "reject_draft", "text": {"type": "plain_text",
+                                                                 "text": "Reject"}},
+    ]},
+]  # fmt: skip
+
+
+@pytest.fixture
+def web(monkeypatch: pytest.MonkeyPatch) -> Web:
+    cfg: AppConfig = load_config(REPO_CONFIG)
+    env: EnvSettings = web_env(monkeypatch)
+    return Web(cfg, env)
+
+
+def click_data(action_id: str, value: str, *, blocks: bool = True) -> dict[str, Any]:
+    message: dict[str, Any] = {"text": HEADER, "ts": "1700000000.000100"}
+    if blocks:
+        message["blocks"] = ORIGINAL_BLOCKS
+    return {
+        "type": "block_actions", "user": {"id": APPROVER}, "trigger_id": "trig.1",
+        "message": message, "response_url": RESPONSE_URL,
+        "container": {"channel_id": "C0ALERT01", "message_ts": "1700000000.000100"},
+        "actions": [{"action_id": action_id, "value": value, "type": "button"}],
+    }  # fmt: skip
+
+
+def click_body(action_id: str, value: str) -> bytes:
+    return form(click_data(action_id, value))
+
+
+def submit_data(seed: Seed, reason: str | None = REASON, **meta: Any) -> dict[str, Any]:
+    values = {"reason_block": {"reason": {"type": "plain_text_input", "value": reason}}}
+    view = {"callback_id": "reject_draft_modal", "private_metadata": metadata(seed, **meta),
+            "state": {"values": values}}  # fmt: skip
+    return {"type": "view_submission", "user": {"id": APPROVER}, "view": view}
+
+
+@contextmanager
+def blocked_store(web: Web) -> Iterator[threading.Event]:
+    """Every store call waits on the returned event (set it to let them through)."""
+    gate = threading.Event()
+    store = web.store
+    for name in ("get_draft", "get_founder", "is_suppressed", "update_draft"):
+        real = getattr(store, name)
+
+        def wrapped(*a: Any, _real: Any = real, **kw: Any) -> Any:
+            gate.wait(5)
+            return _real(*a, **kw)
+
+        setattr(store, name, wrapped)
+    try:
+        yield gate
+    finally:
+        gate.set()
+
+
+def review_clicks(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    return [r.__dict__ for r in caplog.records if r.getMessage() == "review_click"]
+
+
+# ---------- the answer never waits for the store ----------
+
+
+@pytest.mark.asyncio
+async def test_approve_click_answers_while_the_store_is_blocked(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    with blocked_store(web) as gate:
+        resp = await asyncio.wait_for(approve_draft(deps, click_data("approve_draft", value),
+                                                    value), 0.5)  # fmt: skip
+        assert resp.status_code == 200
+        assert deps.tasks.pending == 1
+        assert web.signaler.calls == []  # nothing happened yet
+        gate.set()
+        await deps.tasks.drain()
+    assert seed.draft.approved is True
+    assert len(web.signaler.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_reject_click_answers_while_the_store_is_blocked(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    with blocked_store(web) as gate:
+        resp = await asyncio.wait_for(open_reject_form(deps, click_data("reject_draft", value),
+                                                       value), 0.5)  # fmt: skip
+        assert resp.status_code == 200
+        assert len(web.slack_views.modals) == 1
+        gate.set()
+        await deps.tasks.drain()
+
+
+@pytest.mark.asyncio
+async def test_reject_submit_answers_clear_while_the_store_is_blocked(web: Web) -> None:
+    seed = Seed(web)
+    deps = web.app.state.deps
+    data = submit_data(seed)
+    with blocked_store(web) as gate:
+        resp = await asyncio.wait_for(reject_submission(deps, data), 0.5)
+        assert resp.body == b'{"response_action":"clear"}'
+        assert web.slack_views.updates == []
+        gate.set()
+        await deps.tasks.drain()
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert len(web.slack_views.updates) == 1
+
+
+@pytest.mark.parametrize("reason", ["", "   ", None, "r" * 2001])
+@pytest.mark.asyncio
+async def test_reject_submit_validation_errors_come_back_without_the_store(
+    web: Web, reason: str | None
+) -> None:
+    seed = Seed(web)
+    deps = web.app.state.deps
+    with blocked_store(web):
+        resp = await asyncio.wait_for(reject_submission(deps, submit_data(seed, reason)), 0.5)
+    assert json.loads(resp.body)["response_action"] == "errors"
+    assert deps.tasks.pending == 0
+
+
+# ---------- Approve: Working, then the final state ----------
+
+
+def test_approve_shows_working_then_approved(web: Web) -> None:
+    seed = Seed(web)
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    (_, working), (_, final) = web.slack_update.calls
+    assert working["replace_original"] is True
+    assert "Working on it..." in json.dumps(working["blocks"])
+    assert all(b["type"] != "actions" for b in working["blocks"])
+    assert f"Approved by <@{APPROVER}>" in json.dumps(final["blocks"])
+    assert all(b["type"] != "actions" for b in final["blocks"])
+    assert len(web.signaler.calls) == 1
+
+
+def test_failed_write_restores_the_original_message_and_does_not_signal(web: Web) -> None:
+    seed = Seed(web)
+    value = seed.value
+
+    def boom(_d: Any) -> Any:
+        raise VendorError("airtable", 500, "down", retryable=True)
+
+    web.store.update_draft = boom  # type: ignore[method-assign]
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    assert web.signaler.calls == []
+    (_, _working), (_, restored) = web.slack_update.calls
+    assert restored["replace_original"] is True
+    blocks = restored["blocks"]
+    assert "Could not save, press Approve again" in json.dumps(blocks[0])
+    assert blocks[1:] == ORIGINAL_BLOCKS  # the buttons are back, untouched
+
+
+def test_failed_signal_restores_the_original_message(web: Web) -> None:
+    seed = Seed(web)
+    web.signaler.error = SignalError("temporal down")
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    restored = web.slack_update.calls[-1][1]
+    assert "press Approve again" in json.dumps(restored["blocks"][0])
+    assert restored["blocks"][1:] == ORIGINAL_BLOCKS
+
+
+@pytest.mark.parametrize("case", ["stale", "sent", "rejected"])
+def test_refused_approve_restores_the_message_with_the_reason(web: Web, case: str) -> None:
+    kw: dict[str, Any] = {}
+    if case == "sent":
+        kw = {"sent_at": NOW, "sent_from": "a@b.co"}
+    elif case == "rejected":
+        kw = {"review_status": ReviewStatus.REJECTED, "review_note": "no",
+              "reviewed_by": "U1AAA", "reviewed_at": NOW}  # fmt: skip
+    seed = Seed(web, **kw)
+    value = seed.value
+    if case == "stale":
+        web.store.update_draft(seed.draft.model_copy(update={"body": "edited later"}))
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    assert web.signaler.calls == []
+    restored = web.slack_update.calls[-1][1]
+    note = json.dumps(restored["blocks"][0])
+    assert {"stale": "changed after", "sent": "already sent",
+            "rejected": "was rejected"}[case] in note  # fmt: skip
+    assert restored["blocks"][1:] == ORIGINAL_BLOCKS
+    assert seed.draft.approved is False
+
+
+def test_a_restored_message_does_not_stack_notes(web: Web) -> None:
+    seed = Seed(web)
+    value = seed.value
+    web.signaler.error = SignalError("down")
+    data = click_data("approve_draft", value)
+    assert post(web, form(data)).status_code == 200
+    first = web.slack_update.calls[-1][1]["blocks"]
+    data["message"]["blocks"] = first  # Slack now shows the restored message
+    web.slack_update.calls.clear()
+    assert post(web, form(data)).status_code == 200
+    again = web.slack_update.calls[-1][1]["blocks"]
+    assert len(again) == len(first)
+
+
+def test_two_rapid_approve_clicks_write_once_and_signal_once(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    writes: list[Any] = []
+    real = web.store.update_draft
+    web.store.update_draft = lambda d: (writes.append(d), real(d))[1]  # type: ignore[method-assign]
+
+    async def race() -> None:
+        data = click_data("approve_draft", value)
+        await asyncio.gather(approve_draft(deps, data, value), approve_draft(deps, data, value))
+        await deps.tasks.drain()
+
+    asyncio.run(race())
+    assert len(writes) == 1
+    assert len(web.signaler.calls) == 1
+
+
+# ---------- Reject click: views.open first ----------
+
+
+def test_reject_click_opens_the_form_before_any_store_call(web: Web) -> None:
+    seed = Seed(web)
+    value = seed.value
+    order = web.slack_views.order
+    real = web.store.get_draft
+
+    def logged(draft_id: str) -> Any:
+        order.append("store")
+        return real(draft_id)
+
+    web.store.get_draft = logged  # type: ignore[method-assign]
+    assert post(web, click_body("reject_draft", value)).status_code == 200
+    assert order[0] == "open_modal"
+    assert "store" in order  # the checks still run, afterwards
+
+
+def test_reject_click_on_a_refused_draft_sends_a_private_note(web: Web) -> None:
+    seed = Seed(web, sent_at=NOW, sent_from="a@b.co")
+    assert post(web, click_body("reject_draft", seed.value)).status_code == 200
+    ((_, body),) = web.slack_update.calls
+    assert body["response_type"] == "ephemeral"
+    assert "already sent" in body["text"]
+
+
+def test_reject_click_form_failure_posts_the_form_failed_note(web: Web) -> None:
+    seed = Seed(web)
+    web.slack_views.open_ok = False
+    assert post(web, click_body("reject_draft", seed.value)).status_code == 200
+    ((_, body),) = web.slack_update.calls
+    assert body["response_type"] == "ephemeral"
+    assert "Press Reject again" in body["text"]
+
+
+# ---------- Reject submit: outcome reported privately ----------
+
+
+def test_valid_submit_stores_then_edits_the_message(web: Web) -> None:
+    seed = Seed(web)
+    resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    ((channel, ts, _, blocks),) = web.slack_views.updates
+    assert (channel, ts) == ("C0ALERT01", "1700000000.000100")
+    assert f"Rejected by <@{APPROVER}>: {REASON}" in json.dumps(blocks)
+    assert web.slack_views.ephemerals == []
+
+
+def test_submit_on_an_already_rejected_draft_sends_a_note_and_writes_nothing(web: Web) -> None:
+    seed = Seed(web)
+    meta = metadata(seed)
+    assert post(web, submission_body(meta, REASON)).status_code == 200
+    web.slack_views.updates.clear()
+    writes: list[Any] = []
+    real = web.store.update_draft
+    web.store.update_draft = lambda d: (writes.append(d), real(d))[1]  # type: ignore[method-assign]
+    resp = post(web, submission_body(meta, "second try"))
+    assert resp.json() == {"response_action": "clear"}
+    assert writes == []
+    assert web.slack_views.updates == []
+    ((channel, user, text),) = web.slack_views.ephemerals
+    assert (channel, user) == ("C0ALERT01", APPROVER)
+    assert "was rejected" in text
+
+
+def test_submit_save_failure_sends_a_note(web: Web) -> None:
+    seed = Seed(web)
+    meta = metadata(seed)
+
+    def boom(_d: Any) -> Any:
+        raise VendorError("airtable", 500, "down", retryable=True)
+
+    web.store.update_draft = boom  # type: ignore[method-assign]
+    assert post(web, submission_body(meta, REASON)).json() == {"response_action": "clear"}
+    ((_, _, text),) = web.slack_views.ephemerals
+    assert "Could not save, open the form again" in text
+
+
+def test_submit_refusal_without_a_channel_only_logs(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web, sent_at=NOW, sent_from="a@b.co")
+    with caplog.at_level(logging.INFO):
+        resp = post(web, submission_body(metadata(seed, channel="", ts=""), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert web.slack_views.ephemerals == []
+    assert [c["outcome"] for c in review_clicks(caplog)] == ["refused:sent"]
+
+
+# ---------- logging ----------
+
+
+def test_review_click_logs_carry_outcome_and_no_draft_text(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web)
+    value, meta = seed.value, metadata(seed)
+    with caplog.at_level(logging.DEBUG):
+        post(web, click_body("approve_draft", value))
+        post(web, click_body("approve_draft", value))
+        post(web, click_body("reject_draft", value))
+        post(web, submission_body(meta, REASON))
+    clicks = review_clicks(caplog)
+    assert [(c["action"], c["outcome"]) for c in clicks] == [
+        ("approve", "approved"),
+        ("approve", "already_approved"),
+        ("reject_open", "refused:already_reviewed"),
+        ("reject_submit", "refused:already_reviewed"),
+    ]  # fmt: skip
+    assert all(c["draft_id"] == seed.draft_id for c in clicks)
+    assert all(isinstance(c["duration_ms"], float) for c in clicks)
+    assert SECRET_BODY not in caplog.text
+    assert REASON not in caplog.text
+    assert APPROVER not in caplog.text
+    assert RESPONSE_URL not in caplog.text
+
+
+@pytest.mark.parametrize("case", ["form_opened", "form_failed", "rejected", "save_failed",
+                                  "signal_failed"])  # fmt: skip
+def test_review_click_outcomes(web: Web, caplog: pytest.LogCaptureFixture, case: str) -> None:
+    seed = Seed(web)
+    value, meta = seed.value, metadata(seed)
+
+    def boom(_d: Any) -> Any:
+        raise VendorError("airtable", 500, "down", retryable=True)
+
+    if case == "form_failed":
+        web.slack_views.open_ok = False
+    elif case == "save_failed":
+        web.store.update_draft = boom  # type: ignore[method-assign]
+    elif case == "signal_failed":
+        web.signaler.error = SignalError("down")
+    with caplog.at_level(logging.INFO):
+        if case in ("form_opened", "form_failed"):
+            post(web, click_body("reject_draft", value))
+        elif case in ("rejected", "save_failed"):
+            post(web, submission_body(meta, REASON))
+        else:
+            post(web, click_body("approve_draft", value))
+    assert [c["outcome"] for c in review_clicks(caplog)] == [case]
+
+
+def test_slow_handler_warning(web: Web, caplog: pytest.LogCaptureFixture,
+                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    seed = Seed(web)
+    with caplog.at_level(logging.WARNING):
+        post(web, click_body("approve_draft", seed.value))
+    assert "slow_interactivity_response" not in caplog.text  # a fast handler stays quiet
+    monkeypatch.setattr(slack_route, "SLOW_RESPONSE_MS", -1.0)
+    with caplog.at_level(logging.WARNING):
+        post(web, click_body("approve_draft", seed.value))
+    assert "slow_interactivity_response" in caplog.text

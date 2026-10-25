@@ -1,13 +1,21 @@
-"""Per-draft Approve and Reject from Slack (MARKEYE-92 slice B).
+"""Per-draft Approve and Reject from Slack (MARKEYE-92 slice B, B2).
 
 Called by `slack_webhook` after the signature and the approver allow-list have passed.
-Approve ticks the draft in the store (approved, review fields) and wakes the sequence with the
-idempotent `approve` signal. Reject opens a Slack form (views.open) that requires a reason; the
-submission stores the rejection and never signals the workflow, never suppresses the founder and
-never touches another draft. Every click re-checks the draft: it must exist, belong to the
-company in the button, be unsent, gated, not suppressed, not rejected, and its content hash must
-still match (a stale message is refused). Logs carry ids and booleans only: never draft text,
-the reason, a Slack user id, the token or a response_url.
+Slack wants an answer within 3 seconds and the Airtable reads and writes can take longer, so
+every handler here does only cheap local work (parse and validate), answers 200 at once and
+hands the store and Temporal work to a background task kept in `deps.tasks`. Nothing awaits a
+store call or a signal on the request path. The outcome is reported in the message itself.
+
+Approve replaces the message with "Working on it...", ticks the draft (approved, review fields),
+wakes the sequence with the idempotent `approve` signal and shows the final state; if a check
+refuses or the save fails, the original message comes back with a short note on top. Reject
+opens a Slack form (views.open) FIRST, from the payload alone (a trigger_id lives 3 seconds);
+the submission stores the rejection in the background and never signals the workflow, never
+suppresses the founder and never touches another draft. Every action re-checks the draft: it
+must exist, belong to the company in the button, be unsent, gated, not suppressed, not
+rejected, and its content hash must still match (a stale message is refused). Logs carry ids,
+outcomes and durations only: never draft text, the reason, a Slack user id, the token or a
+response_url.
 """
 
 from __future__ import annotations
@@ -16,11 +24,11 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
 
-from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from outreach.domain.enums import ReviewStatus
@@ -50,6 +58,8 @@ REASON_BLOCK: Final = "reason_block"
 REASON_ACTION: Final = "reason"
 REASON_MAX: Final = 2000
 REASON_SHOWN: Final = 200
+SIGNALLED_KEPT: Final = 1024
+NOTE_BLOCK_ID: Final = "review_note"
 SLACK_ID: Final = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 NOTES: Final = {
     "missing": "That draft no longer exists. Nothing changed.",
@@ -64,6 +74,10 @@ NOTES: Final = {
 }
 NO_BOT_NOTE: Final = "SLACK_BOT_TOKEN is not set on the web service, so the form cannot open."
 FORM_FAILED_NOTE: Final = "The reject form could not be opened. Press Reject again."
+WORKING_NOTE: Final = "Working on it..."
+SAVE_APPROVE_NOTE: Final = "Could not save, press Approve again"
+SAVE_REJECT_NOTE: Final = "Could not save, open the form again"
+LOAD_FAILED_NOTE: Final = "Could not read that draft, try again."
 
 
 @dataclass(frozen=True)
@@ -88,7 +102,7 @@ def _load(deps: WebDeps, ref: DraftRef) -> Loaded:
 
 
 async def _check(deps: WebDeps, ref: DraftRef, *, reject: bool) -> tuple[Loaded, str | None] | None:
-    """(loaded, refusal code) or None when the store could not be read (answer 503)."""
+    """(loaded, refusal code) or None when the store could not be read."""
     try:
         loaded = await asyncio.to_thread(_load, deps, ref)
     except OutreachError as exc:
@@ -128,10 +142,39 @@ async def _note_only(deps: WebDeps, data: dict[str, Any], note: str) -> None:
                                              "replace_original": False, "text": note})  # fmt: skip
 
 
-def _answer(deps: WebDeps, data: dict[str, Any], note: str) -> JSONResponse:
-    response = reply(200)
-    response.background = BackgroundTask(_note_only, deps, data, note)
-    return response
+def _log_click(action: str, draft_id: str, outcome: str, started: float) -> None:
+    """One INFO line per click or submit: ids and the outcome only, never text."""
+    log.info("review_click", extra={
+        "action": action, "draft_id": draft_id, "outcome": outcome,
+        "duration_ms": round((time.monotonic() - started) * 1000, 1),
+    })  # fmt: skip
+
+
+def _original_blocks(data: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The clicked message's blocks (minus an earlier restore note), or None when unusable."""
+    message = data.get("message")
+    blocks = message.get("blocks") if isinstance(message, dict) else None
+    if not isinstance(blocks, list) or not blocks or not all(isinstance(b, dict) for b in blocks):
+        return None
+    return [b for b in blocks if b.get("block_id") != NOTE_BLOCK_ID]
+
+
+def _working_body(data: dict[str, Any]) -> dict[str, Any]:
+    header = _header(data)
+    return {"replace_original": True, "text": header,
+            "blocks": reviewed_blocks(header, WORKING_NOTE)}  # fmt: skip
+
+
+async def _restore(deps: WebDeps, data: dict[str, Any], note: str) -> None:
+    """Put the original message back with `note` on top; without its blocks, a private note."""
+    blocks = _original_blocks(data)
+    if blocks is None:
+        await _note_only(deps, data, note)
+        return
+    top = {"type": "context", "block_id": NOTE_BLOCK_ID,
+           "elements": [{"type": "mrkdwn", "text": note}]}  # fmt: skip
+    await _post_to_response_url(deps, data, {"replace_original": True, "text": _header(data),
+                                             "blocks": [top, *blocks]})  # fmt: skip
 
 
 def user_id_of(data: dict[str, Any]) -> str:
@@ -141,15 +184,39 @@ def user_id_of(data: dict[str, Any]) -> str:
     return uid if isinstance(uid, str) else ""
 
 
-async def approve_draft(deps: WebDeps, data: dict[str, Any], value: object) -> JSONResponse:
+def _mark_signalled(deps: WebDeps, draft_id: str) -> None:
+    deps.signalled[draft_id] = None
+    while len(deps.signalled) > SIGNALLED_KEPT:
+        del deps.signalled[next(iter(deps.signalled))]
+
+
+async def approve_draft(deps: WebDeps, data: dict[str, Any], value: object,
+                        started: float | None = None) -> JSONResponse:  # fmt: skip
     ref = parse_draft_value(value)
     if ref is None:
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
-    # check, write and signal run under the draft's lock (see _fresh for the second layer)
+    deps.tasks.spawn(_approve_task(deps, data, ref, started or time.monotonic()))
+    return reply(200)
+
+
+async def _approve_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
+                        started: float) -> None:  # fmt: skip
     with log_context(company_id=ref.company_id, stage="review"):
-        async with deps.review_locks.hold(ref.draft_id):
-            return await _approve_locked(deps, data, ref)
+        if _original_blocks(data) is not None:  # guards against repeated clicks
+            await _post_to_response_url(deps, data, _working_body(data))
+        final: tuple[str, datetime] | None = None
+        try:  # check, write and signal run under the draft's lock (see _fresh)
+            async with deps.review_locks.hold(ref.draft_id):
+                outcome, note, final = await _approve_locked(deps, data, ref)
+        except Exception as exc:  # never leave the message on "Working on it..."
+            log.error("review_task_failed", extra={"error": type(exc).__name__})
+            outcome, note = "save_failed", SAVE_APPROVE_NOTE
+        if final is not None:
+            await _show_approved(deps, data, *final)
+        else:
+            await _restore(deps, data, note or SAVE_APPROVE_NOTE)
+        _log_click("approve", ref.draft_id, outcome, started)
 
 
 async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> str | None:
@@ -173,49 +240,53 @@ async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> 
     return None
 
 
-async def _approve_locked(deps: WebDeps, data: dict[str, Any], ref: DraftRef) -> JSONResponse:
+async def _approve_locked(
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef
+) -> tuple[str, str | None, tuple[str, datetime] | None]:
+    """(outcome, note for a failure, (by, at) for the final state). Holds the draft's lock."""
     checked = await _check(deps, ref, reject=False)
     if checked is None:
-        return reply(503)
+        return "load_failed", LOAD_FAILED_NOTE, None
     loaded, code = checked
     if code is not None or loaded.draft is None:
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
                                              "action": "approve"})  # fmt: skip
-        return _answer(deps, data, NOTES.get(code or "missing", NOTES["missing"]))
+        return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
     draft = loaded.draft
     user_id = user_id_of(data)
-    if not (draft.review_status is ReviewStatus.APPROVED and draft.approved):
+    already = draft.review_status is ReviewStatus.APPROVED and draft.approved
+    if not already:
         changed = await _fresh(deps, ref, draft, reject=False)
         if changed == "unreadable":
-            return reply(503)
+            return "load_failed", LOAD_FAILED_NOTE, None
         if changed is not None:
             log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
                                                  "action": "approve"})  # fmt: skip
-            return _answer(deps, data, NOTES.get(changed, NOTES["stale"]))
+            return f"refused:{changed}", NOTES.get(changed, NOTES["stale"]), None
         try:
             updated = approved_update(draft, user_id, deps.now())
             await asyncio.to_thread(deps.store.update_draft, updated)
         except (OutreachError, ValueError) as exc:
             log.error("review_write_failed", extra={"draft_id": ref.draft_id,
                                                     "error": type(exc).__name__})  # fmt: skip
-            return reply(503)
+            return "save_failed", SAVE_APPROVE_NOTE, None
         by, at = user_id, deps.now()
         log.info("draft_approved", extra={"draft_id": ref.draft_id})
     else:
         by, at = draft.reviewed_by or user_id, draft.reviewed_at or deps.now()
         log.info("draft_already_approved", extra={"draft_id": ref.draft_id})
-    workflow_id = founder_sequence_id(ref.company_id)
-    try:  # idempotent: also finishes a click whose first signal failed
-        result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
-                                            timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
-    except SignalError as exc:
-        log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
-        return reply(503)
-    if result is SignalResult.NO_WORKFLOW:
-        log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
-    response = reply(200)
-    response.background = BackgroundTask(_show_approved, deps, data, by, at)
-    return response
+    if not (already and ref.draft_id in deps.signalled):
+        workflow_id = founder_sequence_id(ref.company_id)
+        try:  # idempotent: also finishes a click whose first signal failed
+            result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
+                                                timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
+        except SignalError as exc:
+            log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
+            return "signal_failed", SAVE_APPROVE_NOTE, None
+        if result is SignalResult.NO_WORKFLOW:
+            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+        _mark_signalled(deps, ref.draft_id)
+    return ("already_approved" if already else "approved"), None, (by, at)
 
 
 async def _show_approved(deps: WebDeps, data: dict[str, Any], by: str, at: datetime) -> None:
@@ -267,31 +338,59 @@ def reject_view(ref: DraftRef, channel: str, ts: str) -> dict[str, Any]:
     }  # fmt: skip
 
 
-async def open_reject_form(deps: WebDeps, data: dict[str, Any], value: object) -> JSONResponse:
+async def open_reject_form(deps: WebDeps, data: dict[str, Any], value: object,
+                           started: float | None = None) -> JSONResponse:  # fmt: skip
+    """views.open first, from the payload alone (no store read before it); checks follow."""
+    started = started or time.monotonic()
     ref = parse_draft_value(value)
     if ref is None:
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
+    opened: bool | None = False
     with log_context(company_id=ref.company_id, stage="review"):
-        checked = await _check(deps, ref, reject=True)
-        if checked is None:
-            return reply(503)
-        _, code = checked
-        if code is not None:
-            log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
-                                                 "action": "reject"})  # fmt: skip
-            return _answer(deps, data, NOTES[code])
         if deps.slack_views is None:
             log.warning("slack_bot_token_missing", extra={"draft_id": ref.draft_id})
-            return _answer(deps, data, NO_BOT_NOTE)
-        trigger = data.get("trigger_id")
-        channel, ts = _where(data)
-        opened = isinstance(trigger, str) and bool(trigger) and await deps.slack_views.open_modal(
-            trigger, reject_view(ref, channel, ts))  # fmt: skip
-        if not opened:
-            log.warning("reject_form_failed", extra={"draft_id": ref.draft_id})
-            return _answer(deps, data, FORM_FAILED_NOTE)
+            opened = None
+        else:
+            trigger = data.get("trigger_id")
+            channel, ts = _where(data)
+            try:
+                opened = (
+                    isinstance(trigger, str)
+                    and bool(trigger)
+                    and (await deps.slack_views.open_modal(trigger, reject_view(ref, channel, ts)))
+                )
+            except Exception as exc:  # never fail the 200 on a client bug
+                log.warning("slack_open_failed", extra={"error": type(exc).__name__})
+    deps.tasks.spawn(_reject_open_task(deps, data, ref, opened, started))
     return reply(200)
+
+
+async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
+                            opened: bool | None, started: float) -> None:  # fmt: skip
+    """After views.open: report a failed open, or run the checks (the submit re-checks)."""
+    with log_context(company_id=ref.company_id, stage="review"):
+        if opened is None:
+            await _note_only(deps, data, NO_BOT_NOTE)
+            outcome = "form_failed"
+        elif not opened:
+            log.warning("reject_form_failed", extra={"draft_id": ref.draft_id})
+            await _note_only(deps, data, FORM_FAILED_NOTE)
+            outcome = "form_failed"
+        else:
+            checked = await _check(deps, ref, reject=True)
+            if checked is None:
+                await _note_only(deps, data, LOAD_FAILED_NOTE)
+                outcome = "load_failed"
+            elif checked[1] is not None:
+                code = checked[1]
+                log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
+                                                     "action": "reject"})  # fmt: skip
+                await _note_only(deps, data, NOTES[code])
+                outcome = f"refused:{code}"
+            else:
+                outcome = "form_opened"
+        _log_click("reject_open", ref.draft_id, outcome, started)
 
 
 def _errors(message: str) -> JSONResponse:
@@ -322,8 +421,11 @@ def _metadata(view: dict[str, Any]) -> tuple[DraftRef, str, str] | None:
     return ref, _slack_id(meta.get("channel")), _slack_id(meta.get("ts"))
 
 
-async def reject_submission(deps: WebDeps, data: dict[str, Any]) -> JSONResponse:
-    """view_submission of the reject form. The caller already checked signature and approver."""
+async def reject_submission(deps: WebDeps, data: dict[str, Any],
+                            started: float | None = None) -> JSONResponse:  # fmt: skip
+    """view_submission of the reject form. The caller already checked signature and approver.
+    Validates the reason locally, answers `clear` at once; the store work runs afterwards."""
+    started = started or time.monotonic()
     view = data.get("view")
     if not isinstance(view, dict) or view.get("callback_id") != REJECT_CALLBACK_ID:
         log.info("webhook_ignored", extra={"source": "slack"})
@@ -338,57 +440,74 @@ async def reject_submission(deps: WebDeps, data: dict[str, Any]) -> JSONResponse
         return _errors("A reason is required")
     if len(reason) > REASON_MAX:
         return _errors(f"At most {REASON_MAX} characters")
+    deps.tasks.spawn(_reject_task(deps, data, ref, reason, channel, ts, started))
+    return JSONResponse({"response_action": "clear"})
+
+
+async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str,
+                       channel: str, ts: str, started: float) -> None:  # fmt: skip
+    user_id = user_id_of(data)
     with log_context(company_id=ref.company_id, stage="review"):
-        async with deps.review_locks.hold(ref.draft_id):
-            return await _reject_locked(deps, data, ref, reason, channel, ts)
+        label: str | None = None
+        try:
+            async with deps.review_locks.hold(ref.draft_id):
+                outcome, note, label = await _reject_locked(deps, data, ref, reason)
+        except Exception as exc:  # the user still hears about it
+            log.error("review_task_failed", extra={"error": type(exc).__name__})
+            outcome, note = "save_failed", SAVE_REJECT_NOTE
+        if label is not None:
+            await _show_rejected(deps, channel, ts, user_id, reason, label)
+        elif note is not None:
+            await _tell(deps, channel, user_id, note)
+        _log_click("reject_submit", ref.draft_id, outcome, started)
 
 
-async def _reject_locked(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str,
-                         channel: str, ts: str) -> JSONResponse:  # fmt: skip
+async def _reject_locked(
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str
+) -> tuple[str, str | None, str | None]:
+    """(outcome, note for a failure, channel label when rejected). Holds the draft's lock."""
     checked = await _check(deps, ref, reject=True)
     if checked is None:
-        return reply(503)
+        return "load_failed", LOAD_FAILED_NOTE, None
     loaded, code = checked
     if code is not None or loaded.draft is None:
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
                                              "action": "reject_submit"})  # fmt: skip
-        return _errors(NOTES.get(code or "missing", NOTES["missing"]))
+        return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
     changed = await _fresh(deps, ref, loaded.draft, reject=True)
     if changed == "unreadable":
-        return reply(503)
+        return "load_failed", LOAD_FAILED_NOTE, None
     if changed is not None:
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
                                              "action": "reject_submit"})  # fmt: skip
-        return _errors(NOTES.get(changed, NOTES["stale"]))
-    user_id = user_id_of(data)
+        return f"refused:{changed}", NOTES.get(changed, NOTES["stale"]), None
     try:
-        updated = rejected_update(loaded.draft, user_id, deps.now(), reason)
+        updated = rejected_update(loaded.draft, user_id_of(data), deps.now(), reason)
         await asyncio.to_thread(deps.store.update_draft, updated)
     except (OutreachError, ValueError) as exc:
         log.error("review_write_failed", extra={"draft_id": ref.draft_id,
                                                 "error": type(exc).__name__})  # fmt: skip
-        return reply(503)
+        return "save_failed", SAVE_REJECT_NOTE, None
     log.info("draft_rejected", extra={"draft_id": ref.draft_id})
+    return "rejected", None, CHANNEL_LABELS[loaded.draft.channel]
 
-    response = JSONResponse({"response_action": "clear"})
-    if channel and ts:
-        response.background = BackgroundTask(
-            _show_rejected,
-            deps,
-            channel,
-            ts,
-            user_id,
-            reason,
-            CHANNEL_LABELS[loaded.draft.channel],
-        )
-    return response
+
+async def _tell(deps: WebDeps, channel: str, user_id: str, note: str) -> None:
+    """A private note to the submitter (chat.postEphemeral). Without a channel: log only."""
+    if not channel or not user_id or deps.slack_views is None:
+        log.warning("review_note_not_sent", extra={"has_channel": bool(channel)})
+        return
+    try:
+        await deps.slack_views.post_ephemeral(channel, user_id, note)
+    except Exception as exc:  # best-effort
+        log.warning("slack_update_failed", extra={"error": type(exc).__name__})
 
 
 async def _show_rejected(
     deps: WebDeps, channel: str, ts: str, user_id: str, reason: str, label: str
 ) -> None:
     """chat.update of the original review message (best-effort)."""
-    if deps.slack_views is None:
+    if deps.slack_views is None or not channel or not ts:
         return
     try:
         shown = _escape(reason[:REASON_SHOWN])

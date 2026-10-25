@@ -159,6 +159,19 @@ class LoopCheckingState(InMemoryStateStore):
         super().put(key, value)
 
 
+class _Draining:
+    """ASGI wrapper for tests: after each request, wait for the background review tasks that
+    the request spawned (the TestClient loop would otherwise cancel them when it closes)."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await self._app(scope, receive, send)
+        if scope["type"] == "http":
+            await self._app.state.deps.tasks.drain()
+
+
 class Web:
     """A TestClient plus the fakes behind it."""
 
@@ -181,7 +194,7 @@ class Web:
                               inbox=self.inbox, state=self.state, now=now,
                               slack_update=self.slack_update,
                               slack_views=self.slack_views)  # fmt: skip
-        self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.client = TestClient(_Draining(self.app), raise_server_exceptions=False)
 
 
 def sign_svix(msg_id: str, ts: int, body: bytes, key: bytes = SVIX_KEY) -> str:

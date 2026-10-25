@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any, Final
 from urllib.parse import parse_qs
 
@@ -51,6 +52,7 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SLOW_RESPONSE_MS: Final = 500.0  # warn when the handler alone takes longer than this
 ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID)
 
 
@@ -76,6 +78,15 @@ def _payload(body: bytes) -> dict[str, Any] | None:
 
 @router.post("/webhooks/slack")
 async def slack_webhook(request: Request) -> JSONResponse:
+    started = time.monotonic()
+    response = await _handle(request, started)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if elapsed_ms > SLOW_RESPONSE_MS:  # the handler itself; background work is not counted
+        log.warning("slow_interactivity_response", extra={"duration_ms": round(elapsed_ms, 1)})
+    return response
+
+
+async def _handle(request: Request, started: float) -> JSONResponse:
     deps = get_deps(request)
     body = await read_limited_body(request, BODY_LIMITS["slack"])
     h = request.headers
@@ -94,7 +105,7 @@ async def slack_webhook(request: Request) -> JSONResponse:
     action = _first_action(data)
     if kind == "view_submission":
         log.info("slack_review_submit", extra={"approver_allowed": allowed})  # never the user id
-        return await reject_submission(deps, data) if allowed else reply(403)
+        return await reject_submission(deps, data, started) if allowed else reply(403)
     if kind != "block_actions" or action is None:
         log.info("webhook_ignored", extra={"source": "slack"})
         return reply(200)
@@ -103,9 +114,9 @@ async def slack_webhook(request: Request) -> JSONResponse:
         return reply(403)
     action_id = action.get("action_id")
     if action_id == APPROVE_DRAFT_ACTION_ID:
-        return await approve_draft(deps, data, action.get("value"))
+        return await approve_draft(deps, data, action.get("value"), started)
     if action_id == REJECT_DRAFT_ACTION_ID:
-        return await open_reject_form(deps, data, action.get("value"))
+        return await open_reject_form(deps, data, action.get("value"), started)
     company_id = action.get("value")
     if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
         log.warning("webhook_bad_payload", extra={"source": "slack"})
