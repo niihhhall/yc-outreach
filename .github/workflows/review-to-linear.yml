@@ -4,16 +4,19 @@
 # the review-low label in sync. Alerts are written by the Markeye Bot (LINEAR_BOT_TOKEN,
 # or LINEAR_BOT_CLIENT_ID/SECRET) and mention LINEAR_ALERT_USER_ID, so they reach the
 # operator's Linear inbox; without a bot secret they fall back to LINEAR_API_KEY.
-# Every trigger runs the script from the default branch, so new triggers go live after
-# merge. Manual re-sync:
+# Every trigger checks out and runs the script from the default branch (never PR code).
+# For pull_request and pull_request_review, GitHub reads THIS workflow file from the PR
+# merge commit, so a same-repo PR could edit it; that needs write access, which can
+# already reach these secrets through any push-triggered workflow, and fork PRs get no
+# secrets on these events. Manual re-sync:
 #   gh workflow run review-to-linear.yml -f pr_number=<n>
 # pull_request, not pull_request_target: GitHub never gives secrets to fork PR runs, and
 # the job also requires the PR head to be this repo.
 # check_run only for the macroscopeapp app slug (Macroscope's Approvability and
 # Correctness checks). An app slug cannot be spoofed; a check-run name can, which is why
 # there is still no "Alex review" check_run trigger (Alex reports through the commit
-# status API and its <!-- alex-summary --> comment). GitHub lists only same-repo PRs in
-# check_run.pull_requests, so fork PRs leave it empty and the job skips them.
+# status API and its <!-- alex-summary --> comment). The check_run branch also requires the
+# PR head repo to be this repo, by id, so a fork PR never runs this job.
 name: review-to-linear
 on:
   issue_comment:
@@ -56,7 +59,8 @@ jobs:
         && (github.event.action != 'closed' || github.event.pull_request.merged))
       || (github.event_name == 'check_run'
         && github.event.check_run.app.slug == 'macroscopeapp'
-        && github.event.check_run.pull_requests[0])
+        && github.event.check_run.pull_requests[0]
+        && github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id)
       || github.event_name == 'workflow_dispatch'
     steps:
       # Every trigger checks out the default branch, never PR code, because this job
