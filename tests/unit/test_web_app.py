@@ -129,3 +129,10 @@ def test_logs_are_json_with_context_and_no_secrets_or_text(
 def test_test_client_raises_nothing_on_unknown_route(web: Web) -> None:
     client = TestClient(web.app, raise_server_exceptions=False)
     assert client.get("/nope").status_code == 404
+
+
+def test_shutdown_closes_the_slack_views_client(web: Web) -> None:
+    assert web.slack_views.closed is False
+    with TestClient(web.app):
+        assert web.slack_views.closed is False
+    assert web.slack_views.closed is True

@@ -90,3 +90,10 @@ async def test_token_and_body_are_never_logged(caplog: pytest.LogCaptureFixture)
     assert TOKEN not in caplog.text
     assert "SECRETBODY" not in caplog.text
     assert "meta" not in caplog.text
+
+
+async def test_aclose_closes_the_http_client() -> None:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    views = HttpxSlackViews(TOKEN, client=client)
+    await views.aclose()
+    assert client.is_closed

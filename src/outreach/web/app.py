@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 from fastapi import FastAPI, Request
@@ -94,7 +95,14 @@ def create_app(
         slack_views=slack_views or _views(settings),
     )  # fmt: skip
 
-    app = FastAPI(title="outreach", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        if deps.slack_views is not None:  # release the connection pool on shutdown
+            await deps.slack_views.aclose()
+
+    app = FastAPI(title="outreach", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)  # fmt: skip
     app.state.deps = deps
 
     @app.middleware("http")

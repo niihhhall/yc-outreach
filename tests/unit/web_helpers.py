@@ -95,7 +95,11 @@ class FakeSlackViews:
         self.modals: list[tuple[str, dict[str, Any]]] = []
         self.updates: list[tuple[str, str, str, list[dict[str, Any]]]] = []
         self.open_ok = True
+        self.closed = False
         self.update_ok = True
+
+    async def aclose(self) -> None:
+        self.closed = True
 
     async def open_modal(self, trigger_id: str, view: dict[str, Any]) -> bool:
         self.modals.append((trigger_id, view))

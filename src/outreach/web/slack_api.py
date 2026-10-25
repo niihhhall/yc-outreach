@@ -21,6 +21,8 @@ UPDATE_TIMEOUT: Final = httpx.Timeout(5.0, connect=2.0)
 
 
 class SlackViews(Protocol):
+    async def aclose(self) -> None: ...
+
     async def open_modal(self, trigger_id: str, view: dict[str, Any]) -> bool: ...
 
     async def update_message(
@@ -32,6 +34,9 @@ class HttpxSlackViews:
     def __init__(self, token: str, client: httpx.AsyncClient | None = None) -> None:
         self._headers = {"Authorization": f"Bearer {token.strip()}"}
         self._client = client or httpx.AsyncClient(follow_redirects=False)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
     async def _call(
         self, method: str, payload: dict[str, Any], timeout: httpx.Timeout, attempts: int
