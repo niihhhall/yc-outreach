@@ -518,7 +518,7 @@ async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
     with log_context(company_id=ref.company_id, stage="review"):
         if opened is None:
             await _note_only(deps, data, NO_BOT_NOTE)
-            outcome = "form_failed"
+            outcome = "no_bot_token"
         elif not opened:
             log.warning("reject_form_failed", extra={"draft_id": ref.draft_id})
             await _note_only(deps, data, FORM_FAILED_NOTE)

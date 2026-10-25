@@ -320,6 +320,21 @@ def test_reject_missing_bot_token_says_so(web: Web, caplog: pytest.LogCaptureFix
     assert_untouched(seed, web)
 
 
+def _click_outcomes(caplog: pytest.LogCaptureFixture, action: str) -> list[str]:
+    return [str(getattr(r, "outcome", "")) for r in caplog.records
+            if r.message == "review_click" and getattr(r, "action", None) == action]  # fmt: skip
+
+
+def test_reject_click_without_bot_token_logs_no_bot_token(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web)
+    web.app.state.deps.slack_views = None
+    with caplog.at_level(logging.INFO):
+        assert post(web, click_body("reject_draft", seed.value)).status_code == 200
+    assert _click_outcomes(caplog, "reject_open") == ["no_bot_token"]
+
+
 def test_reject_views_open_failure_answers_200(web: Web) -> None:
     seed = Seed(web)
     web.slack_views.open_ok = False
