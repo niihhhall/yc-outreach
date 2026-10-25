@@ -12,7 +12,13 @@ from datetime import date, datetime, time, timedelta
 from typing import Final, Literal
 
 from outreach.config import ComplianceConfig, GuardrailsConfig
-from outreach.domain.enums import Channel, Confidence, EmailStatus, SocialAction
+from outreach.domain.enums import (
+    Channel,
+    Confidence,
+    EmailStatus,
+    ReviewStatus,
+    SocialAction,
+)
 from outreach.domain.gate import PLACEHOLDER_PATTERNS  # shared with the gate; TBD case-sensitive
 from outreach.domain.models import Draft, Founder
 from outreach.domain.text import find_dashes
@@ -149,6 +155,9 @@ def can_send_email(
     # 2-4. approval and lifecycle
     if not draft.approved:
         reasons.append("not_approved")
+    if draft.review_status in (ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED):
+        # Defense in depth: a tick in Airtable must not send a draft the operator turned down.
+        reasons.append("review_not_cleared")
     if draft.sent_at is not None or draft.message_id:
         reasons.append("already_sent")
     elif draft.send_attempt_at is not None:
