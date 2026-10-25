@@ -9,10 +9,17 @@ that builds the inner AgentMail client, itself locked to the same address).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
-from outreach.adapters.mailer import ApprovalNotifier, Mailer, Notifier, SentMessage
+from outreach.adapters.mailer import (
+    ApprovalNotifier,
+    DraftReview,
+    DraftReviewNotifier,
+    Mailer,
+    Notifier,
+    SentMessage,
+)
 from outreach.domain.sandbox import (
     SANDBOX_PREFIX,
     intent_line,
@@ -96,6 +103,15 @@ class SandboxNotifier:
             self._inner.post_approval(_prefixed(text), company_id)
         else:
             self._inner.post(_prefixed(text))
+
+    def post_draft_review(self, review: DraftReview) -> None:
+        if isinstance(self._inner, DraftReviewNotifier):
+            banner = review.banner or SANDBOX_PREFIX
+            self._inner.post_draft_review(replace(review, banner=banner))
+        else:
+            self._inner.post(
+                _prefixed(f"[review] company {review.company_id} draft {review.draft_id}")
+            )
 
 
 def _prefixed(text: str) -> str:

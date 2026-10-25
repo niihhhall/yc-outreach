@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Protocol, runtime_checkable
 
+from outreach.domain.enums import Channel, GateResult
+
 
 @dataclass(frozen=True)
 class SentMessage:
@@ -85,3 +87,32 @@ class InboxReader(Protocol):
         ...
 
     def get_message(self, message_id: str) -> InboxMessageBody: ...
+
+
+@dataclass(frozen=True)
+class DraftReview:
+    """One draft shown to the operator in Slack (private channel only; never logged)."""
+
+    company_id: str
+    company_name: str
+    founder_first_name: str
+    draft_id: str
+    channel: Channel
+    subject: str | None
+    body: str
+    gate_result: GateResult | None
+    gate_notes: str | None
+    content_hash: str
+    banner: str = ""  # e.g. "[SANDBOX] ", set by the sandbox notifier
+
+
+# Slack buttons on a per-draft review message; outreach.web handles the clicks.
+APPROVE_DRAFT_ACTION_ID: Final = "approve_draft"
+REJECT_DRAFT_ACTION_ID: Final = "reject_draft"
+
+
+@runtime_checkable
+class DraftReviewNotifier(Notifier, Protocol):
+    """A notifier that can post one message per draft with Approve and Reject buttons."""
+
+    def post_draft_review(self, review: DraftReview) -> None: ...
