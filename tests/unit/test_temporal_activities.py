@@ -15,6 +15,7 @@ from temporalio.testing import ActivityEnvironment
 
 from outreach.actions.brief import BriefAndPlan
 from outreach.actions.gate import Gate
+from outreach.actions.revise import RevisionResult
 from outreach.config import AppConfig, CopyConfig, EnvSettings, PlaybookConfig, load_config
 from outreach.domain import (
     Channel,
@@ -27,19 +28,28 @@ from outreach.domain import (
     SuppressionReason,
     suppression_for,
 )
-from outreach.domain.review import approved_update, content_hash, rejected_update
+from outreach.domain.review import (
+    approved_update,
+    changes_requested_update,
+    content_hash,
+    rejected_update,
+    revised_update,
+)
 from outreach.errors import AuthError, VendorError
 from outreach.guardrails import EmailCounters, can_send_email, reply_policy
 from outreach.services.memory_store import InMemoryStore
 from outreach.workers import activities as activities_module
 from outreach.workers.activities import PipelineActivities, SocialActivities
 from outreach.workflows.contract import (
+    ACTIVITY_TIMEOUT,
     PIPELINE_ACTIVITIES,
     RETRY_POLICY,
+    REVISE_TIMEOUT,
     SOCIAL_ACTIVITIES,
     AlertInput,
     ReviewState,
     ReviewStateInput,
+    ReviseInput,
     SendInput,
     SocialInput,
 )
@@ -675,3 +685,164 @@ def test_review_state_waits_when_the_email_row_is_skipped(
     (rec,) = [r for r in caplog.records if r.message == "review_state_no_draft"]
     assert getattr(rec, "founder_id", None) == w.founder_id
     assert "Ada" not in caplog.text
+
+
+# ---------- revise_draft and revise_failed (slice C) ----------
+
+
+class FakeReviser:
+    """Writes a revision like the Reviser would (or not), and returns the given outcome."""
+
+    def __init__(self, store: InMemoryStore, outcome: str = "revised",
+                 gate: GateResult = GateResult.PASS, write: bool = True) -> None:  # fmt: skip
+        self.store, self.outcome, self.gate, self.write = store, outcome, gate, write
+        self.calls: list[tuple[str, str]] = []
+
+    def revise(self, draft_id: str, *, company_id: str) -> RevisionResult:
+        self.calls.append((draft_id, company_id))
+        d = self.store.get_draft(draft_id)
+        if self.write:
+            d = revised_update(d, None, "Revised body. 15 min Thu?")
+            d.gate_result = self.gate
+            d = self.store.update_draft(d)
+        return RevisionResult(d, self.outcome)
+
+
+def _changes_setup(store: InMemoryStore, **kw: Any) -> tuple[str, str]:
+    company_id, _, ids = _review_setup(store)
+    did = ids[Channel.EMAIL]
+    d = changes_requested_update(store.get_draft(did), "U1AAA", NOW_UTC, "shorter")
+    store.update_draft(d.model_copy(update=kw) if kw else d)
+    return company_id, did
+
+
+def _revise_acts(cfg: AppConfig, env: EnvSettings, store: InMemoryStore,
+                 reviser: Any) -> tuple[PipelineActivities, FakeReviewNotifier]:  # fmt: skip
+    n = FakeReviewNotifier()
+    return acts(cfg, env, store, notifier=n, reviser=lambda s: reviser), n
+
+
+def test_revise_draft_posts_one_review_with_its_round(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+    out = ENV.run(a.revise_draft, ReviseInput(company_id, did))
+    assert (out.draft_id, out.result, out.round, out.gate_result) == (did, "revised", 1, "pass")
+    (review,) = n.reviews
+    assert (review.draft_id, review.round) == (did, 1)
+
+
+def test_revise_draft_unchecked_is_not_posted(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store, gate=GateResult.UNCHECKED))
+    with caplog.at_level(logging.INFO):
+        out = ENV.run(a.revise_draft, ReviseInput(company_id, did))
+    assert out.result == "revised"
+    assert n.reviews == []
+    assert any(r.message == "review_not_posted" for r in caplog.records)
+
+
+def test_revise_draft_post_failure_returns_failed(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+    n.fail_for = {did}
+    out = ENV.run(a.revise_draft, ReviseInput(company_id, did))  # does not raise
+    assert out.result == "failed:ReviewPostFailed"
+
+
+@pytest.mark.parametrize(
+    ("attempt", "kw", "posted"),
+    [
+        (2, {}, True),
+        (1, {}, False),
+        (2, {"review_round": 0}, False),
+        (2, {"approved": True}, False),
+    ],
+)
+def test_revise_draft_retry_posts_revision_written_by_earlier_attempt(
+    cfg: AppConfig, env: EnvSettings, attempt: int, kw: dict[str, Any], posted: bool
+) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    revised = revised_update(store.get_draft(did), None, "Revised. 15 min Thu?")
+    revised.gate_result = GateResult.PASS
+    store.update_draft(revised.model_copy(update=kw))
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store, "skipped:not_requested",
+                                                     write=False))  # fmt: skip
+    out = _env_at_attempt(attempt).run(a.revise_draft, ReviseInput(company_id, did))
+    assert out.result == ("revised" if posted else "skipped:not_requested")
+    assert len(n.reviews) == int(posted)
+    if posted:
+        assert n.reviews[0].round == 1
+
+
+def test_build_reviser_uses_the_gate_builder(
+    cfg: AppConfig, env: EnvSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.services import factory as factory_mod
+
+    monkeypatch.setattr(factory_mod, "build_llm", lambda *_a: object())
+    store = InMemoryStore()
+    gate = Gate(store, None, RS_COPY, PlaybookConfig())
+    a = acts(cfg, env, store, gate=lambda s: gate)
+    assert a._build_reviser(store)._gate is gate
+
+
+@pytest.mark.parametrize(("notes", "expected"), [(None, "revise_failed"),
+                         ("unsupported_claim", "unsupported_claim, revise_failed")])  # fmt: skip
+def test_revise_failed_appends_the_marker_and_posts_once(
+    cfg: AppConfig, env: EnvSettings, notes: str | None, expected: str
+) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store, gate_notes=notes, review_round=1)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+    ENV.run(a.revise_failed, ReviseInput(company_id, did))
+    d = store.get_draft(did)
+    assert d.gate_notes == expected
+    assert (d.review_status, d.review_note, d.review_round) == (
+        ReviewStatus.CHANGES_REQUESTED, "shorter", 1)  # fmt: skip
+    assert n.revise_failed == [(company_id, did, True)]
+    ENV.run(a.revise_failed, ReviseInput(company_id, did))  # retried: no second write or post
+    assert store.get_draft(did).gate_notes == expected
+    assert len(n.revise_failed) == 1
+
+
+def test_revise_failed_at_the_limit_has_no_retry(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store, review_round=3)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+    ENV.run(a.revise_failed, ReviseInput(company_id, did))
+    assert n.revise_failed == [(company_id, did, False)]
+
+
+@pytest.mark.parametrize("case", ["pending", "sent"])
+def test_revise_failed_on_a_changed_draft_does_nothing(
+    cfg: AppConfig, env: EnvSettings, case: str
+) -> None:
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    did = ids[Channel.EMAIL]
+    if case == "sent":
+        d = changes_requested_update(store.get_draft(did), "U1AAA", NOW_UTC, "x")
+        store.update_draft(d.model_copy(update={"sent_at": NOW_UTC, "sent_from": "a@b.co"}))
+    before = store.get_draft(did)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+    ENV.run(a.revise_failed, ReviseInput(company_id, did))
+    assert store.get_draft(did) == before
+    assert n.revise_failed == []
+
+
+def test_revise_timeout_covers_worst_llm_case(cfg: AppConfig) -> None:
+    from outreach.services.http import RetryPolicy as HttpRetry
+
+    llm, p = cfg.settings.llm, HttpRetry()
+    sleeps = sum(min(p.cap, p.base * p.factor**i) * (1 + p.jitter) for i in range(llm.max_retries))
+    chain = (llm.max_retries + 1) * llm.timeout_s + sleeps
+    per_call = 2 * chain * (2 if llm.fallback_model else 1)
+    worst = 2 * per_call  # the redraft call and the gate's rewrite call
+    assert REVISE_TIMEOUT.total_seconds() >= worst
+    assert worst > ACTIVITY_TIMEOUT.total_seconds()  # the default 120 s would cut it
