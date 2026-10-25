@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
@@ -52,7 +53,6 @@ from outreach.web.slack_update import is_slack_response_url
 from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
 log = logging.getLogger(__name__)
-
 REJECT_CALLBACK_ID: Final = "reject_draft_modal"
 REASON_BLOCK: Final = "reason_block"
 REASON_ACTION: Final = "reason"
@@ -79,6 +79,10 @@ SAVE_APPROVE_NOTE: Final = "Could not save, press Approve again"
 SIGNAL_APPROVE_NOTE: Final = (
     "Approval saved, but the sequence could not be notified. Press Approve again"
 )
+RESTART_APPROVE_NOTE: Final = "The service restarted, press Approve again"
+RESTART_REJECT_NOTE: Final = "The service restarted, open the form again"
+CANCEL_COMMIT_WAIT: Final = 4.0  # seconds a cancelled task waits for its write and signal
+CANCEL_CLEANUP_TIMEOUT: Final = 6.0  # seconds the whole post-cancel cleanup may take
 SAVE_REJECT_NOTE: Final = "Could not save, open the form again"
 LOAD_FAILED_NOTE: Final = "Could not read that draft, try again."
 # The draft is in a final state; its message already shows it, so a refused click must not
@@ -217,21 +221,66 @@ async def _approve_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
             async with deps.review_locks.hold(ref.draft_id):
                 progress = _Progress()
                 try:
-                    outcome, note, final = await _approve_locked(deps, data, ref, progress)
-                except Exception as exc:  # never leave the message on "Working on it..."
-                    log.error("review_task_failed", extra={"error": type(exc).__name__})
-                    outcome, note, final = "save_failed", SAVE_APPROVE_NOTE, None
-                if final is not None:
-                    await _show_approved(deps, data, *final)
-                elif outcome in TERMINAL_REFUSALS and progress.working:
-                    await _show_terminal(deps, data, ref, outcome, note or SAVE_APPROVE_NOTE)
-                elif outcome in TERMINAL_REFUSALS:  # the message already shows the final state
-                    await _note_only(deps, data, note or SAVE_APPROVE_NOTE)
-                else:
-                    await _restore(deps, data, note or SAVE_APPROVE_NOTE)
+                    outcome = await _approve_flow(deps, data, ref, progress)
+                except asyncio.CancelledError:  # shutdown: do not leave "Working on it..."
+                    await _best_effort(_approve_cancelled(deps, data, progress))
+                    _log_click("approve", ref.draft_id, "cancelled", started)
+                    raise
         except Exception as exc:  # the lock itself failed: nothing was edited
             log.error("review_task_failed", extra={"error": type(exc).__name__})
         _log_click("approve", ref.draft_id, outcome, started)
+
+
+async def _approve_flow(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
+                        progress: _Progress) -> str:  # fmt: skip
+    """Check, write, signal and the final message edit. Every path that ends after the Working
+    edit leaves a non-Working message: approved, the stored final state, or the original."""
+    try:
+        outcome, note, final = await _approve_locked(deps, data, ref, progress)
+    except Exception as exc:  # never leave the message on "Working on it..."
+        log.error("review_task_failed", extra={"error": type(exc).__name__})
+        outcome, note, final = "save_failed", SAVE_APPROVE_NOTE, None
+    if final is not None:
+        await _show_approved(deps, data, *final)
+    elif outcome in TERMINAL_REFUSALS and progress.working:
+        await _show_terminal(deps, data, ref, outcome, note or SAVE_APPROVE_NOTE)
+    elif outcome in TERMINAL_REFUSALS:  # the message already shows the final state
+        await _note_only(deps, data, note or SAVE_APPROVE_NOTE)
+    else:
+        await _restore(deps, data, note or SAVE_APPROVE_NOTE)
+    return outcome
+
+
+async def _best_effort(coro: Coroutine[Any, Any, None]) -> None:
+    """Run cleanup work after a cancel: shielded (a second cancel cannot cut it) and bounded."""
+    task = asyncio.ensure_future(coro)
+    try:
+        await asyncio.wait_for(asyncio.shield(task), CANCEL_CLEANUP_TIMEOUT)
+    except Exception as exc:  # includes the timeout: the cleanup is a courtesy
+        log.warning("review_cleanup_failed", extra={"error": type(exc).__name__})
+
+
+async def _committed[T](commit: asyncio.Future[T] | None) -> T | None:
+    """The result of the critical section once it has finished (waits a bounded time for one
+    that is still running; it is never cancelled). None when it has not run or did not finish."""
+    if commit is None:
+        return None
+    if not commit.done():
+        await asyncio.wait({commit}, timeout=CANCEL_COMMIT_WAIT)
+    if commit.done() and not commit.cancelled() and commit.exception() is None:
+        return commit.result()
+    return None
+
+
+async def _approve_cancelled(deps: WebDeps, data: dict[str, Any], progress: _Progress) -> None:
+    """After a cancel: a write that happened stays (and its message shows it); otherwise the
+    original message comes back with a restart note. Nothing was edited before Working."""
+    result = await _committed(progress.commit)
+    if result is not None and result[2] is not None:
+        await _show_approved(deps, data, *result[2])
+    elif progress.working:
+        note = result[1] if result is not None and result[1] else RESTART_APPROVE_NOTE
+        await _restore(deps, data, note)
 
 
 async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> str | None:
@@ -258,6 +307,7 @@ async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> 
 @dataclass
 class _Progress:
     working: bool = False  # the message was replaced by "Working on it..."
+    commit: asyncio.Future[Any] | None = None  # the write (+ signal): a cancel never cuts it
 
 
 async def _approve_locked(
@@ -276,7 +326,6 @@ async def _approve_locked(
         progress.working = True
         await _post_to_response_url(deps, data, _working_body(data))
     draft = loaded.draft
-    user_id = user_id_of(data)
     already = draft.review_status is ReviewStatus.APPROVED and draft.approved
     if not already:
         changed = await _fresh(deps, ref, draft, reject=False)
@@ -286,6 +335,18 @@ async def _approve_locked(
             log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
                                                  "action": "approve"})  # fmt: skip
             return f"refused:{changed}", NOTES.get(changed, NOTES["stale"]), None
+    # The write and the signal run as one shielded unit: a cancel (shutdown) cannot stop
+    # between them. A retried click is idempotent, so a half-done unit is safe to repeat.
+    progress.commit = asyncio.ensure_future(_commit_approval(deps, data, ref, draft, already))
+    return await asyncio.shield(progress.commit)
+
+
+async def _commit_approval(
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef, draft: Draft, already: bool
+) -> tuple[str, str | None, tuple[str, datetime] | None]:
+    """The critical section of Approve: the store write, then the idempotent signal."""
+    user_id = user_id_of(data)
+    if not already:
         try:
             updated = approved_update(draft, user_id, deps.now())
             await asyncio.to_thread(deps.store.update_draft, updated)
@@ -501,9 +562,14 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
     user_id = user_id_of(data)
     with log_context(company_id=ref.company_id, stage="review"):
         label: str | None = None
+        progress = _Progress()
         try:
             async with deps.review_locks.hold(ref.draft_id):
-                outcome, note, label = await _reject_locked(deps, data, ref, reason)
+                outcome, note, label = await _reject_locked(deps, data, ref, reason, progress)
+        except asyncio.CancelledError:  # shutdown: tell the submitter, keep a finished write
+            await _best_effort(_reject_cancelled(deps, progress, channel, ts, user_id, reason))
+            _log_click("reject_submit", ref.draft_id, "cancelled", started)
+            raise
         except Exception as exc:  # the user still hears about it
             log.error("review_task_failed", extra={"error": type(exc).__name__})
             outcome, note = "save_failed", SAVE_REJECT_NOTE
@@ -514,8 +580,20 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
         _log_click("reject_submit", ref.draft_id, outcome, started)
 
 
+async def _reject_cancelled(deps: WebDeps, progress: _Progress, channel: str, ts: str,
+                            user_id: str, reason: str) -> None:  # fmt: skip
+    """After a cancel: a rejection that was written stays (and its message shows it);
+    otherwise the submitter is told to open the form again."""
+    result = await _committed(progress.commit)
+    if result is not None and result[2] is not None:
+        await _show_rejected(deps, channel, ts, user_id, reason, result[2])
+    else:
+        note = result[1] if result is not None and result[1] else RESTART_REJECT_NOTE
+        await _tell(deps, channel, user_id, note)
+
+
 async def _reject_locked(
-    deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str, progress: _Progress
 ) -> tuple[str, str | None, str | None]:
     """(outcome, note for a failure, channel label when rejected). Holds the draft's lock."""
     checked = await _check(deps, ref, reject=True)
@@ -533,15 +611,25 @@ async def _reject_locked(
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
                                              "action": "reject_submit"})  # fmt: skip
         return f"refused:{changed}", NOTES.get(changed, NOTES["stale"]), None
+    progress.commit = asyncio.ensure_future(
+        _commit_rejection(deps, data, ref, loaded.draft, reason)
+    )
+    return await asyncio.shield(progress.commit)  # a cancel cannot cut the write
+
+
+async def _commit_rejection(
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef, draft: Draft, reason: str
+) -> tuple[str, str | None, str | None]:
+    """The critical section of Reject: the store write."""
     try:
-        updated = rejected_update(loaded.draft, user_id_of(data), deps.now(), reason)
+        updated = rejected_update(draft, user_id_of(data), deps.now(), reason)
         await asyncio.to_thread(deps.store.update_draft, updated)
     except (OutreachError, ValueError) as exc:
         log.error("review_write_failed", extra={"draft_id": ref.draft_id,
                                                 "error": type(exc).__name__})  # fmt: skip
         return "save_failed", SAVE_REJECT_NOTE, None
     log.info("draft_rejected", extra={"draft_id": ref.draft_id})
-    return "rejected", None, CHANNEL_LABELS[loaded.draft.channel]
+    return "rejected", None, CHANNEL_LABELS[draft.channel]
 
 
 async def _tell(deps: WebDeps, channel: str, user_id: str, note: str) -> None:

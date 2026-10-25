@@ -40,7 +40,7 @@ from outreach.workers.client import TemporalSettings
 log = logging.getLogger(__name__)
 
 WEBHOOK_ALERT_CLASSES = ("human",)
-SHUTDOWN_WAIT = 8.0  # seconds the shutdown waits for pending review tasks
+SHUTDOWN_WAIT = 15.0  # seconds the shutdown waits for pending review tasks (a Reject can take ~8)
 
 
 def _now() -> datetime:

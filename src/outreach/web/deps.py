@@ -62,7 +62,7 @@ class TaskRegistry:
         while self._tasks:
             left = None if deadline is None else max(0.0, deadline - loop.time())
             await asyncio.wait(set(self._tasks), timeout=left)
-            if left == 0.0:
+            if deadline is not None and loop.time() >= deadline:
                 break
         leftover = list(self._tasks)
         for task in leftover:

@@ -79,3 +79,40 @@ async def test_shutdown_waits_for_pending_tasks_and_closes_the_slack_client(
         asyncio.get_running_loop().call_later(0.05, gate.set)
     assert finished == ["done"]
     assert web.slack_views.closed is True
+
+
+async def test_drain_waits_for_tasks_that_finish_inside_the_window() -> None:
+    tasks = TaskRegistry()
+    done: list[str] = []
+
+    async def quick() -> None:
+        await asyncio.sleep(0.05)
+        done.append("quick")
+
+    tasks.spawn(quick())
+    await tasks.drain(timeout=2.0)
+    assert done == ["quick"]
+
+
+async def test_drain_cancels_a_slow_task_and_waits_for_its_cleanup() -> None:
+    tasks = TaskRegistry()
+    cleaned: list[str] = []
+
+    async def slow() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # best-effort restore
+            cleaned.append("restored")
+            raise
+
+    tasks.spawn(slow())
+    await tasks.drain(timeout=0.05)
+    assert cleaned == ["restored"]
+    assert tasks.pending == 0
+
+
+def test_shutdown_wait_is_bounded_but_long_enough_for_a_reject() -> None:
+    from outreach.web.app import SHUTDOWN_WAIT
+
+    assert 10.0 <= SHUTDOWN_WAIT <= 30.0

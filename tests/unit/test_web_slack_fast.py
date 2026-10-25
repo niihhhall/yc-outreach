@@ -492,3 +492,125 @@ def test_reject_click_with_an_unknown_refusal_code_falls_back_to_the_missing_not
     ((_, body),) = web.slack_update.calls
     assert body["response_type"] == "ephemeral"
     assert "no longer exists" in body["text"]
+
+
+# ---------- shutdown cancels a task mid-flight (MARKEYE-92 B2 review) ----------
+
+
+@contextmanager
+def stalled(web: Web, name: str, *, on_call: int = 1) -> Iterator[threading.Event]:
+    """The `on_call`-th call of store.<name> waits on the returned event."""
+    gate = threading.Event()
+    real = getattr(web.store, name)
+    count = [0]
+
+    def wrapped(*a: Any, **kw: Any) -> Any:
+        count[0] += 1
+        if count[0] == on_call:
+            gate.wait(5)
+        return real(*a, **kw)
+
+    setattr(web.store, name, wrapped)
+    try:
+        yield gate
+    finally:
+        gate.set()
+
+
+async def _until(check: Any, seconds: float = 3.0) -> None:
+    end = asyncio.get_running_loop().time() + seconds
+    while not check():
+        assert asyncio.get_running_loop().time() < end, "condition not reached"
+        await asyncio.sleep(0.01)
+
+
+def _messages(web: Web) -> list[str]:
+    return [json.dumps(c[1].get("blocks", c[1].get("text"))) for c in web.slack_update.calls]
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_the_write_restores_the_original_message(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    with stalled(web, "get_draft", on_call=2):  # the re-read in _fresh stalls
+        await approve_draft(deps, click_data("approve_draft", value), value)
+        await _until(lambda: len(web.slack_update.calls) == 1)  # Working is shown
+        await deps.tasks.drain(timeout=0.05)  # shutdown: the task is cancelled
+    assert deps.tasks.pending == 0
+    last = web.slack_update.calls[-1][1]
+    assert last["replace_original"] is True
+    assert "The service restarted, press Approve again" in json.dumps(last["blocks"][0])
+    assert last["blocks"][1:] == ORIGINAL_BLOCKS
+    assert seed.draft.approved is False
+    assert web.signaler.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_the_write_lets_it_finish_and_shows_approved(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    with stalled(web, "update_draft") as gate:
+        await approve_draft(deps, click_data("approve_draft", value), value)
+        await _until(lambda: len(web.slack_update.calls) == 1)
+        await asyncio.sleep(0.1)  # the write is now in flight
+        asyncio.get_running_loop().call_later(0.2, gate.set)
+        await deps.tasks.drain(timeout=0.05)
+    assert seed.draft.approved is True  # the write that started is never undone
+    assert len(web.signaler.calls) == 1  # and the signal that follows it is not skipped
+    messages = _messages(web)
+    assert "Working on it..." not in messages[-1]
+    assert f"Approved by <@{APPROVER}>" in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_a_slow_signal_keeps_the_saved_approval(web: Web) -> None:
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+    release = asyncio.Event()
+    real = web.signaler.signal
+
+    async def slow(*a: Any, **kw: Any) -> Any:
+        await release.wait()
+        return await real(*a, **kw)
+
+    web.signaler.signal = slow  # type: ignore[method-assign]
+    await approve_draft(deps, click_data("approve_draft", value), value)
+    await _until(lambda: seed.draft.approved)  # written, the signal is pending
+    asyncio.get_running_loop().call_later(0.1, release.set)
+    await deps.tasks.drain(timeout=0.05)
+    assert len(web.signaler.calls) == 1
+    assert "Working on it..." not in _messages(web)[-1]
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_the_reject_write_tells_the_submitter(web: Web) -> None:
+    seed = Seed(web)
+    deps = web.app.state.deps
+    data = submit_data(seed)
+    with stalled(web, "get_draft", on_call=2):  # the second load (_fresh) stalls
+        await reject_submission(deps, data)
+        await asyncio.sleep(0.1)
+        await deps.tasks.drain(timeout=0.05)
+    assert deps.tasks.pending == 0
+    ((_, user, text),) = web.slack_views.ephemerals
+    assert user == APPROVER
+    assert "The service restarted, open the form again" in text
+    assert seed.draft.review_status is not ReviewStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_the_reject_write_finishes_it_and_edits_the_message(
+    web: Web,
+) -> None:
+    seed = Seed(web)
+    deps = web.app.state.deps
+    data = submit_data(seed)
+    with stalled(web, "update_draft") as gate:
+        await reject_submission(deps, data)
+        await asyncio.sleep(0.2)  # the write is now in flight
+        asyncio.get_running_loop().call_later(0.2, gate.set)
+        await deps.tasks.drain(timeout=0.05)
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert web.slack_views.ephemerals == []
+    ((_, _, _, blocks),) = web.slack_views.updates
+    assert "Rejected by" in json.dumps(blocks)
