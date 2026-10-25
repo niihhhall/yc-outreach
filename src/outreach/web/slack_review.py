@@ -215,7 +215,7 @@ async def approve_draft(deps: WebDeps, data: dict[str, Any], value: object,
 async def _approve_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
                         started: float) -> None:  # fmt: skip
     with log_context(company_id=ref.company_id, stage="review"):
-        outcome = "save_failed"
+        outcome = "lock_failed"  # only the lock can fail before _approve_flow sets it
         try:  # check, write, signal AND the message edit run under the draft's lock, so a
             # click queued behind a Reject cannot overwrite the rejection with its stale copy
             async with deps.review_locks.hold(ref.draft_id):

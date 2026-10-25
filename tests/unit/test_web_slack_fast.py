@@ -557,6 +557,23 @@ def test_review_click_outcomes(web: Web, caplog: pytest.LogCaptureFixture, case:
     assert [c["outcome"] for c in review_clicks(caplog)] == [case]
 
 
+def test_a_lock_failure_is_logged_as_lock_failed_not_save_failed(
+    web: Web, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web)
+    value = seed.value
+    locks = web.app.state.deps.review_locks
+
+    def broken(_draft_id: str) -> Any:
+        raise RuntimeError("lock unavailable")
+
+    monkeypatch.setattr(locks, "hold", broken)
+    with caplog.at_level(logging.INFO):
+        post(web, click_body("approve_draft", value))
+    assert [c["outcome"] for c in review_clicks(caplog)] == ["lock_failed"]
+    assert seed.draft.approved is False
+
+
 def test_slow_handler_warning(web: Web, caplog: pytest.LogCaptureFixture,
                               monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     seed = Seed(web)
