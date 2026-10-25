@@ -125,6 +125,8 @@ services:
         sync: false
       - key: SLACK_APPROVER_IDS
         sync: false
+      - key: SLACK_BOT_TOKEN      # views.open and chat.update for the Reject form
+        sync: false
       - key: WEBHOOK_SECRET       # Context.dev monitor webhook secret
         sync: false
       - key: DASHBOARD_USER
