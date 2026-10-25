@@ -36,6 +36,7 @@ from outreach.domain.enums import ReviewStatus
 from outreach.domain.models import Draft, Founder
 from outreach.domain.review import (
     DraftRef,
+    ReviewAction,
     approved_update,
     content_hash,
     parse_draft_value,
@@ -71,6 +72,11 @@ NOTES: Final = {
     "changes_requested": "Changes were requested for that draft. Nothing changed.",
     "stale": "The draft changed after this message was posted. Use the newest message.",
     "already_reviewed": "That draft was already approved. Nothing changed.",
+    "round_limit": (
+        "This draft reached 3 change rounds. It is in the human queue: edit it in Airtable."
+    ),
+    "not_rejected": "That draft is not rejected. Nothing changed.",
+    "nothing_to_retry": "There is no redraft to retry for that draft. Nothing changed.",
 }
 NO_BOT_NOTE: Final = "SLACK_BOT_TOKEN is not set on the web service, so the form cannot open."
 FORM_FAILED_NOTE: Final = "The reject form could not be opened. Press Reject again."
@@ -113,7 +119,9 @@ def _load(deps: WebDeps, ref: DraftRef) -> Loaded:
     return Loaded(draft, founder, suppressed)
 
 
-async def check(deps: WebDeps, ref: DraftRef, *, reject: bool) -> tuple[Loaded, str | None] | None:
+async def check(
+    deps: WebDeps, ref: DraftRef, *, action: ReviewAction
+) -> tuple[Loaded, str | None] | None:
     """(loaded, refusal code) or None when the store could not be read."""
     try:
         loaded = await asyncio.to_thread(_load, deps, ref)
@@ -121,7 +129,7 @@ async def check(deps: WebDeps, ref: DraftRef, *, reject: bool) -> tuple[Loaded, 
         log.error("review_load_failed", extra={"error": type(exc).__name__})
         return None
     code = refusal(loaded.draft, loaded.founder, ref, suppressed=loaded.suppressed,
-                   reject=reject)  # fmt: skip
+                   action=action)  # fmt: skip
     return loaded, code
 
 
@@ -302,12 +310,12 @@ async def _approve_cancelled(deps: WebDeps, data: dict[str, Any], progress: Prog
         await _restore(deps, data, note)
 
 
-async def fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> str | None:
+async def fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, action: ReviewAction) -> str | None:
     """Second layer: re-read the draft right before the write and refuse when it is no longer
     what the first read saw. Airtable has no conditional update, so a change made outside this
     process (an edit, a gate re-run) between the read and the write can only be caught here.
     The Slice C redraft runs in the worker process and will need its own guard."""
-    again = await check(deps, ref, reject=reject)
+    again = await check(deps, ref, action=action)
     if again is None:
         return "unreadable"
     loaded, code = again
@@ -337,7 +345,7 @@ async def _approve_locked(
     deps: WebDeps, data: dict[str, Any], ref: DraftRef, progress: Progress
 ) -> tuple[str, str | None, tuple[str, datetime] | None]:
     """(outcome, note for a failure, (by, at) for the final state). Holds the draft's lock."""
-    checked = await check(deps, ref, reject=False)
+    checked = await check(deps, ref, action="approve")
     if checked is None:
         return "load_failed", LOAD_FAILED_NOTE, None
     loaded, code = checked
@@ -351,7 +359,7 @@ async def _approve_locked(
     draft = loaded.draft
     already = draft.review_status is ReviewStatus.APPROVED and draft.approved
     if not already:
-        changed = await fresh(deps, ref, draft, reject=False)
+        changed = await fresh(deps, ref, draft, action="approve")
         if changed == "unreadable":
             return "load_failed", LOAD_FAILED_NOTE, None
         if changed is not None:
@@ -402,7 +410,7 @@ async def _show_terminal(deps: WebDeps, data: dict[str, Any], ref: DraftRef, out
     """The draft reached a final state after the Working edit: show that state, never Working.
     Built from the stored review; when it cannot be read, the original message with the note."""
     try:
-        checked = await check(deps, ref, reject=False)
+        checked = await check(deps, ref, action="approve")
     except Exception as exc:  # a store read, not Slack: log it as such, then restore
         log.warning("review_final_read_failed", extra={"error": type(exc).__name__})
         checked = None
@@ -525,7 +533,7 @@ async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
             outcome = "form_failed"
         else:
             try:
-                checked = await check(deps, ref, reject=True)
+                checked = await check(deps, ref, action="reject")
                 if checked is None:
                     await _note_only(deps, data, LOAD_FAILED_NOTE)
                     outcome = "load_failed"
@@ -644,7 +652,7 @@ async def _reject_locked(
     deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str, progress: Progress
 ) -> tuple[str, str | None, str | None]:
     """(outcome, note for a failure, channel label when rejected). Holds the draft's lock."""
-    checked = await check(deps, ref, reject=True)
+    checked = await check(deps, ref, action="reject")
     if checked is None:
         return "load_failed", LOAD_FAILED_NOTE, None
     loaded, code = checked
@@ -652,7 +660,7 @@ async def _reject_locked(
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
                                              "action": "reject_submit"})  # fmt: skip
         return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
-    changed = await fresh(deps, ref, loaded.draft, reject=True)
+    changed = await fresh(deps, ref, loaded.draft, action="reject")
     if changed == "unreadable":
         return "load_failed", LOAD_FAILED_NOTE, None
     if changed is not None:

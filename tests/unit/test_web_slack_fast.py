@@ -234,7 +234,7 @@ def _after_working(web: Web, monkeypatch: pytest.MonkeyPatch, seed: Seed, case: 
     """The draft reaches a final state AFTER the Working edit, and `_fresh` reports it."""
     from outreach.web import slack_review
 
-    async def fresh(deps: Any, ref: Any, seen: Any, *, reject: bool) -> str:
+    async def fresh(deps: Any, ref: Any, seen: Any, *, action: Any) -> str:
         if case == "rejected":
             web.store.update_draft(seed.draft.model_copy(update={
                 "review_status": ReviewStatus.REJECTED, "review_note": "too long",
@@ -284,7 +284,7 @@ def test_final_state_shows_what_the_store_holds_not_the_reported_outcome(
     seed = Seed(web)
     value = seed.value
 
-    async def fresh(deps: Any, ref: Any, seen: Any, *, reject: bool) -> str:
+    async def fresh(deps: Any, ref: Any, seen: Any, *, action: Any) -> str:
         if stored == "rejected":
             web.store.update_draft(seed.draft.model_copy(update={
                 "review_status": ReviewStatus.REJECTED, "review_note": "too long",
@@ -346,9 +346,9 @@ def test_rejected_after_working_with_an_unreadable_store_restores_the_original(
     real = slack_review.check
     calls: list[int] = []
 
-    async def check(deps: Any, ref: Any, *, reject: bool) -> Any:
+    async def check(deps: Any, ref: Any, *, action: Any) -> Any:
         calls.append(1)
-        return None if len(calls) >= 2 else await real(deps, ref, reject=reject)
+        return None if len(calls) >= 2 else await real(deps, ref, action=action)
 
     monkeypatch.setattr(slack_review, "check", check)
     assert post(web, click_body("approve_draft", value)).status_code == 200
@@ -638,11 +638,11 @@ def test_a_store_read_failure_in_the_final_edit_is_not_logged_as_slack(
     real = slack_review.check
     calls: list[int] = []
 
-    async def check(deps: Any, ref: Any, *, reject: bool) -> Any:
+    async def check(deps: Any, ref: Any, *, action: Any) -> Any:
         calls.append(1)
         if len(calls) == 2:  # the re-read in _show_terminal
             raise RuntimeError("store broke")
-        return await real(deps, ref, reject=reject)
+        return await real(deps, ref, action=action)
 
     monkeypatch.setattr(slack_review, "check", check)
     with caplog.at_level(logging.WARNING):
