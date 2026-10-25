@@ -51,7 +51,8 @@ class RevisionResult:
 
 
 def _seen(d: Draft) -> tuple[object, ...]:
-    return (d.review_status, d.review_round, content_hash(d))
+    """What a change under the redraft is judged by (the note too: a newer one is kept)."""
+    return (d.review_status, d.review_round, content_hash(d), d.review_note)
 
 
 class Reviser:

@@ -215,6 +215,25 @@ def test_stale_between_reads_is_skipped() -> None:
     assert w.store.writes == []
 
 
+def test_note_edited_during_the_llm_call_is_stale() -> None:
+    """Review (Macroscope): a newer review_note typed in Airtable while the LLM runs must not
+    be cleared by a redraft made from the older note."""
+    w = World()
+    real = w.store.get_draft
+    reads: list[int] = []
+
+    def note_edited_on_second_read(draft_id: str) -> Draft:
+        d = real(draft_id)
+        reads.append(1)
+        if draft_id == w.draft_id and len(reads) == 2:
+            return d.model_copy(update={"review_note": "Actually keep it long."})
+        return d
+
+    w.store.get_draft = note_edited_on_second_read  # type: ignore[method-assign]
+    assert w.revise().outcome == "skipped:stale"
+    assert w.store.writes == []
+
+
 @pytest.mark.parametrize("case", ["sent", "suppressed", "round_limit", "no_offer",
                                   "not_requested"])  # fmt: skip
 def test_skips_write_nothing(case: str) -> None:
