@@ -230,6 +230,70 @@ def test_refused_approve_explains_itself_without_overwriting_final_states(
     assert seed.draft.approved is False
 
 
+def _after_working(web: Web, monkeypatch: pytest.MonkeyPatch, seed: Seed, case: str) -> None:
+    """The draft reaches a final state AFTER the Working edit, and `_fresh` reports it."""
+    from outreach.web import slack_review
+
+    async def fresh(deps: Any, ref: Any, seen: Any, *, reject: bool) -> str:
+        if case == "rejected":
+            web.store.update_draft(seed.draft.model_copy(update={
+                "review_status": ReviewStatus.REJECTED, "review_note": "too long",
+                "reviewed_by": "U1AAA", "reviewed_at": NOW}))  # fmt: skip
+        elif case == "sent":
+            web.store.update_draft(seed.draft.model_copy(update={
+                "sent_at": NOW, "sent_from": "a@b.co"}))  # fmt: skip
+        else:
+            web.store.update_draft(seed.draft.model_copy(update={
+                "approved": True, "review_status": ReviewStatus.APPROVED,
+                "reviewed_by": "U2BBB", "reviewed_at": NOW}))  # fmt: skip
+        return {"rejected": "rejected", "sent": "sent", "approved": "already_reviewed"}[case]
+
+    monkeypatch.setattr(slack_review, "_fresh", fresh)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [("rejected", "Rejected by <@U1AAA>: too long"), ("sent", "Already sent"),
+     ("approved", "Approved by <@U2BBB>")],
+)  # fmt: skip
+def test_final_state_after_the_working_edit_never_leaves_working(
+    web: Web, monkeypatch: pytest.MonkeyPatch, case: str, expected: str
+) -> None:
+    seed = Seed(web)
+    value = seed.value
+    _after_working(web, monkeypatch, seed, case)
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    (_, working), (_, last) = web.slack_update.calls
+    assert "Working on it..." in json.dumps(working["blocks"])
+    assert last["replace_original"] is True
+    assert "Working on it..." not in json.dumps(last["blocks"])
+    assert expected in json.dumps(last["blocks"])
+    assert all(b["type"] != "actions" for b in last["blocks"])
+    assert web.signaler.calls == []
+
+
+def test_rejected_after_working_with_an_unreadable_store_restores_the_original(
+    web: Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+    value = seed.value
+    _after_working(web, monkeypatch, seed, "rejected")
+    real = slack_review._check
+    calls: list[int] = []
+
+    async def check(deps: Any, ref: Any, *, reject: bool) -> Any:
+        calls.append(1)
+        return None if len(calls) >= 2 else await real(deps, ref, reject=reject)
+
+    monkeypatch.setattr(slack_review, "_check", check)
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    last = web.slack_update.calls[-1][1]
+    assert "Working on it..." not in json.dumps(last["blocks"])
+    assert last["blocks"][1:] == ORIGINAL_BLOCKS
+
+
 def test_a_restored_message_does_not_stack_notes(web: Web) -> None:
     seed = Seed(web)
     value = seed.value

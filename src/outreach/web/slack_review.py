@@ -215,13 +215,16 @@ async def _approve_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
         try:  # check, write, signal AND the message edit run under the draft's lock, so a
             # click queued behind a Reject cannot overwrite the rejection with its stale copy
             async with deps.review_locks.hold(ref.draft_id):
+                progress = _Progress()
                 try:
-                    outcome, note, final = await _approve_locked(deps, data, ref)
+                    outcome, note, final = await _approve_locked(deps, data, ref, progress)
                 except Exception as exc:  # never leave the message on "Working on it..."
                     log.error("review_task_failed", extra={"error": type(exc).__name__})
                     outcome, note, final = "save_failed", SAVE_APPROVE_NOTE, None
                 if final is not None:
                     await _show_approved(deps, data, *final)
+                elif outcome in TERMINAL_REFUSALS and progress.working:
+                    await _show_terminal(deps, data, ref, outcome, note or SAVE_APPROVE_NOTE)
                 elif outcome in TERMINAL_REFUSALS:  # the message already shows the final state
                     await _note_only(deps, data, note or SAVE_APPROVE_NOTE)
                 else:
@@ -252,8 +255,13 @@ async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> 
     return None
 
 
+@dataclass
+class _Progress:
+    working: bool = False  # the message was replaced by "Working on it..."
+
+
 async def _approve_locked(
-    deps: WebDeps, data: dict[str, Any], ref: DraftRef
+    deps: WebDeps, data: dict[str, Any], ref: DraftRef, progress: _Progress
 ) -> tuple[str, str | None, tuple[str, datetime] | None]:
     """(outcome, note for a failure, (by, at) for the final state). Holds the draft's lock."""
     checked = await _check(deps, ref, reject=False)
@@ -265,6 +273,7 @@ async def _approve_locked(
                                              "action": "approve"})  # fmt: skip
         return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
     if _original_blocks(data) is not None:  # only now: a refused click must not touch the message
+        progress.working = True
         await _post_to_response_url(deps, data, _working_body(data))
     draft = loaded.draft
     user_id = user_id_of(data)
@@ -302,6 +311,34 @@ async def _approve_locked(
         else:  # only a delivered signal is cached; a later click retries otherwise
             _mark_signalled(deps, ref.draft_id)
     return ("already_approved" if already else "approved"), None, (by, at)
+
+
+async def _show_terminal(deps: WebDeps, data: dict[str, Any], ref: DraftRef, outcome: str,
+                         note: str) -> None:  # fmt: skip
+    """The draft reached a final state after the Working edit: show that state, never Working.
+    Built from the stored review; when it cannot be read, the original message with the note."""
+    try:
+        checked = await _check(deps, ref, reject=False)
+        draft = checked[0].draft if checked is not None else None
+        header = _header(data)
+        text: str | None = None
+        if outcome == "refused:sent":
+            text = "Already sent"
+        elif draft is not None and outcome == "refused:rejected":
+            text = f"Rejected by <@{draft.reviewed_by or 'unknown'}>: " + _escape(
+                (draft.review_note or "")[:REASON_SHOWN]
+            )
+        elif draft is not None and draft.reviewed_at is not None:
+            text = (f"Approved by <@{draft.reviewed_by or 'unknown'}> at "
+                    f"{slack_when(draft.reviewed_at.timestamp())}")  # fmt: skip
+        if text is not None:
+            body = {"replace_original": True, "text": header,
+                    "blocks": reviewed_blocks(header, text)}  # fmt: skip
+            await _post_to_response_url(deps, data, body)
+            return
+    except Exception as exc:  # fall through to the restore
+        log.warning("slack_update_failed", extra={"error": type(exc).__name__})
+    await _restore(deps, data, note)
 
 
 async def _show_approved(deps: WebDeps, data: dict[str, Any], by: str, at: datetime) -> None:
