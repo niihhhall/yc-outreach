@@ -18,6 +18,8 @@ import pytest
 from scripts import linear_graphql
 from scripts import review_to_linear as rtl
 
+from tests.unit.test_review_to_linear import FakeGitHub, FakeLinear
+
 ROOT = Path(__file__).resolve().parents[2]
 FX = ROOT / "tests" / "fixtures" / "review_to_linear"
 REPO = "niihhhall/yc-outreach"
@@ -453,6 +455,124 @@ def test_mention_lookup_error_posts_without_mention(
     assert "alert_user_lookup_failed" in out.out
     for value in (USER_ID, USER_EMAIL, BOT):
         assert value not in out.out + out.err
+
+
+# Review comments are the alerts
+
+SHA24 = "bd8c983a60cf9b650a2c1ca5bd6da8f16806be57"
+SHA6 = "fe15a9f423926ae47828d518ece2f4654d82bdd5"
+PR24_URL = f"https://github.com/{REPO}/pull/24"
+
+
+def test_alex_alert_text_pr24() -> None:
+    url = f"{PR24_URL}#issuecomment-501"
+    r = rtl.parse_alex(fx("alex_pr24.md"), 501, url)
+    assert r is not None
+    body = rtl.build_body(r, 24, "B2 fast clicks", PR24_URL, REPO, mention=MENTION)
+    lines = body.splitlines()
+    assert lines[0] == f"{MENTION} Alex on PR #24 (bd8c983): 4/5, P1 0, P2 1"
+    assert "No P1 findings." in lines
+    assert f"PR: {PR24_URL} (B2 fast clicks)" in lines
+    assert lines[-1] == f"review-to-linear: alex pr-24 {SHA24} r6"
+
+
+def test_review_alert_without_mention_starts_with_headline() -> None:
+    r = rtl.parse_alex(fx("alex_pr24.md"), 501, "u")
+    assert r is not None
+    body = rtl.build_body(r, 24, "t", PR24_URL, REPO)
+    assert body.startswith("Alex on PR #24 (bd8c983): 4/5, P1 0, P2 1\n")
+
+
+def fake_issue(identifier: str, bodies: tuple[str, ...] = ()) -> rtl.LinearIssue:
+    return rtl.LinearIssue(f"uuid-{identifier}", identifier, {}, bodies)
+
+
+def pr6_alex() -> list[dict[str, Any]]:
+    return [gh_comment(rtl.ALEX, fx("alex_pr6.md"), 10)]
+
+
+def posted(lin: FakeLinear, ident: str) -> tuple[str, ...]:
+    return lin.issues[ident].comment_bodies
+
+
+def test_sync_key_unchanged_so_old_posts_are_not_repeated() -> None:
+    old = (
+        "Alex review on PR #6: 3/5, 1 P1, 2 P2\n\nP1 findings:\n- x\n\n"
+        f"review-to-linear: alex pr-6 {SHA6} r1"
+    )
+    lin = FakeLinear(
+        {"MARKEYE-34": fake_issue("MARKEYE-34", (old,)), "MARKEYE-21": fake_issue("MARKEYE-21")}
+    )
+    gh = FakeGitHub(fxj("pr6.json"), pr6_alex())
+    assert rtl.sync(6, gh, lin, REPO) == 0
+    assert posted(lin, "MARKEYE-34") == (old,)
+    assert len(posted(lin, "MARKEYE-21")) == 1
+
+
+def test_key_match_is_a_whole_line() -> None:
+    # A key ending in r1 must not count as posted because a comment holds r10.
+    later = f"x\n\nreview-to-linear: alex pr-6 {SHA6} r10"
+    lin = FakeLinear({"MARKEYE-34": fake_issue("MARKEYE-34", (later,))})
+    p = fxj("pr6.json")
+    p["body"] = "Refs MARKEYE-34"
+    p["title"] = "run"
+    rtl.sync(6, FakeGitHub(p, pr6_alex()), lin, REPO)
+    assert len(posted(lin, "MARKEYE-34")) == 2
+
+
+def test_mention_resolved_once_and_only_when_posting() -> None:
+    calls: list[int] = []
+
+    def mention() -> str:
+        calls.append(1)
+        return MENTION
+
+    gh = FakeGitHub(
+        fxj("pr6.json"), [*pr6_alex(), gh_comment(rtl.GREPTILE, fx("greptile_pr6.md"), 11)]
+    )
+    lin = FakeLinear(
+        {"MARKEYE-34": fake_issue("MARKEYE-34"), "MARKEYE-21": fake_issue("MARKEYE-21")}
+    )
+    assert rtl.sync(6, gh, lin, REPO, mention=mention) == 0
+    assert calls == [1]
+    bodies = posted(lin, "MARKEYE-34") + posted(lin, "MARKEYE-21")
+    assert len(bodies) == 4
+    assert all(b.startswith(f"{MENTION} ") for b in bodies)
+
+    assert rtl.sync(6, gh, lin, REPO, mention=mention) == 0
+    assert calls == [1]  # everything already posted: no lookup
+
+
+def test_dry_run_never_resolves_mention(capsys: pytest.CaptureFixture[str]) -> None:
+    def mention() -> str:
+        raise AssertionError("dry run must not call Linear")
+
+    gh = FakeGitHub(fxj("pr6.json"), pr6_alex())
+    assert rtl.sync(6, gh, None, REPO, dry_run=True, mention=mention) == 0
+    assert "Alex on PR #6 (fe15a9f): 3/5, P1 1, P2 2" in capsys.readouterr().out
+
+
+def user_and_ok(query: str, variables: dict[str, Any]) -> Any:
+    if "query AlertUser(" in query:
+        return fxj("linear_user_by_id.json")
+    return linear_ok(query, variables)
+
+
+def comment_bodies(net: Net) -> list[str]:
+    return [c["variables"]["body"] for c in sent(net) if "commentCreate" in c["query"]]
+
+
+def test_main_posts_alert_with_mention_as_bot(env: pytest.MonkeyPatch) -> None:
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    env.setenv("LINEAR_ALERT_USER_ID", USER_ID)
+    net = Net(linear=user_and_ok)
+    assert rtl.main(["--pr", "6"], opener=net) == 0
+    bodies = comment_bodies(net)
+    assert len(bodies) == 2  # MARKEYE-34 and MARKEYE-21
+    assert all(
+        b.startswith(f"{MENTION} Alex on PR #6 (fe15a9f): 3/5, P1 1, P2 2\n") for b in bodies
+    )
+    assert sum("AlertUser" in q for q in net.queries()) == 1
 
 
 def test_auth_repr_hides_token() -> None:

@@ -273,12 +273,38 @@ def sync_key(review: Review, pr: int) -> str:
     return f"review-to-linear: {review.bot} pr-{pr} {ref} r{review.reviews_n or 0}"
 
 
-def build_body(review: Review, pr: int, pr_title: str, pr_url: str, repo: str) -> str:
-    lines = [
-        f"{DISPLAY[review.bot]} review on PR #{pr}: {review.score}/5, "
-        f"{review.p1} P1, {review.p2_count} P2",
-        "",
-    ]
+@dataclass(frozen=True)
+class Alert:
+    """One Linear comment: headline, detail lines, and the key line that makes it idempotent."""
+
+    key: str  # full last line, "review-to-linear: ..."
+    headline: str
+    lines: tuple[str, ...]
+    kind: str  # short log label (no names, no text from the PR)
+
+
+def render_alert(alert: Alert, mention: str = "") -> str:
+    """`<mention> <headline>`, the detail lines, then the key line; dashes made ASCII."""
+    first = f"{mention} {alert.headline}" if mention else alert.headline
+    return no_dashes("\n".join([first, "", *alert.lines, "", alert.key]))
+
+
+def is_posted(key: str, bodies: Iterable[str]) -> bool:
+    """True when some comment has the key as a whole line (r1 never matches r10)."""
+    return any(key == line.strip() for body in bodies for line in body.splitlines())
+
+
+def _commit_url(repo: str, sha: str) -> str:
+    return f"https://github.com/{repo}/commit/{sha}"
+
+
+def review_alert(review: Review, pr: int, pr_title: str, pr_url: str, repo: str) -> Alert:
+    at = f" ({review.commit[:7]})" if review.commit else ""
+    headline = (
+        f"{DISPLAY[review.bot]} on PR #{pr}{at}: {review.score}/5, "
+        f"P1 {review.p1}, P2 {review.p2_count}"
+    )
+    lines: list[str] = []
     if review.p1_titles:
         lines.append("P1 findings:")
         lines += [f"- {t}" for t in review.p1_titles]
@@ -286,10 +312,16 @@ def build_body(review: Review, pr: int, pr_title: str, pr_url: str, repo: str) -
         lines.append("No P1 findings.")
     lines += ["", f"PR: {pr_url} ({pr_title})"]
     if review.commit:
-        commit_url = f"https://github.com/{repo}/commit/{review.commit}"
-        lines.append(f"Reviewed commit: {review.commit[:7]} ({commit_url})")
-    lines += [f"Summary comment: {review.comment_url}", "", sync_key(review, pr)]
-    return no_dashes("\n".join(lines))
+        lines.append(f"Reviewed commit: {review.commit[:7]} ({_commit_url(repo, review.commit)})")
+    lines.append(f"Summary comment: {review.comment_url}")
+    kind = f"{review.bot} review ({review.score}/5, {review.p1} P1, {review.p2_count} P2)"
+    return Alert(sync_key(review, pr), headline, tuple(lines), kind)
+
+
+def build_body(
+    review: Review, pr: int, pr_title: str, pr_url: str, repo: str, mention: str = ""
+) -> str:
+    return render_alert(review_alert(review, pr, pr_title, pr_url, repo), mention)
 
 
 def _is_low(r: Review) -> bool:
@@ -677,13 +709,22 @@ def other_low_prs(
     return low
 
 
+MentionSource = str | Callable[[], str]
+
+
 def sync(
     pr_number: int,
     gh: GitHubLike,
     linear: LinearLike | None,
     repo: str,
     dry_run: bool = False,
+    mention: MentionSource = "",
 ) -> int:
+    """Post every alert for the PR that is not on its Linear issues yet, then sync the label.
+
+    `mention` (a string, or a callable resolved at most once, only when something is
+    posted) is put in front of every alert so Linear notifies that user.
+    """
     pr = gh.get_pr(pr_number)
     head = pr.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name")
@@ -696,20 +737,27 @@ def sync(
         return 0
     latest = latest_reviews(gh.list_issue_comments(pr_number))
     reviews = [r for r in latest.values() if r is not None]
-    if not reviews:
-        log(f"PR #{pr_number} has no scored bot review yet; skipping")
-        return 0
-    action = label_action(latest)
     title = str(pr.get("title") or "")
     url = str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr_number}")
-    bodies = [build_body(r, pr_number, title, url, repo) for r in reviews]
+    alerts = [review_alert(r, pr_number, title, url, repo) for r in reviews]
+    if not alerts:
+        log(f"PR #{pr_number} has nothing to post yet; skipping")
+        return 0
+    action = label_action(latest)
 
     if dry_run or linear is None:
         for ident in ids:
-            for body in bodies:
-                print(f"--- {ident}\n{body}\n")
+            for alert in alerts:
+                print(f"--- {ident}\n{render_alert(alert)}\n")
             print(f"--- {ident} label: {action}\n")
         return 0
+
+    resolved: list[str] = []
+
+    def mention_text() -> str:
+        if not resolved:
+            resolved.append(mention() if callable(mention) else mention)
+        return resolved[0]
 
     label_id: str | None = None
     open_pulls: list[dict[str, Any]] | None = None  # fetched once, only when removing
@@ -719,13 +767,12 @@ def sync(
         if issue is None:
             log(f"Linear issue {ident} not found; skipping it")
             continue
-        for r, body in zip(reviews, bodies, strict=True):
-            key = sync_key(r, pr_number)
-            if any(key in existing for existing in issue.comment_bodies):
-                log(f"{ident}: {r.bot} review already posted")
+        for alert in alerts:
+            if is_posted(alert.key, issue.comment_bodies):
+                log(f"{ident}: {alert.kind} already posted")
                 continue
-            linear.create_comment(issue.id, body)
-            log(f"{ident}: posted {r.bot} review ({r.score}/5, {r.p1} P1, {r.p2_count} P2)")
+            linear.create_comment(issue.id, render_alert(alert, mention_text()))
+            log(f"{ident}: posted {alert.kind}")
         has_label = LABEL_NAME in issue.labels
         if action == "add" and not has_label:
             label_id = label_id or linear.find_or_create_label()
@@ -784,7 +831,12 @@ def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen)
                 return 1
             secrets.append(auth.token)
             linear = LinearClient(auth.token, opener=opener, bearer=auth.bearer)
-        return sync(pr_number, gh, linear, repo, dry_run=args.dry_run)
+        bot = linear
+
+        def mention() -> str:
+            return resolve_mention(bot, env) if bot is not None else ""
+
+        return sync(pr_number, gh, linear, repo, dry_run=args.dry_run, mention=mention)
     except LinearError as e:
         print(f"Linear API error: {redact(str(e), secrets)}", file=sys.stderr)
         return 1
