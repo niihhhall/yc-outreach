@@ -438,6 +438,57 @@ def test_valid_submit_stores_then_edits_the_message(web: Web) -> None:
     assert web.slack_views.ephemerals == []
 
 
+EDIT_LOGS = ("review_message_edited", "review_message_not_edited")
+
+
+def _edits(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    return [r.__dict__ for r in caplog.records if r.getMessage() in EDIT_LOGS]
+
+
+def test_a_rejection_without_channel_or_ts_logs_that_the_message_was_not_edited(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The stored rejection stands, but a missing channel or ts must not skip the edit
+    silently: the log says the message was not edited, and why (ids and booleans only)."""
+    seed = Seed(web)
+    with caplog.at_level(logging.INFO):
+        post(web, submission_body(metadata(seed, channel="", ts=""), REASON))
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert web.slack_views.updates == []
+    [edit] = _edits(caplog)
+    assert edit["msg"] == "review_message_not_edited"
+    assert (edit["action"], edit["has_channel"], edit["has_ts"]) == ("reject", False, False)
+
+
+def test_every_message_edit_logs_its_result(web: Web, caplog: pytest.LogCaptureFixture) -> None:
+    seed = Seed(web)
+    with caplog.at_level(logging.INFO):
+        post(web, submission_body(metadata(seed), REASON))
+        other = Seed(web)
+        post(web, click_body("approve_draft", other.value))
+    got = [(e["msg"], e["action"], e["ok"]) for e in _edits(caplog)]
+    assert ("review_message_edited", "reject", True) in got
+    assert ("review_message_edited", "approve_working", True) in got
+    assert ("review_message_edited", "approve_final", True) in got
+
+
+def test_a_refused_message_edit_is_logged_with_its_slack_code(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    from outreach.web.slack_update import SlackEditError
+
+    async def refusing(url: str, body: dict[str, Any]) -> None:
+        raise SlackEditError("invalid_blocks")
+
+    web.app.state.deps.slack_update = refusing
+    seed = Seed(web)
+    with caplog.at_level(logging.INFO):
+        post(web, click_body("approve_draft", seed.value))
+    failed = [e for e in _edits(caplog) if e["ok"] is False]
+    assert failed
+    assert all(e["code"] == "invalid_blocks" for e in failed)
+
+
 def test_submit_on_an_already_rejected_draft_sends_a_note_and_writes_nothing(web: Web) -> None:
     seed = Seed(web)
     meta = metadata(seed)

@@ -49,7 +49,7 @@ from outreach.web.deps import WebDeps
 from outreach.web.responses import reply
 from outreach.web.settings import SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
-from outreach.web.slack_update import is_slack_response_url
+from outreach.web.slack_update import SlackEditError, is_slack_response_url
 from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
 log = logging.getLogger(__name__)
@@ -129,17 +129,32 @@ def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-async def _post_to_response_url(deps: WebDeps, data: dict[str, Any], body: dict[str, Any]) -> None:
+def _log_edit(action: str, ok: bool, code: str | None = None) -> None:
+    """One line per message edit: which edit and whether Slack applied it (never text)."""
+    log.log(logging.INFO if ok else logging.WARNING, "review_message_edited",
+            extra={"action": action, "ok": ok, "code": code})  # fmt: skip
+
+
+async def _post_to_response_url(
+    deps: WebDeps, data: dict[str, Any], body: dict[str, Any], action: str = "edit"
+) -> None:
     """Best-effort POST to the click's response_url (only hooks.slack.com/actions/)."""
     url = data.get("response_url")
     if not is_slack_response_url(url):
         if url is not None:
             log.warning("slack_update_skipped", extra={"reason": "foreign_response_url"})
+        log.warning("review_message_not_edited", extra={"action": action, "has_url": False})
         return
     try:
         await deps.slack_update(str(url), body)
+    except SlackEditError as exc:  # Slack said no: the message did not change
+        _log_edit(action, False, exc.code)
+        return
     except Exception as exc:  # never the URL, never a traceback
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
+        _log_edit(action, False, type(exc).__name__)
+        return
+    _log_edit(action, True)
 
 
 def _header(data: dict[str, Any]) -> str:
@@ -151,7 +166,8 @@ def _header(data: dict[str, Any]) -> str:
 async def _note_only(deps: WebDeps, data: dict[str, Any], note: str) -> None:
     """A private note to the clicker; the review message keeps its buttons."""
     await _post_to_response_url(deps, data, {"response_type": "ephemeral",
-                                             "replace_original": False, "text": note})  # fmt: skip
+                                             "replace_original": False, "text": note},
+                                "note")  # fmt: skip
 
 
 def _log_click(action: str, draft_id: str, outcome: str, started: float) -> None:
@@ -186,7 +202,7 @@ async def _restore(deps: WebDeps, data: dict[str, Any], note: str) -> None:
     top = {"type": "context", "block_id": NOTE_BLOCK_ID,
            "elements": [{"type": "mrkdwn", "text": note}]}  # fmt: skip
     await _post_to_response_url(deps, data, {"replace_original": True, "text": _header(data),
-                                             "blocks": [top, *blocks]})  # fmt: skip
+                                             "blocks": [top, *blocks]}, "restore")  # fmt: skip
 
 
 def user_id_of(data: dict[str, Any]) -> str:
@@ -330,7 +346,7 @@ async def _approve_locked(
         return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
     if _original_blocks(data) is not None:  # only now: a refused click must not touch the message
         progress.working = True
-        await _post_to_response_url(deps, data, _working_body(data))
+        await _post_to_response_url(deps, data, _working_body(data), "approve_working")
     draft = loaded.draft
     already = draft.review_status is ReviewStatus.APPROVED and draft.approved
     if not already:
@@ -411,7 +427,7 @@ async def _show_terminal(deps: WebDeps, data: dict[str, Any], ref: DraftRef, out
         if text is not None:
             body = {"replace_original": True, "text": header,
                     "blocks": reviewed_blocks(header, text)}  # fmt: skip
-            await _post_to_response_url(deps, data, body)
+            await _post_to_response_url(deps, data, body, "approve_final")
             return
     except Exception as exc:  # fall through to the restore
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
@@ -427,7 +443,7 @@ async def _show_approved(deps: WebDeps, data: dict[str, Any], by: str, at: datet
     except Exception as exc:  # best-effort
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
         return
-    await _post_to_response_url(deps, data, body)
+    await _post_to_response_url(deps, data, body, "approve_final")
 
 
 def _slack_id(value: object) -> str:
@@ -672,14 +688,21 @@ async def _tell(deps: WebDeps, channel: str, user_id: str, note: str) -> None:
 async def _show_rejected(
     deps: WebDeps, channel: str, ts: str, user_id: str, reason: str, label: str
 ) -> None:
-    """chat.update of the original review message (best-effort)."""
+    """chat.update of the original review message (best-effort, but never silent)."""
     if deps.slack_views is None or not channel or not ts:
+        log.warning("review_message_not_edited", extra={
+            "action": "reject", "has_channel": bool(channel), "has_ts": bool(ts),
+            "has_client": deps.slack_views is not None,
+        })  # fmt: skip
         return
     try:
         shown = _escape(reason[:REASON_SHOWN])
         header = f"{label} draft"
         note = f"Rejected by <@{user_id}>: {shown}"
-        await deps.slack_views.update_message(channel, ts, f"{header}: rejected",
-                                              reviewed_blocks(header, note))  # fmt: skip
+        ok = await deps.slack_views.update_message(channel, ts, f"{header}: rejected",
+                                                   reviewed_blocks(header, note))  # fmt: skip
     except Exception as exc:  # the rejection is stored; the edit is an extra
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
+        _log_edit("reject", False, type(exc).__name__)
+        return
+    _log_edit("reject", ok, None if ok else "chat_update_refused")

@@ -40,8 +40,34 @@ def is_slack_response_url(url: object) -> bool:
     )
 
 
+class SlackEditError(Exception):
+    """Slack answered the edit with {"ok": false}: the message did not change. `code` is
+    Slack's short error code (for example invalid_blocks), safe to log."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _refusal_code(resp: httpx.Response) -> str | None:
+    """Slack's error code when a 2xx answer still says {"ok": false}, else None. A plain
+    `ok` text body (the older answer) counts as success."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    if isinstance(data, dict) and data.get("ok") is False:
+        code = data.get("error")
+        return code if isinstance(code, str) and 0 < len(code) <= 40 else "unknown"
+    return None
+
+
 async def post_to_response_url(url: str, body: dict[str, Any]) -> None:
-    """POST the replacement message. Raises on a transport error or a non-2xx answer."""
+    """POST the replacement message. Raises on a transport error, a non-2xx answer, or a
+    2xx answer whose body says {"ok": false} (SlackEditError)."""
     async with httpx.AsyncClient(timeout=UPDATE_TIMEOUT, follow_redirects=False) as client:
         resp = await client.post(url, json=body)
         resp.raise_for_status()
+        code = _refusal_code(resp)
+        if code is not None:
+            raise SlackEditError(code)
