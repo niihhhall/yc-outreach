@@ -1,0 +1,39 @@
+---
+inclusion: always
+---
+# Build queue (source of truth after any chat summary)
+
+Set by the operator on 2026-10-24. Linear (project YC Outreach Pipeline) and this file are the record. If a chat summary and this file disagree, this file and Linear win. Read this file at the start of every session and after every summary, then tell the operator which item is next.
+
+Reminder for every session: items 1, 2 and 11 were added by the operator on purpose (Slack draft review, failure tracking, memory setup). Do not drop them. Do not create or cancel Linear issues unless the operator says so.
+
+## Order
+
+| # | Item | Linear | Note |
+|---|---|---|---|
+| 1 | Slack draft review: full draft in Slack, Approve ticks `approved` in the store | MARKEYE-92 | Removes the Airtable trip and the approval order mistake |
+| 2 | Failure tracking: run record per stage, Slack failure alert, troubleshooting guide, `outreach failures` | MARKEYE-91 | Ids only, no founder data in logs or alerts |
+| 3 | Atomic reply events (webhook and `sync-replies` must not insert the same reply twice) | MARKEYE-82 | Small, real duplicate-data risk |
+| 4 | Draft quality: Jev gate tuning, and inferences the rules gate cannot catch | MARKEYE-88 | Jev gate stays off until tuned |
+| 5 | T13: demo run on 6 companies | MARKEYE-22 | Needs 6 YC URLs from the operator and the demo offer on each founder row |
+| 6 | T21: ramp to 20 per day | MARKEYE-30 | After the demo works |
+| 7 | T19: Context.dev monitors (careers pages) | MARKEYE-28 | Idea: build after the offer |
+| 8 | Attio CRM adapter | MARKEYE-85 | Attio schema already created by hand |
+| 9 | Small follow-ups: past ISO return date and JevClient close, rare Temporal test flake | MARKEYE-83, MARKEYE-80 | Cleanup |
+| 10 | T20: social plugin (opt-in, off by default) | MARKEYE-29 | Most risk, late |
+| 11 | Memory setup: Agent Memory MCP (basic mode), save hook, decision log, chat export | MARKEYE-90 | Operator said do it later. Research done 2026-10-24 |
+
+## After the builds, in this order
+
+1. MARKEYE-33: the real offer, proof, sender, postal address, warmed sending domain, and `markeye.space` SPF (add `include:_spf.google.com`) and DKIM. The operator deferred this on purpose to the end.
+2. Go-live: remove `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD`, `SANDBOX_LEDGER` from both Render services and redeploy; run `outreach schedule apply`; load the YC list only when the operator says so.
+3. MARKEYE-79: make the repo public (history scan or a fresh repo).
+
+## Housekeeping
+
+- MARKEYE-86 (sandbox test) can be closed: the old cleanup step was replaced by the one-environment decision.
+- Operator still to do: delete the Render API key and remove `RENDER_API_KEY` from `.env`; rotate the Bright Data zone password and the Slack Verification Token.
+
+## What is already done (so nobody asks the operator again)
+
+Phase 1 and Phase 2 are built and merged. The sandbox test passed. The system runs on Render, Temporal Cloud and the shared Airtable base in demo mode (every email goes only to the operator). The operator's own company (Markeye) is loaded and the first end-to-end run worked, including the `interested` reply. The operator already entered the demo offer on the founder row; the real offer is deferred (MARKEYE-33).
