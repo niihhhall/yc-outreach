@@ -15,6 +15,7 @@ and no other open same-repo PR naming the issue is still low.
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import importlib.util
 import json
@@ -22,8 +23,9 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -43,6 +45,8 @@ def _load_graphql() -> ModuleType:
 
 _GQL = _load_graphql()
 LINEAR_URL: str = _GQL.LINEAR_URL
+LINEAR_TOKEN_URL: str = _GQL.LINEAR_TOKEN_URL
+BOT_SCOPE: str = _GQL.BOT_SCOPE
 Q_ISSUE: str = _GQL.Q_ISSUE
 Q_COMMENTS: str = _GQL.Q_COMMENTS
 M_COMMENT: str = _GQL.M_COMMENT
@@ -325,16 +329,118 @@ def _error_messages(payload: Any) -> list[str]:
     return [str(e.get("message", "")) for e in errors if isinstance(e, dict)]
 
 
+def redact(msg: str, secrets: Iterable[str]) -> str:
+    """Replace every non-empty secret value in msg with <hidden> (longest first)."""
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        msg = msg.replace(secret, "<hidden>")
+    return msg
+
+
+def auth_header(token: str) -> str:
+    """Authorization value for a bot token: personal keys raw, OAuth tokens as Bearer.
+
+    Linear: personal API keys (prefix `lin_api_`) go as `Authorization: <key>`, OAuth
+    access tokens as `Authorization: Bearer <token>`. A pasted `Bearer ` is not doubled.
+    """
+    raw = token.strip()
+    if raw[:7].lower() == "bearer ":
+        raw = raw[7:].strip()
+    return raw if raw.startswith("lin_api_") else f"Bearer {raw}"
+
+
+@dataclass(frozen=True, repr=False)
+class LinearAuth:
+    token: str
+    bearer: bool  # True: header from auth_header(); False: the operator key, raw
+    mode: Literal["bot", "operator"]
+
+    def __repr__(self) -> str:
+        return f"LinearAuth({self.mode}, <token hidden>)"
+
+
+BOT_TOKEN_ENV = "LINEAR_BOT_TOKEN"  # noqa: S105 (an env var name, not a secret)
+BOT_CLIENT_ENV = ("LINEAR_BOT_CLIENT_ID", "LINEAR_BOT_CLIENT_SECRET")
+SECRET_ENV = ("LINEAR_API_KEY", BOT_TOKEN_ENV, *BOT_CLIENT_ENV, "GITHUB_TOKEN")
+MISSING_LINEAR = (
+    "LINEAR_API_KEY is not set (and no LINEAR_BOT_TOKEN or LINEAR_BOT_CLIENT_ID/SECRET)"
+)
+
+
+def _has_client_credentials(env: Mapping[str, str]) -> bool:
+    return all(env.get(name, "").strip() for name in BOT_CLIENT_ENV)
+
+
+def has_linear_credentials(env: Mapping[str, str]) -> bool:
+    return bool(
+        env.get(BOT_TOKEN_ENV, "").strip()
+        or _has_client_credentials(env)
+        or env.get("LINEAR_API_KEY", "")
+    )
+
+
+def exchange_client_credentials(client_id: str, secret: str, opener: Opener) -> str:
+    """A fresh app (actor=app) access token by the OAuth client credentials grant."""
+    basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+    form = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": BOT_SCOPE})
+    req = urllib.request.Request(  # noqa: S310 (always the https Linear token URL)
+        LINEAR_TOKEN_URL,
+        data=form.encode(),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Basic {basic}",
+            "User-Agent": "review-to-linear",
+        },
+        method="POST",
+    )
+    try:
+        with opener(req, timeout=TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        raise LinearError(f"token exchange failed (HTTP {e.code})") from None
+    except urllib.error.URLError:
+        raise LinearError("token exchange failed (network error)") from None
+    except ValueError:
+        raise LinearError("token exchange failed (response was not JSON)") from None
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise LinearError("token exchange failed (no access token)")
+    return token.strip()
+
+
+def select_linear_auth(env: Mapping[str, str], opener: Opener) -> LinearAuth | None:
+    """Markeye Bot first (LINEAR_BOT_TOKEN, else client credentials), else the operator key.
+
+    The operator key still posts, but Linear sends no inbox alert for your own comment,
+    so that fallback logs `bot_token_missing` (once, here).
+    """
+    bot = env.get(BOT_TOKEN_ENV, "").strip()
+    if bot:
+        return LinearAuth(bot, bearer=True, mode="bot")
+    if _has_client_credentials(env):
+        client_id, secret = (env[name].strip() for name in BOT_CLIENT_ENV)
+        token = exchange_client_credentials(client_id, secret, opener)
+        return LinearAuth(token, bearer=True, mode="bot")
+    key = env.get("LINEAR_API_KEY", "")
+    if key:
+        log("bot_token_missing: posting with LINEAR_API_KEY, alerts will not notify")
+        return LinearAuth(key, bearer=False, mode="operator")
+    return None
+
+
 class LinearClient:
-    def __init__(self, api_key: str, opener: Opener = urllib.request.urlopen) -> None:
+    def __init__(
+        self, api_key: str, opener: Opener = urllib.request.urlopen, bearer: bool = False
+    ) -> None:
         self._key = api_key
+        self._header = auth_header(api_key) if bearer else api_key
         self._open = opener
 
     def __repr__(self) -> str:
         return "LinearClient(<key hidden>)"
 
     def _fail(self, msg: str) -> LinearError:
-        return LinearError(msg.replace(self._key, "<hidden>") if self._key else msg)
+        bare = self._header.removeprefix("Bearer ")
+        return LinearError(redact(msg, (self._key, self._header, bare)))
 
     def _call(self, query: str, variables: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         req = urllib.request.Request(  # noqa: S310 (always the https Linear API URL)
@@ -342,7 +448,7 @@ class LinearClient:
             data=json.dumps({"query": query, "variables": variables}).encode(),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": self._key,
+                "Authorization": self._header,
                 "User-Agent": "review-to-linear",
             },
             method="POST",
@@ -610,29 +716,37 @@ def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen)
     parser.add_argument("--dry-run", action="store_true", help="print, do not call Linear")
     args = parser.parse_args(argv)
 
-    repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
-    token = os.environ.get("GITHUB_TOKEN", "")
-    key = os.environ.get("LINEAR_API_KEY", "")
+    env = os.environ
+    repo = env.get("GITHUB_REPOSITORY") or DEFAULT_REPO
+    token = env.get("GITHUB_TOKEN", "")
     event, payload = _load_event()
     if not token:
         print("GITHUB_TOKEN is not set", file=sys.stderr)
         return 1
-    if not key and not args.dry_run:
-        print("LINEAR_API_KEY is not set", file=sys.stderr)
+    if not args.dry_run and not has_linear_credentials(env):
+        print(MISSING_LINEAR, file=sys.stderr)
         return 1
+    secrets = [env.get(name, "") for name in SECRET_ENV]
     gh = GitHubClient(token, repo, opener=opener)
     try:
-        pr_number = args.pr or resolve_pr_number(event, payload, os.environ.get("PR_NUMBER"))
+        pr_number = args.pr or resolve_pr_number(event, payload, env.get("PR_NUMBER"))
         if pr_number is None:
             log(f"event {event or 'none'} is not a bot review on a PR; nothing to do")
             return 0
-        linear = None if args.dry_run else LinearClient(key, opener=opener)
+        linear: LinearClient | None = None
+        if not args.dry_run:
+            auth = select_linear_auth(env, opener)
+            if auth is None:
+                print(MISSING_LINEAR, file=sys.stderr)
+                return 1
+            secrets.append(auth.token)
+            linear = LinearClient(auth.token, opener=opener, bearer=auth.bearer)
         return sync(pr_number, gh, linear, repo, dry_run=args.dry_run)
     except LinearError as e:
-        print(f"Linear API error: {e}", file=sys.stderr)
+        print(f"Linear API error: {redact(str(e), secrets)}", file=sys.stderr)
         return 1
     except GitHubError as e:
-        print(f"GitHub API error: {e}", file=sys.stderr)
+        print(f"GitHub API error: {redact(str(e), secrets)}", file=sys.stderr)
         return 1
 
 

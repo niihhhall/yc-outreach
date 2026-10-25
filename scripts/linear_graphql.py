@@ -11,6 +11,10 @@ workflow runs `python -I`, which keeps the script directory off sys.path.
 """
 
 LINEAR_URL = "https://api.linear.app/graphql"
+# Client credentials grant (form POST, client id and secret by HTTP Basic); the reply's
+# access_token acts as the app (actor=app) and is fetched fresh at the start of each run.
+LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"  # noqa: S105 (a URL, not a secret)
+BOT_SCOPE = "read,write"
 
 Q_ISSUE = """query Issue($id: String!) {
   issue(id: $id) {
