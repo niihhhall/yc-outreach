@@ -183,6 +183,19 @@ def test_failed_marker_below_the_limit_is_revised() -> None:
     assert w.draft.gate_notes is None
 
 
+def test_a_new_attempt_clears_the_failed_marker() -> None:
+    """Review (Macroscope Medium): a Retry starts a new attempt, so the marker of the last
+    failure is cleared first; a second failure then marks the draft and posts again."""
+    w = World(llm=FakeLLM(fail=True), gate_result=GateResult.HUMAN,
+              gate_notes=f"no_fact, {REVISE_FAILED}", review_round=1)  # fmt: skip
+    result = w.revise()
+    assert result.outcome == "failed:LLMParseError"
+    d = w.draft
+    assert (d.review_status, d.review_note, d.review_round, d.gate_notes) == (
+        ReviewStatus.CHANGES_REQUESTED, NOTE, 1, "no_fact")  # fmt: skip
+    assert len(w.store.writes) == 1
+
+
 def test_parse_failure_writes_nothing() -> None:
     w = World(llm=FakeLLM(fail=True), gate_notes="unsupported_claim")
     result = w.revise()

@@ -858,6 +858,29 @@ def test_revise_failed_appends_the_marker_and_posts_once(
     assert len(n.revise_failed) == 1
 
 
+def test_second_failed_redraft_after_retry_posts_again(cfg: AppConfig, env: EnvSettings) -> None:
+    """Review (Macroscope Medium): Retry, then a second failed redraft, gives a new Redraft
+    failed message with a Retry button (the marker of the first failure does not hide it)."""
+    from outreach.actions.revise import Reviser
+    from outreach.errors import LLMParseError
+
+    class FailingLLM:
+        def complete_json(self, role: Any, *_a: Any, **_k: Any) -> Any:
+            raise LLMParseError(role.value, "fake-writer", ["bad json"], "")
+
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store, gate_notes="revise_failed", review_round=1)
+    gate = Gate(store, None, RS_COPY, PlaybookConfig())
+    llm: Any = FailingLLM()
+    reviser = Reviser(store, llm, RS_COPY, PlaybookConfig(), gate, now=lambda: NOW_UTC)
+    a, n = _revise_acts(cfg, env, store, reviser)
+    out = ENV.run(a.revise_draft, ReviseInput(company_id, did))
+    assert out.result == "failed:LLMParseError"
+    ENV.run(a.revise_failed, ReviseInput(company_id, did))
+    assert n.revise_failed == [(company_id, did, True)]
+    assert store.get_draft(did).gate_notes == "revise_failed"
+
+
 def test_revise_failed_at_the_limit_has_no_retry(cfg: AppConfig, env: EnvSettings) -> None:
     store = InMemoryStore()
     company_id, did = _changes_setup(store, review_round=3)

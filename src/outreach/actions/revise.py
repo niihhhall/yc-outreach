@@ -4,10 +4,12 @@ Run by the `revise_draft` activity after a `revise` signal. Steps:
   1. load the draft, its founder and company; skip (no write) when the founder belongs to
      another company, the draft is sent, the founder is suppressed, the draft is not waiting
      for a redraft (changes_requested) or it reached the round limit;
+  1b. a draft marked revise_failed is a new attempt (Retry redraft): the marker is removed
+     first (one write), so a second failure marks it again and posts a new Retry;
   2. resolve the founder's copy (no offer: skip);
   3. recompute the earlier contacts now, so "I also reached out to X" stays true;
   4. ask `brain-writer` for one message with the note as an instruction (fenced as data);
-     a parse failure is returned as `failed:LLMParseError` without any write (the client
+     a parse failure is returned as `failed:LLMParseError` without a text write (the client
      already retried once; the workflow then puts the draft in the human queue);
   5. sanitize dashes;
   6. re-read the draft and skip when it changed meanwhile (Airtable has no conditional
@@ -34,7 +36,15 @@ from outreach.adapters.store import Store
 from outreach.config import CopyConfig, PlaybookConfig
 from outreach.domain.enums import GateResult, ModelRole, ReviewStatus
 from outreach.domain.models import Draft
-from outreach.domain.review import MAX_CHANGE_ROUNDS, content_hash, is_sent, revised_update
+from outreach.domain.review import (
+    MAX_CHANGE_ROUNDS,
+    REVISE_FAILED,
+    content_hash,
+    gate_codes,
+    is_sent,
+    retry_update,
+    revised_update,
+)
 from outreach.domain.text import sanitize_dashes
 from outreach.errors import LLMParseError
 
@@ -94,6 +104,9 @@ class Reviser:
             return self._skip(d, "not_requested", draft_id)
         if d.review_round >= MAX_CHANGE_ROUNDS:
             return self._skip(d, "round_limit", draft_id)
+        if REVISE_FAILED in gate_codes(d):  # a new attempt (Retry): a new failure marks again
+            d = self._store.update_draft(retry_update(d))
+            log.info("revise_marker_cleared", extra={"draft_id": draft_id})
         company = self._store.get_company(company_id)
         copy = resolve_copy(founder, company, self._playbook, self._defaults)
         if copy.offer is None:

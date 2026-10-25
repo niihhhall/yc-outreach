@@ -171,6 +171,12 @@ def revised_update(draft: Draft, subject: str | None, body: str) -> Draft:
                     gate_notes=None)  # fmt: skip
 
 
+def retry_update(draft: Draft) -> Draft:
+    """A new redraft attempt: the revise_failed marker is removed, everything else stays."""
+    notes = ", ".join(x for x in gate_codes(draft) if x != REVISE_FAILED)
+    return _changed(draft, gate_notes=notes or None)
+
+
 def revise_failed_text(company_id: str, draft_id: str) -> str:
     """The Slack Redraft failed message: ids only, no draft text."""
     return (f"Redraft failed for draft {draft_id} (company {company_id}). It is in the human "
