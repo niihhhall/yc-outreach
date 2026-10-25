@@ -769,3 +769,23 @@ async def test_cleanup_timeout_cancels_and_retrieves_the_cleanup_task(
     await slack_review._best_effort(slow_cleanup())
     assert state == ["cancelled"]  # not left running past the budget
     assert any(r.message == "review_cleanup_failed" for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_reject_cancel_keeps_the_draft_lock_until_the_cleanup_is_done(web: Web) -> None:
+    """A cancel during the rejection write must not release the draft lock before the
+    cleanup has waited for that write: a concurrent click would interleave with it."""
+    seed = Seed(web)
+    deps = web.app.state.deps
+    data = submit_data(seed)
+    draft_id = seed.draft.id
+    with stalled(web, "update_draft") as gate:
+        await reject_submission(deps, data)
+        await asyncio.sleep(0.2)  # the write is now in flight
+        drain = asyncio.create_task(deps.tasks.drain(timeout=0.05))
+        await asyncio.sleep(0.15)  # cancelled; the cleanup now waits for the write
+        held_during_cleanup = draft_id in deps.review_locks._locks
+        gate.set()
+        await drain
+    assert held_during_cleanup
+    assert seed.draft.review_status is ReviewStatus.REJECTED

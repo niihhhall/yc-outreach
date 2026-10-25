@@ -587,11 +587,15 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
         progress = _Progress()
         try:
             async with deps.review_locks.hold(ref.draft_id):
-                outcome, note, label = await _reject_locked(deps, data, ref, reason, progress)
-        except asyncio.CancelledError:  # shutdown: tell the submitter, keep a finished write
-            await _best_effort(_reject_cancelled(deps, progress, channel, ts, user_id, reason))
-            _log_click("reject_submit", ref.draft_id, "cancelled", started)
-            raise
+                try:
+                    outcome, note, label = await _reject_locked(deps, data, ref, reason, progress)
+                except asyncio.CancelledError:  # shutdown: inside the lock, like Approve, so
+                    # the in-flight write stays serialized while the cleanup waits for it
+                    await _best_effort(
+                        _reject_cancelled(deps, progress, channel, ts, user_id, reason)
+                    )
+                    _log_click("reject_submit", ref.draft_id, "cancelled", started)
+                    raise
         except Exception as exc:  # the user still hears about it
             log.error("review_task_failed", extra={"error": type(exc).__name__})
             outcome, note = "save_failed", SAVE_REJECT_NOTE
