@@ -398,7 +398,7 @@ async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
                 code = checked[1]
                 log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
                                                      "action": "reject"})  # fmt: skip
-                await _note_only(deps, data, NOTES[code])
+                await _note_only(deps, data, NOTES.get(code, NOTES["missing"]))
                 outcome = f"refused:{code}"
             else:
                 outcome = "form_opened"

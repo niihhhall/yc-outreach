@@ -411,3 +411,16 @@ def test_slow_handler_warning(web: Web, caplog: pytest.LogCaptureFixture,
     with caplog.at_level(logging.WARNING):
         post(web, click_body("approve_draft", seed.value))
     assert "slow_interactivity_response" in caplog.text
+
+
+def test_reject_click_with_an_unknown_refusal_code_falls_back_to_the_missing_note(
+    web: Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+    monkeypatch.setattr(slack_review, "refusal", lambda *a, **kw: "brand_new_code")
+    assert post(web, click_body("reject_draft", seed.value)).status_code == 200
+    ((_, body),) = web.slack_update.calls
+    assert body["response_type"] == "ephemeral"
+    assert "no longer exists" in body["text"]
