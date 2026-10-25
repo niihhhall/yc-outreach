@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib.util
 import json
 import os
 import re
@@ -25,7 +26,30 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, Protocol
+
+
+def _load_graphql() -> ModuleType:
+    """Load scripts/linear_graphql.py by path (`python -I` keeps this dir off sys.path)."""
+    path = Path(__file__).with_name("linear_graphql.py")
+    spec = importlib.util.spec_from_file_location("linear_graphql", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path.name}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_GQL = _load_graphql()
+LINEAR_URL: str = _GQL.LINEAR_URL
+Q_ISSUE: str = _GQL.Q_ISSUE
+Q_COMMENTS: str = _GQL.Q_COMMENTS
+M_COMMENT: str = _GQL.M_COMMENT
+Q_LABEL: str = _GQL.Q_LABEL
+M_LABEL_CREATE: str = _GQL.M_LABEL_CREATE
+M_ADD_LABEL: str = _GQL.M_ADD_LABEL
+M_REMOVE_LABEL: str = _GQL.M_REMOVE_LABEL
 
 GREPTILE = "greptile-apps[bot]"
 ALEX = "alexreview-ai[bot]"
@@ -34,7 +58,6 @@ DISPLAY = {"greptile": "Greptile", "alex": "Alex"}
 MARKERS = {"greptile": "<!-- greptile_summary -->", "alex": "<!-- alex-summary -->"}
 LABEL_NAME = "review-low"
 LABEL_COLOR = "#EB5757"
-LINEAR_URL = "https://api.linear.app/graphql"
 GITHUB_API = "https://api.github.com"
 DEFAULT_REPO = "niihhhall/yc-outreach"
 TIMEOUT = 20.0
@@ -295,37 +318,6 @@ class LinearIssue:
     comment_bodies: tuple[str, ...]
 
 
-Q_ISSUE = """query Issue($id: String!) {
-  issue(id: $id) {
-    id
-    identifier
-    url
-    labels(first: 50) { nodes { id name } }
-    comments(first: 100) { nodes { body } pageInfo { hasNextPage endCursor } }
-  }
-}"""
-Q_COMMENTS = """query IssueComments($id: String!, $after: String) {
-  issue(id: $id) {
-    comments(first: 100, after: $after) { nodes { body } pageInfo { hasNextPage endCursor } }
-  }
-}"""
-M_COMMENT = """mutation Comment($issueId: String!, $body: String!) {
-  commentCreate(input: { issueId: $issueId, body: $body }) { success }
-}"""
-Q_LABEL = """query Label($name: String!) {
-  issueLabels(filter: { name: { eq: $name } }, first: 10) { nodes { id name team { id } } }
-}"""
-M_LABEL_CREATE = """mutation LabelCreate($name: String!, $color: String!) {
-  issueLabelCreate(input: { name: $name, color: $color }) { success issueLabel { id } }
-}"""
-M_ADD_LABEL = """mutation AddLabel($id: String!, $labelId: String!) {
-  issueAddLabel(id: $id, labelId: $labelId) { success }
-}"""
-M_REMOVE_LABEL = """mutation RemoveLabel($id: String!, $labelId: String!) {
-  issueRemoveLabel(id: $id, labelId: $labelId) { success }
-}"""
-
-
 def _error_messages(payload: Any) -> list[str]:
     if not isinstance(payload, dict):
         return []
@@ -345,7 +337,7 @@ class LinearClient:
         return LinearError(msg.replace(self._key, "<hidden>") if self._key else msg)
 
     def _call(self, query: str, variables: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 (always the https Linear API URL)
             LINEAR_URL,
             data=json.dumps({"query": query, "variables": variables}).encode(),
             headers={
