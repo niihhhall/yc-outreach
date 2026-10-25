@@ -134,6 +134,8 @@ class Draft(Record):
         if self.reviewed_at is None:
             raise ValueError("a review decision requires reviewed_at")
         if status is ReviewStatus.APPROVED:
+            if not self.approved:
+                raise ValueError("approved must be true when approved")
             return
         if not (self.review_note or "").strip():
             raise ValueError(f"review_note is required when {status.value}")

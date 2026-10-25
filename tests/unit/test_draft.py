@@ -253,6 +253,7 @@ def test_redraft_clears_the_review(status: ReviewStatus) -> None:
             draft.model_copy(
                 update={
                     "review_status": status,
+                    "approved": status is ReviewStatus.APPROVED,
                     "review_note": "old note",
                     "reviewed_by": "U0123ABCD",
                     "reviewed_at": datetime(2026, 10, 21, tzinfo=UTC),

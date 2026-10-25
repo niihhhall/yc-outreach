@@ -282,6 +282,13 @@ def test_rejected_or_changes_requested_cannot_be_approved(status: ReviewStatus) 
         make_draft(**_reviewed(status, approved=True))
 
 
+def test_approved_status_requires_approved_true() -> None:
+    with pytest.raises(ValidationError, match="approved"):
+        make_draft(**_reviewed(ReviewStatus.APPROVED, approved=False))
+    d = make_draft(**_reviewed(ReviewStatus.APPROVED, approved=True))
+    assert d.approved is True
+
+
 @pytest.mark.parametrize("rounds", [-1, 21])
 def test_review_round_out_of_range(rounds: int) -> None:
     with pytest.raises(ValidationError):
