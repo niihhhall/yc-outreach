@@ -498,15 +498,13 @@ class PipelineActivities:
             )  # fmt: skip
 
     def _post_revision(self, store: Store, company_id: str, draft: Draft, result: str) -> str:
+        gate = draft.gate_result.value if draft.gate_result else None
         if not needs_review(draft, suppressed=False):  # unchecked (Jev on): not for review
-            log.info("review_not_posted", extra={
-                "draft_id": draft.id,
-                "gate_result": draft.gate_result.value if draft.gate_result else None,
-            })  # fmt: skip
+            log.info("review_not_posted", extra={"draft_id": draft.id, "gate_result": gate})
             return result
         notifier = self.notifier()
         if not isinstance(notifier, DraftReviewNotifier):
-            log.info("review_not_posted", extra={"draft_id": draft.id, "gate_result": None})
+            log.info("review_not_posted", extra={"draft_id": draft.id, "gate_result": gate})
             return result
         try:
             founder = store.get_founder(draft.founder_id)

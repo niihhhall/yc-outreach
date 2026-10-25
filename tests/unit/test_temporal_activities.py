@@ -756,6 +756,20 @@ def test_revise_draft_unchecked_is_not_posted(
     assert any(r.message == "review_not_posted" for r in caplog.records)
 
 
+def test_revise_draft_plain_notifier_logs_the_real_gate_result(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review (Alex P2): review_not_posted carries the draft's gate result, never a None."""
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    a = acts(cfg, env, store, notifier=FakeNotifier(), reviser=lambda s: FakeReviser(store))
+    with caplog.at_level(logging.INFO):
+        out = ENV.run(a.revise_draft, ReviseInput(company_id, did))
+    assert out.result == "revised"
+    (rec,) = [r for r in caplog.records if r.message == "review_not_posted"]
+    assert getattr(rec, "gate_result", None) == "pass"
+
+
 def test_revise_draft_post_failure_returns_failed(cfg: AppConfig, env: EnvSettings) -> None:
     store = InMemoryStore()
     company_id, did = _changes_setup(store)
