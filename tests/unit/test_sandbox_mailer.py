@@ -8,7 +8,6 @@ from typing import Any
 import httpx
 import pytest
 
-from outreach.adapters.mailer import ApprovalNotifier
 from outreach.domain.sandbox import SANDBOX_PREFIX
 from outreach.domain.text import find_dashes
 from outreach.errors import ConfigError, GuardrailError, OutreachError
@@ -175,18 +174,6 @@ def test_sandbox_mailer_over_agentmail_end_to_end() -> None:
 # ---------- SandboxNotifier ----------
 
 
-class Posts:
-    def __init__(self) -> None:
-        self.posts: list[str] = []
-        self.approvals: list[tuple[str, str]] = []
-
-    def post(self, text: str) -> None:
-        self.posts.append(text)
-
-    def post_approval(self, text: str, company_id: str) -> None:
-        self.approvals.append((text, company_id))
-
-
 class PlainPosts:
     def __init__(self) -> None:
         self.posts: list[str] = []
@@ -195,18 +182,13 @@ class PlainPosts:
         self.posts.append(text)
 
 
-def test_notifier_prefixes_post_and_approval() -> None:
-    inner = Posts()
+def test_notifier_prefixes_post_once() -> None:
+    inner = PlainPosts()
     n = SandboxNotifier(inner)
-    assert isinstance(n, ApprovalNotifier)
     n.post("hello")
-    n.post_approval("[approval_needed] company recC", "recCOMPANY0000001")
     n.post("[SANDBOX] once")
     assert inner.posts == ["[SANDBOX] hello", "[SANDBOX] once"]
-    assert inner.approvals == [("[SANDBOX] [approval_needed] company recC", "recCOMPANY0000001")]
-    plain = PlainPosts()
-    SandboxNotifier(plain).post_approval("x", "recCOMPANY0000001")
-    assert plain.posts == ["[SANDBOX] x"]
+    assert not hasattr(n, "post_approval")  # the company Approve sends button is gone
 
 
 def test_inner_mailer_records_labels_and_can_fail() -> None:

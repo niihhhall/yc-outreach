@@ -338,21 +338,12 @@ def test_notifier_lazy_init_builds_once_across_threads(
     assert all(n is built[0] for n in got)
 
 
-class FakeApprovalNotifier(FakeNotifier):
-    def __init__(self) -> None:
-        super().__init__()
-        self.approvals: list[tuple[str, str]] = []
-
-    def post_approval(self, text: str, company_id: str) -> None:
-        self.approvals.append((text, company_id))
-
-
-def test_alert_approval_needed_uses_the_button(cfg: AppConfig, env: EnvSettings) -> None:
-    n = FakeApprovalNotifier()
+def test_alert_approval_needed_posts_the_plain_line(cfg: AppConfig, env: EnvSettings) -> None:
+    n = FakeNotifier()
     a = acts(cfg, env, InMemoryStore(), notifier=n)
     ENV.run(a.alert_operator, AlertInput("approval_needed", "recC", detail="drafts gated"))
-    assert n.approvals == [("[approval_needed] company recC | drafts gated", "recC")]
-    assert n.posts == []
+    assert n.posts == ["[approval_needed] company recC | drafts gated"]
+    n.posts.clear()
     ENV.run(a.alert_operator, AlertInput("reply", "recC", "recF", "reply interested"))
     assert n.posts == ["[reply] company recC | founder recF | reply interested"]
 
@@ -367,7 +358,7 @@ def test_alert_approval_needed_plain_notifier_posts(cfg: AppConfig, env: EnvSett
 # ---------- per-draft review messages (MARKEYE-92 slice B) ----------
 
 
-class FakeReviewNotifier(FakeApprovalNotifier):
+class FakeReviewNotifier(FakeNotifier):
     def __init__(self) -> None:
         super().__init__()
         self.reviews: list[Any] = []
@@ -411,14 +402,14 @@ def test_approval_alert_posts_one_message_per_eligible_draft(
     company_id, _, ids = _review_setup(store)
     n = FakeReviewNotifier()
     _approval(acts(cfg, env, store, notifier=n), company_id)
-    assert len(n.approvals) == 1  # the company message is kept
+    assert n.posts == ["[approval_needed] company " + company_id + " | drafts gated"]
     assert {r.channel for r in n.reviews} == set(Channel)
     assert {r.draft_id for r in n.reviews} == set(ids.values())
     email = next(r for r in n.reviews if r.channel is Channel.EMAIL)
     assert (email.company_name, email.founder_first_name, email.subject) == (
         "Example Co", "Ada", "Hello")  # fmt: skip
     assert email.content_hash
-    assert n.posts == []
+    assert "actions" not in str(n.posts)  # a plain line, no company button
 
 
 @pytest.mark.parametrize(
@@ -456,7 +447,7 @@ def test_approval_alert_skips_ineligible_drafts(
     n = FakeReviewNotifier()
     _approval(acts(cfg, env, store, notifier=n), company_id)
     assert n.reviews == []
-    assert len(n.approvals) == 1
+    assert n.posts == ["[approval_needed] company " + company_id + " | drafts gated"]
 
 
 def test_approval_alert_skips_suppressed_founders(cfg: AppConfig, env: EnvSettings) -> None:
@@ -493,14 +484,34 @@ def test_other_alert_kinds_post_no_reviews(cfg: AppConfig, env: EnvSettings) -> 
     assert n.reviews == []
 
 
-def test_approval_alert_without_review_support_posts_company_message(
+def test_approval_alert_without_review_support_posts_plain_text(
     cfg: AppConfig, env: EnvSettings
 ) -> None:
     store = InMemoryStore()
     company_id, _, _ = _review_setup(store)
-    n = FakeApprovalNotifier()
+    n = FakeNotifier()
     _approval(acts(cfg, env, store, notifier=n), company_id)
-    assert len(n.approvals) == 1
+    assert n.posts == ["[approval_needed] company " + company_id + " | drafts gated"]
+
+
+def test_approval_line_is_posted_when_every_review_post_fails(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    n = FakeReviewNotifier()
+    n.fail_for = set(ids.values())
+    _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert n.posts == ["[approval_needed] company " + company_id + " | drafts gated"]
+    assert n.reviews == []
+
+
+def test_review_blocked_posts_its_plain_line(cfg: AppConfig, env: EnvSettings) -> None:
+    n = FakeReviewNotifier()
+    ENV.run(acts(cfg, env, InMemoryStore(), notifier=n).alert_operator,
+            AlertInput("review_blocked", "recC", "recF", "no readable email draft"))  # fmt: skip
+    assert n.posts == ["[review_blocked] company recC | founder recF | no readable email draft"]
+    assert n.reviews == []
 
 
 def test_blank_founder_name_still_gets_a_review_and_later_drafts_post(

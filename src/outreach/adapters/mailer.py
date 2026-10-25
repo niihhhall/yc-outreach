@@ -40,15 +40,9 @@ class Notifier(Protocol):
     def post(self, text: str) -> None: ...
 
 
-# Slack button on the approval alert; outreach.web sends the `approve` signal on a click.
+# The retired company "Approve sends" button (slice C): old messages in the channel still
+# carry it; outreach.web answers a click with a "retired" note and sends no signal.
 APPROVE_ACTION_ID: Final = "approve_sequence"
-
-
-@runtime_checkable
-class ApprovalNotifier(Notifier, Protocol):
-    """A notifier that can post the approval alert with an Approve button."""
-
-    def post_approval(self, text: str, company_id: str) -> None: ...
 
 
 @dataclass(frozen=True)

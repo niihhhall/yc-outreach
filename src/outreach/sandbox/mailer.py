@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from outreach.adapters.mailer import (
-    ApprovalNotifier,
     DraftReview,
     DraftReviewNotifier,
     Mailer,
@@ -98,12 +97,6 @@ class SandboxNotifier:
 
     def post(self, text: str) -> None:
         self._inner.post(_prefixed(text))
-
-    def post_approval(self, text: str, company_id: str) -> None:
-        if isinstance(self._inner, ApprovalNotifier):
-            self._inner.post_approval(_prefixed(text), company_id)
-        else:
-            self._inner.post(_prefixed(text))
 
     def post_draft_review(self, review: DraftReview) -> None:
         if isinstance(self._inner, DraftReviewNotifier):

@@ -13,7 +13,6 @@ from typing import Any, Final
 import httpx
 
 from outreach.adapters.mailer import (
-    APPROVE_ACTION_ID,
     APPROVE_DRAFT_ACTION_ID,
     REDRAFT_ACTION_ID,
     REJECT_DRAFT_ACTION_ID,
@@ -178,9 +177,6 @@ class StdoutNotifier:
     def post(self, text: str) -> None:
         print(text, file=sys.stdout)  # noqa: T201
 
-    def post_approval(self, text: str, company_id: str) -> None:
-        self.post(text)  # no button on stdout: `outreach` has no approve command here
-
     def post_draft_review(self, review: DraftReview) -> None:
         self.post(f"{review_header(review)}\n{review.body}")
 
@@ -189,46 +185,9 @@ class StdoutNotifier:
         self.post(banner + revise_failed_text(company_id, draft_id))
 
 
-def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
-    """Slack Block Kit: the alert text + one primary Approve button with a confirm dialog.
-    The button only sends the `approve` signal; drafts.approved is still required."""
-    return [
-        {"type": "section", "text": {"type": "plain_text", "text": text}},
-        {"type": "actions", "elements": [{
-            "type": "button", "action_id": APPROVE_ACTION_ID, "value": company_id,
-            "style": "primary", "text": {"type": "plain_text", "text": "Approve sends"},
-            "confirm": {
-                "title": {"type": "plain_text", "text": "Approve sends?"},
-                "text": {"type": "plain_text",
-                         "text": "Only drafts approved in Airtable are sent."},
-                "confirm": {"type": "plain_text", "text": "Approve"},
-                "deny": {"type": "plain_text", "text": "Cancel"},
-            },
-        }]},
-    ]  # fmt: skip
-
-
 def slack_when(unix: float) -> str:
     """Slack mrkdwn date: Slack shows the local time, with a UTC fallback."""
     return f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
-
-
-def approved_blocks(
-    text: str, user_id: str, unix: float, *, approved: bool
-) -> list[dict[str, Any]]:
-    """The alert after a click: same text, no button, one line saying what happened.
-    `<@id>` and `<!date^...>` are Slack mrkdwn: Slack renders the name and the local time."""
-    when = slack_when(unix)
-    note = (
-        f"Approved by <@{user_id}> at {when}. Only drafts approved in Airtable are sent."
-        if approved
-        else f"No running sequence for this company, it may have finished. "
-        f"Nothing was approved (checked by <@{user_id}> at {when})."
-    )
-    return [
-        {"type": "section", "text": {"type": "plain_text", "text": text}},
-        {"type": "context", "elements": [{"type": "mrkdwn", "text": note}]},
-    ]
 
 
 class SlackNotifier:
@@ -242,11 +201,6 @@ class SlackNotifier:
 
     def post(self, text: str) -> None:
         self._send({"channel": self._channel, "text": text})
-
-    def post_approval(self, text: str, company_id: str) -> None:
-        """`text` stays as the notification fallback; blocks add the Approve button."""
-        self._send({"channel": self._channel, "text": text,
-                    "blocks": approval_blocks(text, company_id)})  # fmt: skip
 
     def post_draft_review(self, review: DraftReview) -> None:
         self._send({"channel": self._channel, "text": review_header(review),

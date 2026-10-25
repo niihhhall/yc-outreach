@@ -29,7 +29,6 @@ from outreach.actions.revise import Reviser
 from outreach.actions.send import Sender
 from outreach.adapters.llm import LLM
 from outreach.adapters.mailer import (
-    ApprovalNotifier,
     DraftReview,
     DraftReviewNotifier,
     Notifier,
@@ -410,10 +409,7 @@ class PipelineActivities:
                 parts.append(inp.detail)
             text = " | ".join(parts)
             notifier = self.notifier()
-            if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, ApprovalNotifier):
-                notifier.post_approval(text, inp.company_id)  # Slack: Approve sends button
-            else:
-                notifier.post(text)
+            notifier.post(text)  # a plain line: the per-draft messages carry the buttons
             if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, DraftReviewNotifier):
                 self._post_draft_reviews(notifier, inp.company_id)
 
