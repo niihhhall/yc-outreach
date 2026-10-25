@@ -7,11 +7,12 @@ hands the store and Temporal work to a background task kept in `deps.tasks`. Not
 store call or a signal on the request path. The outcome is reported in the message itself.
 
 Approve replaces the message with "Working on it...", ticks the draft (approved, review fields),
-wakes the sequence with the idempotent `approve` signal and shows the final state; if a check
-refuses or the save fails, the original message comes back with a short note on top. Reject
-opens a Slack form (views.open) FIRST, from the payload alone (a trigger_id lives 3 seconds);
-the submission stores the rejection in the background and never signals the workflow, never
-suppresses the founder and never touches another draft. Every action re-checks the draft: it
+wakes the sequence with the idempotent `review(draft_id)` signal and shows the final state; if a
+check refuses or the save fails, the original message comes back with a short note on top.
+Reject opens a Slack form (views.open) FIRST, from the payload alone (a trigger_id lives 3
+seconds); the submission stores the rejection in the background, wakes the sequence with
+`review(draft_id)` (a failure is logged only), never suppresses the founder and never touches
+another draft. Every action re-checks the draft (and its change round): it
 must exist, belong to the company in the button, be unsent, gated, not suppressed, not
 rejected, and its content hash must still match (a stale message is refused). Logs carry ids,
 outcomes and durations only: never draft text, the reason, a Slack user id, the token or a
@@ -51,7 +52,7 @@ from outreach.web.responses import reply
 from outreach.web.settings import SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
 from outreach.web.slack_update import SlackEditError, is_slack_response_url
-from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
+from outreach.workflows.contract import SIGNAL_REVIEW, founder_sequence_id
 
 log = logging.getLogger(__name__)
 REJECT_CALLBACK_ID: Final = "reject_draft_modal"
@@ -326,9 +327,10 @@ async def fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, action: ReviewActi
         ReviewStatus.APPROVED
     ):  # approved by someone else meanwhile: a final state, not a stale draft
         return "already_reviewed"
-    if (now.review_status, now.approved, content_hash(now)) != (
+    if (now.review_status, now.approved, now.review_round, content_hash(now)) != (
         seen.review_status,
         seen.approved,
+        seen.review_round,
         content_hash(seen),
     ):
         return "stale"
@@ -393,13 +395,13 @@ async def _commit_approval(
     if not (already and ref.draft_id in deps.signalled):
         workflow_id = founder_sequence_id(ref.company_id)
         try:  # idempotent: also finishes a click whose first signal failed
-            result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
+            result = await deps.signaler.signal(workflow_id, SIGNAL_REVIEW, ref.draft_id,
                                                 timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
         except SignalError as exc:
-            log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
+            log.error("signal_failed", extra={"signal": SIGNAL_REVIEW, "error": str(exc)})
             return "signal_failed", SIGNAL_APPROVE_NOTE, None
         if result is SignalResult.NO_WORKFLOW:
-            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+            log.warning("sequence_not_found", extra={"signal": SIGNAL_REVIEW})
         else:  # only a delivered signal is cached; a later click retries otherwise
             _mark_signalled(deps, ref.draft_id)
     return ("already_approved" if already else "approved"), None, (by, at)
@@ -685,7 +687,21 @@ async def _commit_rejection(
                                                 "error": type(exc).__name__})  # fmt: skip
         return "save_failed", SAVE_REJECT_NOTE, None
     log.info("draft_rejected", extra={"draft_id": ref.draft_id})
+    await wake(deps, ref)
     return "rejected", None, CHANNEL_LABELS[draft.channel]
+
+
+async def wake(deps: WebDeps, ref: DraftRef) -> None:
+    """`review(draft_id)` after a stored decision: the sequence re-reads the store. A failure
+    is logged only (the stored decision stays; the sequence polls every 6 hours)."""
+    try:
+        result = await deps.signaler.signal(founder_sequence_id(ref.company_id), SIGNAL_REVIEW,
+                                            ref.draft_id, timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
+    except SignalError as exc:
+        log.warning("signal_failed", extra={"signal": SIGNAL_REVIEW, "error": str(exc)})
+        return
+    if result is SignalResult.NO_WORKFLOW:
+        log.warning("sequence_not_found", extra={"signal": SIGNAL_REVIEW})
 
 
 async def tell(deps: WebDeps, channel: str, user_id: str, note: str) -> None:

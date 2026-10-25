@@ -115,7 +115,7 @@ def test_approve_happy_path(web: Web) -> None:
     d = seed.draft
     assert (d.approved, d.review_status, d.reviewed_by, d.reviewed_at) == (
         True, ReviewStatus.APPROVED, APPROVER, NOW)  # fmt: skip
-    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "approve", None)]
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     ((url, body),) = web.slack_update.calls
     assert url == RESPONSE_URL
     assert body["replace_original"] is True
@@ -392,7 +392,8 @@ def test_valid_reason_stores_the_rejection(web: Web, caplog: pytest.LogCaptureFi
     assert (d.review_status, d.review_note, d.approved) == (
         ReviewStatus.REJECTED, REASON, False)  # fmt: skip
     assert (d.reviewed_by, d.reviewed_at) == (APPROVER, NOW)
-    assert web.signaler.calls == []  # never wakes the workflow
+    # wakes the sequence with the draft id (it re-reads the store); never approves anything
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     assert other.id is not None
     assert web.store.get_draft(other.id).review_status is None  # other drafts untouched
     suppressed = web.store.is_suppressed(email="ada@example.com", founder_id=seed.founder_id)
@@ -559,7 +560,8 @@ def test_rejected_draft_cannot_be_approved_afterwards(web: Web) -> None:
     assert post(web, click_body("approve_draft", value)).status_code == 200
     assert seed.draft.review_status is ReviewStatus.REJECTED
     assert seed.draft.approved is False
-    assert web.signaler.calls == []
+    # only the rejection woke the sequence; the refused Approve sent nothing
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
 
 
 # ---------- concurrent review clicks (one final state) ----------
@@ -606,7 +608,7 @@ def test_concurrent_approve_and_reject_end_in_one_consistent_state(
     d = seed.draft
     if d.review_status is ReviewStatus.REJECTED:
         assert d.approved is False
-        assert web.signaler.calls == []  # the refused Approve never wakes the workflow
+        assert len(web.signaler.calls) == 1  # the rejection's wake-up; the refused Approve none
     else:
         assert d.review_status is ReviewStatus.APPROVED
         assert d.approved is True
@@ -636,7 +638,7 @@ def test_approve_queued_behind_a_reject_does_not_overwrite_the_rejection(web: We
     ((_, note),) = web.slack_update.calls
     assert note["response_type"] == "ephemeral"
     assert "rejected" in note["text"]
-    assert web.signaler.calls == []
+    assert len(web.signaler.calls) == 1  # the rejection's wake-up; the queued Approve none
 
 
 def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
@@ -689,9 +691,45 @@ def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -
         id=None, founder_id=seed.founder_id, channel=Channel.LI_NOTE,
         subject=None, approved=False))  # fmt: skip
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
-    assert len(web.signaler.calls) == 1
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     assert other.id is not None
     untouched = web.store.get_draft(other.id)
     assert (untouched.approved, untouched.review_status) == (False, None)
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
     assert len(web.signaler.calls) == 1  # was 2: a repeat click on a signalled draft is a no-op
+
+
+def test_reject_sends_review_signal_and_a_signal_failure_keeps_the_rejection(web: Web) -> None:
+    seed = Seed(web)
+    web.signaler.error = SignalError("temporal down")
+    resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert seed.draft.review_status is ReviewStatus.REJECTED  # stored; the poll is the fallback
+    assert len(web.slack_views.updates) == 1  # and the message still shows it
+
+
+def test_fresh_refuses_when_round_changed(web: Web) -> None:
+    """A redraft round written by the worker between the read and the write is refused."""
+    seed = Seed(web)
+    deps = web.app.state.deps
+    value = seed.value
+    real = web.store.get_draft
+    reads: list[int] = []
+
+    def round_bumped_after_first_read(draft_id: str) -> Draft:
+        draft = real(draft_id)
+        reads.append(1)
+        if len(reads) == 2:
+            web.store.update_draft(draft.model_copy(update={"review_round": 1}))
+            return real(draft_id)
+        return draft
+
+    web.store.get_draft = round_bumped_after_first_read  # type: ignore[method-assign]
+
+    async def click() -> None:
+        await approve_draft(deps, _approve_data(), value)
+        await deps.tasks.drain()
+
+    asyncio.run(click())
+    assert seed.draft.approved is False
+    assert web.signaler.calls == []
