@@ -386,6 +386,10 @@ async def _show_terminal(deps: WebDeps, data: dict[str, Any], ref: DraftRef, out
     Built from the stored review; when it cannot be read, the original message with the note."""
     try:
         checked = await _check(deps, ref, reject=False)
+    except Exception as exc:  # a store read, not Slack: log it as such, then restore
+        log.warning("review_final_read_failed", extra={"error": type(exc).__name__})
+        checked = None
+    try:
         draft = checked[0].draft if checked is not None else None
         header = _header(data)
         text: str | None = None

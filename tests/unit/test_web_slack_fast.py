@@ -574,6 +574,34 @@ def test_a_lock_failure_is_logged_as_lock_failed_not_save_failed(
     assert seed.draft.approved is False
 
 
+def test_a_store_read_failure_in_the_final_edit_is_not_logged_as_slack(
+    web: Web, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The final-state edit re-reads the store; a non-Outreach read error must be logged as a
+    read failure (pointing at the store), and the original message still comes back."""
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+    value = seed.value
+    _after_working(web, monkeypatch, seed, "rejected")
+    real = slack_review._check
+    calls: list[int] = []
+
+    async def check(deps: Any, ref: Any, *, reject: bool) -> Any:
+        calls.append(1)
+        if len(calls) == 2:  # the re-read in _show_terminal
+            raise RuntimeError("store broke")
+        return await real(deps, ref, reject=reject)
+
+    monkeypatch.setattr(slack_review, "_check", check)
+    with caplog.at_level(logging.WARNING):
+        post(web, click_body("approve_draft", value))
+    names = [r.getMessage() for r in caplog.records]
+    assert "review_final_read_failed" in names
+    assert "slack_update_failed" not in names
+    assert web.slack_update.calls[-1][1]["blocks"][1:] == ORIGINAL_BLOCKS
+
+
 def test_slow_handler_warning(web: Web, caplog: pytest.LogCaptureFixture,
                               monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     seed = Seed(web)
