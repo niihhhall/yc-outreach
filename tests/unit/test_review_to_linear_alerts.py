@@ -755,6 +755,192 @@ def test_lifecycle_title_dashes_removed_and_cut() -> None:
     assert len(title) == 120
 
 
+# Macroscope: verdict and Correctness from the head check runs, blocking count from its comment
+
+
+def runs(name: str = "macroscope_check_runs_pr24.json") -> list[dict[str, Any]]:
+    data: list[dict[str, Any]] = fxj(name)["check_runs"]
+    return data
+
+
+def test_parse_macroscope_checks_pr24() -> None:
+    got = rtl.parse_macroscope_checks(runs(), HEAD24)
+    assert got == rtl.MacroscopeResult(
+        sha=HEAD24, verdict="Needs human approval", correctness="pass", runs=1
+    )
+
+
+def test_parse_macroscope_checks_in_progress_is_none() -> None:
+    assert (
+        rtl.parse_macroscope_checks(runs("macroscope_check_runs_in_progress.json"), HEAD24) is None
+    )
+    only_one = [r for r in runs() if r["name"] != rtl.MACROSCOPE_CORRECTNESS]
+    assert rtl.parse_macroscope_checks(only_one, HEAD24) is None
+
+
+def test_parse_macroscope_checks_other_sha_or_app_ignored() -> None:
+    spoof = dict(runs()[0], id=999999999999, conclusion="success", app={"slug": "someapp"})
+    stale = dict(runs()[1], id=999999999998, conclusion="failure", head_sha="a" * 40)
+    got = rtl.parse_macroscope_checks([*runs(), spoof, stale], HEAD24)
+    assert got is not None
+    assert (got.verdict, got.correctness) == ("Needs human approval", "pass")
+    assert rtl.parse_macroscope_checks(runs(), "b" * 40) is None
+
+
+def test_parse_macroscope_checks_latest_run_wins() -> None:
+    newer = dict(runs()[0], id=121137851314 + 10, conclusion="success")
+    failed = dict(runs()[1], id=121137852882 + 10, conclusion="failure")
+    got = rtl.parse_macroscope_checks([*runs(), newer, failed], HEAD24)
+    assert got == rtl.MacroscopeResult(sha=HEAD24, verdict="Approved", correctness="fail", runs=2)
+
+
+def mac_comment(body: str, id: int, updated: str, login: str = rtl.MACROSCOPE) -> dict[str, Any]:
+    return dict(gh_comment(login, body, id), updated_at=updated, created_at="2026-10-25T08:39:00Z")
+
+
+def test_macroscope_blocking_count() -> None:
+    blocking = fx("macroscope_verdict_blocking.md")
+    assert rtl.macroscope_blocking([mac_comment(blocking, 1, "2026-10-25T08:39:00Z")]) == 1
+    for name in ("macroscope_verdict_needs.md", "macroscope_verdict_approved.md"):
+        assert rtl.macroscope_blocking([mac_comment(fx(name), 1, "2026-10-25T08:39:00Z")]) == 0
+    assert rtl.macroscope_blocking([]) == 0
+    latest_wins = [
+        mac_comment(fx("macroscope_verdict_needs.md"), 2, "2026-10-25T09:00:00Z"),
+        mac_comment(blocking, 1, "2026-10-25T10:02:00Z"),
+    ]
+    assert rtl.macroscope_blocking(latest_wins) == 1
+    quoted = [
+        mac_comment(fx("macroscope_verdict_needs.md"), 1, "2026-10-25T08:39:00Z"),
+        mac_comment(
+            blocking.replace("- 1 blocking", "- 7 blocking"), 2, "2026-10-25T11:00:00Z", "ada"
+        ),
+    ]
+    assert rtl.macroscope_blocking(quoted) == 0
+
+
+def mac_sync(
+    lin: FakeLinear, check_runs: list[dict[str, Any]], comments: list[dict[str, Any]]
+) -> int:
+    gh = FakeGitHub(fxj("pr24_opened_event.json")["pull_request"], comments)
+    gh.check_runs = check_runs
+    return rtl.sync(24, gh, lin, REPO, mention=MENTION)
+
+
+def test_macroscope_alert_text() -> None:
+    lin = m92()
+    blocking = fx("macroscope_verdict_blocking.md").replace(" - see", " \u2014 see")
+    mac_sync(lin, runs(), [mac_comment(blocking, 1, "2026-10-25T10:02:00Z")])
+    [body] = posted(lin, "MARKEYE-92")
+    assert body.splitlines() == [
+        f"{MENTION} Macroscope on PR #24 (98bbab7): "
+        "Needs human approval, Correctness pass, 1 blocking",
+        "",
+        f"PR: {PR24_URL}",
+        f"Reviewed commit: 98bbab7 (https://github.com/{REPO}/commit/{HEAD24})",
+        "",
+        f"review-to-linear: pr-24 macroscope {HEAD24} r1",
+    ]
+    assert "\u2014" not in body
+
+
+def test_macroscope_approved_alert_text() -> None:
+    approved = [
+        dict(r, conclusion="success") if "Approvability" in r["name"] else r for r in runs()
+    ]
+    lin = m92()
+    mac_sync(lin, approved, [mac_comment(fx("macroscope_verdict_approved.md"), 1, "x")])
+    assert posted(lin, "MARKEYE-92")[0].splitlines()[0] == (
+        f"{MENTION} Macroscope on PR #24 (98bbab7): Approved, Correctness pass, 0 blocking"
+    )
+
+
+def test_macroscope_in_progress_posts_nothing() -> None:
+    lin = m92()
+    assert mac_sync(lin, runs("macroscope_check_runs_in_progress.json"), []) == 0
+    assert lin.calls == []
+
+
+def test_macroscope_alert_posted_once_per_sha_and_again_after_rereview() -> None:
+    lin = m92()
+    mac_sync(lin, runs(), [])
+    mac_sync(lin, runs(), [])
+    assert len(posted(lin, "MARKEYE-92")) == 1
+    rerun = dict(runs()[0], id=121137851314 + 50)
+    mac_sync(lin, [*runs(), rerun], [])
+    bodies = posted(lin, "MARKEYE-92")
+    assert len(bodies) == 2
+    assert bodies[1].splitlines()[-1] == f"review-to-linear: pr-24 macroscope {HEAD24} r2"
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, 24),
+        ({"action": "created"}, None),
+        ({"app": {"slug": "someapp"}}, None),
+        ({"name": "Alex review"}, None),
+        ({"pull_requests": []}, None),
+    ],
+)
+def test_resolve_pr_number_check_run_macroscope(
+    change: dict[str, Any], expected: int | None
+) -> None:
+    event = fxj("check_run_macroscope_event.json")
+    if "action" in change:
+        event["action"] = change.pop("action")
+    event["check_run"].update(change)
+    assert rtl.resolve_pr_number("check_run", event, None) == expected
+
+
+def test_resolve_pr_number_macroscope_comment() -> None:
+    payload = {
+        "issue": {"number": 24, "pull_request": {"url": "x"}},
+        "comment": {"user": {"login": rtl.MACROSCOPE}, "body": "x"},
+    }
+    assert rtl.resolve_pr_number("issue_comment", payload, None) == 24
+
+
+def test_github_list_check_runs_paginates() -> None:
+    page1 = {"total_count": 101, "check_runs": [dict(runs()[2], id=n) for n in range(100)]}
+    page2 = {"total_count": 101, "check_runs": [runs()[0]]}
+    pages = [page1, page2]
+    requests: list[str] = []
+
+    def opener(req: urllib.request.Request, timeout: float) -> io.BytesIO:
+        requests.append(req.full_url)
+        page = int(req.full_url.rsplit("page=", 1)[1])
+        return io.BytesIO(json.dumps(pages[page - 1]).encode())
+
+    got = rtl.GitHubClient(GH_TOKEN, REPO, opener=opener).list_check_runs(HEAD24)
+    assert len(got) == 101
+    assert requests[0].startswith(f"{rtl.GITHUB_API}/repos/{REPO}/commits/{HEAD24}/check-runs?")
+    assert len(requests) == 2
+
+
+def test_github_list_check_runs_rejects_bad_sha() -> None:
+    with pytest.raises(rtl.GitHubError):
+        rtl.GitHubClient(GH_TOKEN, REPO, opener=Net(github={})).list_check_runs("../x")
+
+
+def test_main_posts_macroscope_alert(env: pytest.MonkeyPatch) -> None:
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    pr = fxj("pr24_opened_event.json")["pull_request"]
+    net = Net(
+        github={
+            f"/repos/{REPO}/pulls/24": pr,
+            f"/repos/{REPO}/issues/24/comments": [
+                mac_comment(fx("macroscope_verdict_blocking.md"), 7, "2026-10-25T10:02:00Z")
+            ],
+            f"/repos/{REPO}/commits/{HEAD24}/check-runs": fxj("macroscope_check_runs_pr24.json"),
+        }
+    )
+    assert rtl.main(["--pr", "24"], opener=net) == 0
+    [body] = comment_bodies(net)
+    assert body.startswith(
+        "Macroscope on PR #24 (98bbab7): Needs human approval, Correctness pass, 1 blocking\n"
+    )
+
+
 def test_auth_repr_hides_token() -> None:
     auth = rtl.LinearAuth(BOT, bearer=True, mode="bot")
     assert BOT not in repr(auth)

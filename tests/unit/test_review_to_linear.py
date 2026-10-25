@@ -305,6 +305,11 @@ class FakeGitHub:
         self.open_pulls_calls += 1
         return self.open_pulls
 
+    check_runs: list[dict[str, Any]] = []  # noqa: RUF012 (tests replace it per instance)
+
+    def list_check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return self.check_runs
+
 
 @dataclass
 class FakeLinear:
@@ -548,6 +553,8 @@ class Opener:
             return io.BytesIO(json.dumps(batch).encode())
         if url.endswith("/pulls/6"):
             return io.BytesIO(json.dumps(pr6()).encode())
+        if "/check-runs" in url:
+            return io.BytesIO(json.dumps({"total_count": 0, "check_runs": []}).encode())
         if "/issues/6/comments" in url:
             return io.BytesIO(json.dumps(pr6_comments()).encode())
         raise AssertionError(url)

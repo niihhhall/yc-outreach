@@ -1,0 +1,77 @@
+{
+  "total_count": 4,
+  "check_runs": [
+    {
+      "id": 121137851314,
+      "name": "Macroscope - Approvability Check",
+      "status": "completed",
+      "conclusion": "neutral",
+      "head_sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+      "app": {
+        "slug": "macroscopeapp"
+      },
+      "output": {
+        "title": "Needs Human Approval"
+      },
+      "pull_requests": [
+        {
+          "number": 24
+        }
+      ]
+    },
+    {
+      "id": 121137852882,
+      "name": "Macroscope - Correctness Check",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+      "app": {
+        "slug": "macroscopeapp"
+      },
+      "output": {
+        "title": "No issues identified (1 code object reviewed)."
+      },
+      "pull_requests": [
+        {
+          "number": 24
+        }
+      ]
+    },
+    {
+      "id": 121137700101,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+      "app": {
+        "slug": "github-actions"
+      },
+      "output": {
+        "title": null
+      },
+      "pull_requests": [
+        {
+          "number": 24
+        }
+      ]
+    },
+    {
+      "id": 121137700102,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+      "app": {
+        "slug": "github-actions"
+      },
+      "output": {
+        "title": null
+      },
+      "pull_requests": [
+        {
+          "number": 24
+        }
+      ]
+    }
+  ]
+}

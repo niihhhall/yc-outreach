@@ -62,6 +62,13 @@ ALEX = "alexreview-ai[bot]"
 BOTS = {GREPTILE: "greptile", ALEX: "alex"}
 DISPLAY = {"greptile": "Greptile", "alex": "Alex"}
 MARKERS = {"greptile": "<!-- greptile_summary -->", "alex": "<!-- alex-summary -->"}
+MACROSCOPE = "macroscopeapp[bot]"
+MACROSCOPE_APP = "macroscopeapp"  # check-run app slug (cannot be spoofed, unlike a name)
+MACROSCOPE_APPROVABILITY = "Macroscope - Approvability Check"
+MACROSCOPE_CORRECTNESS = "Macroscope - Correctness Check"
+MACROSCOPE_META = "<!-- macroscope-meta:"
+# Logins whose PR comments start a sync (Macroscope's verdict comment has no review score).
+COMMENT_BOTS = {*BOTS, MACROSCOPE}
 LABEL_NAME = "review-low"
 LABEL_COLOR = "#EB5757"
 GITHUB_API = "https://api.github.com"
@@ -253,8 +260,20 @@ def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None)
     """Which PR this event is about, or None when the event is not ours to handle."""
     if event == "issue_comment":
         issue = payload.get("issue") or {}
-        if issue.get("pull_request") and _login(payload.get("comment")) in BOTS:
+        if issue.get("pull_request") and _login(payload.get("comment")) in COMMENT_BOTS:
             return _to_int(issue.get("number"))
+        return None
+    if event == "check_run":
+        run = payload.get("check_run") or {}
+        prs = run.get("pull_requests") or []
+        if (
+            payload.get("action") == "completed"
+            and (run.get("app") or {}).get("slug") == MACROSCOPE_APP
+            and run.get("name") in (MACROSCOPE_APPROVABILITY, MACROSCOPE_CORRECTNESS)
+            and prs
+            and isinstance(prs[0], dict)
+        ):
+            return _to_int(prs[0].get("number"))
         return None
     if event == "pull_request_review":
         if _login(payload.get("review")) in BOTS:
@@ -380,6 +399,94 @@ def merged_alert(pr: dict[str, Any], pr_number: int, repo: str) -> Alert | None:
         f"PR #{pr_number} merged as {sha[:7]}",
         (f"PR: {url}", f"Merge commit: {_commit_url(repo, sha)}"),
         "PR merged",
+    )
+
+
+@dataclass(frozen=True)
+class MacroscopeResult:
+    sha: str
+    verdict: str  # "Approved" | "Needs human approval"
+    correctness: str  # "pass" | "fail"
+    runs: int  # completed Approvability runs on this sha (a re-review gives a new alert)
+
+
+def _latest_run(runs: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    named = [r for r in runs if r.get("name") == name]
+    return max(named, key=lambda r: _to_int(r.get("id")) or 0) if named else None
+
+
+def parse_macroscope_checks(
+    check_runs: Iterable[dict[str, Any]], head_sha: str
+) -> MacroscopeResult | None:
+    """Macroscope's verdict on head_sha, once both of its latest check runs are completed.
+
+    Only runs from the `macroscopeapp` app on that exact sha count. Approvability
+    `success` means Approved; anything else needs a human. Correctness `success` is a pass.
+    """
+    ours = [
+        r
+        for r in check_runs
+        if (r.get("app") or {}).get("slug") == MACROSCOPE_APP and r.get("head_sha") == head_sha
+    ]
+    appr = _latest_run(ours, MACROSCOPE_APPROVABILITY)
+    corr = _latest_run(ours, MACROSCOPE_CORRECTNESS)
+    if appr is None or corr is None:
+        return None
+    if appr.get("status") != "completed" or corr.get("status") != "completed":
+        return None
+    done = sum(
+        1
+        for r in ours
+        if r.get("name") == MACROSCOPE_APPROVABILITY and r.get("status") == "completed"
+    )
+    return MacroscopeResult(
+        sha=head_sha,
+        verdict="Approved" if appr.get("conclusion") == "success" else "Needs human approval",
+        correctness="pass" if corr.get("conclusion") == "success" else "fail",
+        runs=done,
+    )
+
+
+_NEEDS_BECAUSE = re.compile(r"needs human approval because:", re.IGNORECASE)
+_BLOCKING = re.compile(r"^\s*-\s*(\d+)\s+blocking\b", re.MULTILINE)
+
+
+def macroscope_blocking(comments: Iterable[dict[str, Any]]) -> int:
+    """Blocking issue count from Macroscope's (edited in place) approvability comment."""
+    verdicts = [
+        c
+        for c in comments
+        if _login(c) == MACROSCOPE
+        and MACROSCOPE_META in (c.get("body") or "")
+        and "approvability" in (c.get("body") or "")
+    ]
+    if not verdicts:
+        return 0
+    latest = max(
+        verdicts,
+        key=lambda c: (
+            str(c.get("updated_at") or c.get("created_at") or ""),
+            _to_int(c.get("id")) or 0,
+        ),
+    )
+    body = str(latest.get("body") or "")
+    because = _NEEDS_BECAUSE.search(body)
+    if not because:
+        return 0
+    found = _BLOCKING.search(body, because.end())
+    return int(found.group(1)) if found else 0
+
+
+def macroscope_alert(
+    result: MacroscopeResult, blocking: int, pr_number: int, pr_url: str, repo: str
+) -> Alert:
+    sha7 = result.sha[:7]
+    return Alert(
+        f"review-to-linear: pr-{pr_number} macroscope {result.sha} r{result.runs}",
+        f"Macroscope on PR #{pr_number} ({sha7}): {result.verdict}, "
+        f"Correctness {result.correctness}, {blocking} blocking",
+        (f"PR: {pr_url}", f"Reviewed commit: {sha7} ({_commit_url(repo, result.sha)})"),
+        f"macroscope ({result.verdict}, correctness {result.correctness})",
     )
 
 
@@ -721,11 +828,30 @@ class GitHubClient:
     def list_open_pulls(self) -> list[dict[str, Any]]:
         return self._get_all(f"/repos/{self.repo}/pulls?state=open&", "pulls")
 
+    def list_check_runs(self, sha: str) -> list[dict[str, Any]]:
+        """All check runs on a commit (the endpoint wraps them in {"check_runs": [...]})."""
+        if not _SHA40.fullmatch(sha):
+            raise GitHubError("check runs need a full commit sha")
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self._get(
+                f"/repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+            )
+            batch = data.get("check_runs") if isinstance(data, dict) else None
+            if not isinstance(batch, list):
+                raise GitHubError("unexpected check runs payload")
+            out += batch
+            if len(batch) < 100:
+                return out
+            page += 1
+
 
 class GitHubLike(Protocol):
     def get_pr(self, number: int) -> dict[str, Any]: ...
     def list_issue_comments(self, number: int) -> list[dict[str, Any]]: ...
     def list_open_pulls(self) -> list[dict[str, Any]]: ...
+    def list_check_runs(self, sha: str) -> list[dict[str, Any]]: ...
 
 
 class LinearLike(Protocol):
@@ -796,11 +922,18 @@ def sync(
     if not ids:
         log(f"PR #{pr_number} names no MARKEYE issue; nothing to post")
         return 0
-    latest = latest_reviews(gh.list_issue_comments(pr_number))
+    comments = gh.list_issue_comments(pr_number)
+    latest = latest_reviews(comments)
     reviews = [r for r in latest.values() if r is not None]
     title = str(pr.get("title") or "")
     url = str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr_number}")
     shared = [review_alert(r, pr_number, title, url, repo) for r in reviews]
+    head_sha = _sha(head.get("sha"))
+    if head_sha:
+        verdict = parse_macroscope_checks(gh.list_check_runs(head_sha), head_sha)
+        if verdict:
+            blocking = macroscope_blocking(comments)
+            shared.append(macroscope_alert(verdict, blocking, pr_number, url, repo))
     merged = merged_alert(pr, pr_number, repo)
     if merged:
         shared.append(merged)
