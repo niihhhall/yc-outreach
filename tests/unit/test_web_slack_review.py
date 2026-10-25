@@ -250,9 +250,7 @@ def _not_edited(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.message == "review_message_not_edited"]
 
 
-def test_skip_log_has_url_true_for_foreign_url(
-    web: Web, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_skip_log_has_url_true_for_foreign_url(web: Web, caplog: pytest.LogCaptureFixture) -> None:
     seed = Seed(web)
     payload = json.loads(urlencode_payload(click_body("approve_draft", seed.value)))
     payload["response_url"] = "https://evil.example.com/hook"
