@@ -17,7 +17,7 @@ from outreach.domain import Channel, Draft, GateResult, ReviewStatus, Suppressio
 from outreach.domain.models import suppression_for
 from outreach.domain.review import content_hash, draft_value
 from outreach.errors import VendorError
-from outreach.web.signals import SignalError
+from outreach.web.signals import SignalError, SignalResult
 from outreach.web.slack_review import approve_draft, reject_submission
 from tests.conftest import REPO_CONFIG, make_company, make_draft, make_founder
 from tests.unit.web_helpers import APPROVER, NOW, UNIX, Web, sign_slack, web_env
@@ -200,25 +200,39 @@ def test_bad_signature_is_401_before_anything(web: Web) -> None:
     assert_untouched(seed, web)
 
 
-def test_store_write_failure_is_503(web: Web) -> None:
+def test_store_write_failure_is_reported_in_the_message(web: Web) -> None:
     seed = Seed(web)
 
     def boom(_d: Draft) -> Draft:
         raise VendorError("airtable", 500, "down", retryable=True)
 
     web.store.update_draft = boom  # type: ignore[method-assign]
-    assert post(web, click_body("approve_draft", seed.value)).status_code == 503
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200  # was 503
     assert web.signaler.calls == []
+    assert "Could not save, press Approve again" in web.slack_update.calls[-1][1]["text"]
 
 
-def test_signal_failure_is_503_and_second_press_finishes(web: Web) -> None:
+def test_signal_failure_is_reported_and_second_press_finishes(web: Web) -> None:
     seed = Seed(web)
     web.signaler.error = SignalError("temporal down")
-    assert post(web, click_body("approve_draft", seed.value)).status_code == 503
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200  # was 503
+    assert web.signaler.calls == []
     assert seed.draft.review_status is ReviewStatus.APPROVED  # the tick is already stored
     web.signaler.error = None
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
     assert len(web.signaler.calls) == 1
+
+
+def test_no_workflow_is_not_cached_so_a_later_click_signals(web: Web) -> None:
+    seed = Seed(web)
+    web.signaler.result = SignalResult.NO_WORKFLOW
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 1  # tried, nobody was waiting
+    web.signaler.result = SignalResult.SENT  # the workflow exists now
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 2
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 2  # delivered once: now cached
 
 
 def test_approve_logs_carry_no_draft_text_or_user(
@@ -277,7 +291,7 @@ def test_reject_views_open_failure_answers_200(web: Web) -> None:
 
 
 @pytest.mark.parametrize("case", ["stale", "sent", "approved", "non_approver", "bad_value"])
-def test_reject_click_refusals_open_no_modal(web: Web, case: str) -> None:
+def test_reject_click_refusals_send_a_note(web: Web, case: str) -> None:
     kw: dict[str, Any] = {}
     if case == "sent":
         kw = {"sent_at": NOW, "sent_from": "a@b.co"}
@@ -294,7 +308,12 @@ def test_reject_click_refusals_open_no_modal(web: Web, case: str) -> None:
         value = "nope"
     resp = post(web, click_body("reject_draft", value, user=user))
     assert resp.status_code == {"non_approver": 403, "bad_value": 400}.get(case, 200)
-    assert web.slack_views.modals == []
+    # the form opens first (no store read before views.open); the background checks then
+    # send a private note, and the submit re-checks. Non-approver and bad value never open it.
+    opened = case in ("stale", "sent", "approved")
+    assert len(web.slack_views.modals) == int(opened)
+    if opened:
+        assert web.slack_update.calls[-1][1]["response_type"] == "ephemeral"
 
 
 # ---------- Reject submission ----------
@@ -367,7 +386,8 @@ def test_submission_with_stale_hash_is_refused(web: Web) -> None:
     web.store.update_draft(seed.draft.model_copy(update={"body": "edited"}))
     resp = post(web, submission_body(meta, REASON))
     assert resp.status_code == 200
-    assert resp.json()["response_action"] == "errors"
+    assert resp.json() == {"response_action": "clear"}  # was errors; the note comes privately
+    assert "changed after" in web.slack_views.ephemerals[-1][2]
     assert seed.draft.review_status is None
     assert web.slack_views.updates == []
 
@@ -377,7 +397,8 @@ def test_submission_for_a_sent_draft_is_refused(web: Web) -> None:
     meta = metadata(seed)
     web.store.update_draft(seed.draft.model_copy(update={"sent_at": NOW, "sent_from": "a@b.co"}))
     resp = post(web, submission_body(meta, REASON))
-    assert resp.json()["response_action"] == "errors"
+    assert resp.json() == {"response_action": "clear"}  # was errors; the note comes privately
+    assert "already sent" in web.slack_views.ephemerals[-1][2]
     assert seed.draft.review_status is None
 
 
@@ -413,7 +434,7 @@ def test_submission_bad_signature_is_401(web: Web) -> None:
     assert seed.draft.review_status is None
 
 
-def test_submission_store_failure_is_503(web: Web) -> None:
+def test_submission_store_failure_is_reported_privately(web: Web) -> None:
     seed = Seed(web)
     meta = metadata(seed)
 
@@ -421,7 +442,9 @@ def test_submission_store_failure_is_503(web: Web) -> None:
         raise VendorError("airtable", 500, "down", retryable=True)
 
     web.store.update_draft = boom  # type: ignore[method-assign]
-    assert post(web, submission_body(meta, REASON)).status_code == 503
+    resp = post(web, submission_body(meta, REASON))
+    assert (resp.status_code, resp.json()) == (200, {"response_action": "clear"})  # was 503
+    assert "open the form again" in web.slack_views.ephemerals[-1][2]
 
 
 def test_message_edit_failure_does_not_undo_the_rejection(web: Web) -> None:
@@ -487,6 +510,7 @@ def test_concurrent_approve_and_reject_end_in_one_consistent_state(
         approve = approve_draft(deps, _approve_data(), value)
         reject = reject_submission(deps, meta_seed)
         await asyncio.gather(*((approve, reject) if approve_first else (reject, approve)))
+        await deps.tasks.drain()  # the store work now runs after the answers
 
     asyncio.run(race())
     d = seed.draft
@@ -499,6 +523,30 @@ def test_concurrent_approve_and_reject_end_in_one_consistent_state(
         assert len(web.signaler.calls) == 1
         assert d.review_note is None  # the refused Reject wrote nothing
     assert (d.review_status is ReviewStatus.APPROVED) == d.approved
+
+
+def test_approve_queued_behind_a_reject_does_not_overwrite_the_rejection(web: Web) -> None:
+    seed = Seed(web)
+    _slow_reads(web)
+    deps = web.app.state.deps
+    stale = {**_approve_data(), "message": {"text": HEADER, "blocks": [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "draft"}},
+        {"type": "actions", "elements": []}]}}  # fmt: skip
+
+    async def race() -> None:
+        await reject_submission(deps, _reject_data(seed))  # task 1 takes the lock first
+        await approve_draft(deps, stale, seed.value)  # task 2 waits, then is refused
+        await deps.tasks.drain()
+
+    asyncio.run(race())
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert len(web.slack_views.updates) == 1  # the rejection message was published
+    # the queued Approve never replaced the message (no "Working on it...", no restore)
+    assert all(body.get("replace_original") is not True for _, body in web.slack_update.calls)
+    ((_, note),) = web.slack_update.calls
+    assert note["response_type"] == "ephemeral"
+    assert "rejected" in note["text"]
+    assert web.signaler.calls == []
 
 
 def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
@@ -517,15 +565,20 @@ def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
         return draft
 
     web.store.get_draft = edited_after_first_read  # type: ignore[method-assign]
-    resp = asyncio.run(approve_draft(deps, _approve_data(), value))
-    assert resp.status_code == 200
+
+    async def click() -> int:
+        resp = await approve_draft(deps, _approve_data(), value)
+        await deps.tasks.drain()  # the store work now runs after the answer
+        return resp.status_code
+
+    assert asyncio.run(click()) == 200
     d = seed.draft
     assert (d.approved, d.review_status, d.reviewed_by) == (False, None, None)
     assert web.signaler.calls == []
 
 
 def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -> None:
-    """Contract: Approve ticks only its own draft and sends one idempotent signal per click."""
+    """Contract: Approve ticks only its own draft; a repeat click does not signal again."""
     seed = Seed(web)
     other = web.store.create_draft(make_draft(
         id=None, founder_id=seed.founder_id, channel=Channel.LI_NOTE,
@@ -536,4 +589,4 @@ def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -
     untouched = web.store.get_draft(other.id)
     assert (untouched.approved, untouched.review_status) == (False, None)
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
-    assert len(web.signaler.calls) == 2  # per click, never batched or skipped
+    assert len(web.signaler.calls) == 1  # was 2: a repeat click on a signalled draft is a no-op

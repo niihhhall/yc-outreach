@@ -1,4 +1,4 @@
-"""Slack Web API calls for the Reject form: views.open and chat.update.
+"""Slack Web API calls for the Reject form: views.open, chat.update and chat.postEphemeral.
 
 Behind a small Protocol so the route tests inject a fake. The bot token is sent only in the
 Authorization header and is never logged; neither is any response body. `open_modal` runs on
@@ -28,6 +28,8 @@ class SlackViews(Protocol):
     async def update_message(
         self, channel: str, ts: str, text: str, blocks: list[dict[str, Any]]
     ) -> bool: ...
+
+    async def post_ephemeral(self, channel: str, user: str, text: str) -> bool: ...
 
 
 class HttpxSlackViews:
@@ -69,3 +71,8 @@ class HttpxSlackViews:
     ) -> bool:
         payload = {"channel": channel, "ts": ts, "text": text, "blocks": blocks}
         return await self._call("chat.update", payload, UPDATE_TIMEOUT, attempts=2)
+
+    async def post_ephemeral(self, channel: str, user: str, text: str) -> bool:
+        """chat.postEphemeral: a private note to one user. Best effort, one retry."""
+        payload = {"channel": channel, "user": user, "text": text}
+        return await self._call("chat.postEphemeral", payload, UPDATE_TIMEOUT, attempts=2)

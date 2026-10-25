@@ -97,3 +97,45 @@ async def test_aclose_closes_the_http_client() -> None:
     views = HttpxSlackViews(TOKEN, client=client)
     await views.aclose()
     assert client.is_closed
+
+
+async def test_post_ephemeral_payload_and_token_handling(caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    views = make(httpx.MockTransport(handle))
+    with caplog.at_level(logging.DEBUG):
+        assert await views.post_ephemeral("C1", "U1", "Could not save") is True
+    (req,) = seen
+    assert req.url.path == "/api/chat.postEphemeral"
+    assert req.headers["authorization"] == f"Bearer {TOKEN}"
+    assert json.loads(req.content) == {"channel": "C1", "user": "U1", "text": "Could not save"}
+    assert TOKEN not in req.content.decode()
+    assert TOKEN not in caplog.text
+
+
+async def test_post_ephemeral_retries_once_on_transport_error() -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("slow")
+
+    assert await make(httpx.MockTransport(handle)).post_ephemeral("C1", "U1", "t") is False
+    assert calls == 2
+
+
+async def test_post_ephemeral_false_on_slack_error_without_retry() -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"ok": False, "error": "channel_not_found"})
+
+    assert await make(httpx.MockTransport(handle)).post_ephemeral("C1", "U1", "t") is False
+    assert calls == 1

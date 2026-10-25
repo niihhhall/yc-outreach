@@ -136,3 +136,17 @@ def test_shutdown_closes_the_slack_views_client(web: Web) -> None:
     with TestClient(web.app):
         assert web.slack_views.closed is False
     assert web.slack_views.closed is True
+
+
+def test_shutdown_closes_the_slack_client_even_when_the_drain_fails(
+    web: Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps: WebDeps = web.app.state.deps
+
+    async def broken_drain(timeout: float | None = None) -> None:
+        raise RuntimeError("drain broke")
+
+    monkeypatch.setattr(deps.tasks, "drain", broken_drain)
+    with pytest.raises(RuntimeError), TestClient(web.app):
+        pass
+    assert web.slack_views.closed is True

@@ -97,11 +97,14 @@ class FakeSlackViews:
         self.open_ok = True
         self.closed = False
         self.update_ok = True
+        self.ephemerals: list[tuple[str, str, str]] = []
+        self.order: list[str] = []  # call order, shared with tests that also log store calls
 
     async def aclose(self) -> None:
         self.closed = True
 
     async def open_modal(self, trigger_id: str, view: dict[str, Any]) -> bool:
+        self.order.append("open_modal")
         self.modals.append((trigger_id, view))
         return self.open_ok
 
@@ -110,6 +113,10 @@ class FakeSlackViews:
     ) -> bool:
         self.updates.append((channel, ts, text, blocks))
         return self.update_ok
+
+    async def post_ephemeral(self, channel: str, user: str, text: str) -> bool:
+        self.ephemerals.append((channel, user, text))
+        return True
 
 
 class FakeInbox:
@@ -152,6 +159,21 @@ class LoopCheckingState(InMemoryStateStore):
         super().put(key, value)
 
 
+class _Draining:
+    """ASGI wrapper for tests: after each request, wait for the background review tasks that
+    the request spawned (the TestClient loop would otherwise cancel them when it closes)."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await self._app(scope, receive, send)
+        finally:  # also on the error path: a raising request may have spawned tasks
+            if scope["type"] == "http":
+                await self._app.state.deps.tasks.drain()
+
+
 class Web:
     """A TestClient plus the fakes behind it."""
 
@@ -174,7 +196,7 @@ class Web:
                               inbox=self.inbox, state=self.state, now=now,
                               slack_update=self.slack_update,
                               slack_views=self.slack_views)  # fmt: skip
-        self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.client = TestClient(_Draining(self.app), raise_server_exceptions=False)
 
 
 def sign_svix(msg_id: str, ts: int, body: bytes, key: bytes = SVIX_KEY) -> str:
