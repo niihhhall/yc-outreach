@@ -495,18 +495,24 @@ async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
             await _note_only(deps, data, FORM_FAILED_NOTE)
             outcome = "form_failed"
         else:
-            checked = await _check(deps, ref, reject=True)
-            if checked is None:
+            try:
+                checked = await _check(deps, ref, reject=True)
+                if checked is None:
+                    await _note_only(deps, data, LOAD_FAILED_NOTE)
+                    outcome = "load_failed"
+                elif checked[1] is not None:
+                    code = checked[1]
+                    log.warning("review_refused", extra={"draft_id": ref.draft_id,
+                                                         "reason": code,
+                                                         "action": "reject"})  # fmt: skip
+                    await _note_only(deps, data, NOTES.get(code, NOTES["missing"]))
+                    outcome = f"refused:{code}"
+                else:
+                    outcome = "form_opened"
+            except Exception as exc:  # the clicker still gets a note and the click a log line
+                log.error("review_task_failed", extra={"error": type(exc).__name__})
                 await _note_only(deps, data, LOAD_FAILED_NOTE)
                 outcome = "load_failed"
-            elif checked[1] is not None:
-                code = checked[1]
-                log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
-                                                     "action": "reject"})  # fmt: skip
-                await _note_only(deps, data, NOTES.get(code, NOTES["missing"]))
-                outcome = f"refused:{code}"
-            else:
-                outcome = "form_opened"
         _log_click("reject_open", ref.draft_id, outcome, started)
 
 

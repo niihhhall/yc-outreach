@@ -443,6 +443,31 @@ def test_submit_refusal_without_a_channel_only_logs(
     assert [c["outcome"] for c in review_clicks(caplog)] == ["refused:sent"]
 
 
+@pytest.mark.asyncio
+async def test_reject_open_unexpected_error_still_notes_and_logs(
+    web: Web, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+    value, deps = seed.value, web.app.state.deps
+
+    async def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(slack_review, "_check", boom)
+    with caplog.at_level(logging.INFO):
+        resp = await open_reject_form(deps, click_data("reject_draft", value), value)
+        await deps.tasks.drain()
+    assert resp.status_code == 200
+    assert [(c["action"], c["outcome"]) for c in review_clicks(caplog)] == [
+        ("reject_open", "load_failed")
+    ]
+    ((_, note),) = web.slack_update.calls
+    assert note["response_type"] == "ephemeral"
+    assert "Could not read that draft" in note["text"]
+
+
 # ---------- logging ----------
 
 
