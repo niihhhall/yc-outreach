@@ -15,8 +15,10 @@
 # check_run only for the macroscopeapp app slug (Macroscope's Approvability and
 # Correctness checks). An app slug cannot be spoofed; a check-run name can, which is why
 # there is still no "Alex review" check_run trigger (Alex reports through the commit
-# status API and its <!-- alex-summary --> comment). The check_run branch also requires the
-# PR head repo to be this repo, by id, so a fork PR never runs this job.
+# status API and its <!-- alex-summary --> comment). When check_run.pull_requests names a
+# PR, its head repo must be this repo (by id). When GitHub leaves the list empty, the job
+# still runs and the script finds the PR by the check run's head_sha, skipping fork PRs, so
+# a Macroscope verdict is never dropped silently.
 name: review-to-linear
 on:
   issue_comment:
@@ -39,7 +41,7 @@ permissions:
   issues: read
   checks: read
 concurrency:
-  group: review-to-linear-${{ github.event.issue.number || github.event.pull_request.number || github.event.check_run.pull_requests[0].number || inputs.pr_number || github.run_id }}
+  group: review-to-linear-${{ github.event.issue.number || github.event.pull_request.number || github.event.check_run.pull_requests[0].number || github.event.check_run.head_sha || inputs.pr_number || github.run_id }}
   cancel-in-progress: false
 jobs:
   sync:
@@ -59,8 +61,8 @@ jobs:
         && (github.event.action != 'closed' || github.event.pull_request.merged))
       || (github.event_name == 'check_run'
         && github.event.check_run.app.slug == 'macroscopeapp'
-        && github.event.check_run.pull_requests[0]
-        && github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id)
+        && (!github.event.check_run.pull_requests[0]
+          || github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id))
       || github.event_name == 'workflow_dispatch'
     steps:
       # Every trigger checks out the default branch, never PR code, because this job

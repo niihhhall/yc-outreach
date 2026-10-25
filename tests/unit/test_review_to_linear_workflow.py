@@ -83,6 +83,9 @@ def test_fork_guard() -> None:
     assert (
         "github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id" in cond
     )
+    # an empty pull_requests list still runs (the script finds the PR by head_sha and skips
+    # forks itself), so a Macroscope verdict is never dropped silently
+    assert "!github.event.check_run.pull_requests[0]" in cond
 
 
 def test_comment_trigger_logins() -> None:
@@ -128,6 +131,7 @@ def test_workflow_env_reads_bot_secrets_and_vars() -> None:
 def test_concurrency_group_covers_check_run() -> None:
     group = load("review-to-linear.yml")["concurrency"]["group"]
     assert "github.event.check_run.pull_requests[0].number" in group
+    assert "github.event.check_run.head_sha" in group
     assert "github.event.pull_request.number" in group
 
 

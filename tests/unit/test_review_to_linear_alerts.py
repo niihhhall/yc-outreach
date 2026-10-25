@@ -1127,3 +1127,53 @@ def test_auth_repr_hides_token() -> None:
     assert BOT not in str(auth)
     client = rtl.LinearClient(BOT, bearer=True)
     assert BOT not in repr(client)
+
+
+# A Macroscope check run whose pull_requests list is empty (GitHub fills it at creation
+# time, so it can be missing): the PR is found from the check run's head_sha instead.
+
+
+def _empty_prs_event(tmp_path: Path, env: pytest.MonkeyPatch) -> None:
+    event = fxj("check_run_macroscope_event.json")
+    event["check_run"]["pull_requests"] = []
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps(event), encoding="utf-8")
+    env.setenv("GITHUB_EVENT_NAME", "check_run")
+    env.setenv("GITHUB_EVENT_PATH", str(path))
+
+
+def _mac_github(pulls: list[dict[str, Any]]) -> dict[str, Any]:
+    pr = fxj("pr24_opened_event.json")["pull_request"]
+    return {
+        f"/repos/{REPO}/commits/{HEAD24}/pulls": pulls,
+        f"/repos/{REPO}/pulls/24": pr,
+        f"/repos/{REPO}/issues/24/comments": [
+            mac_comment(fx("macroscope_verdict_blocking.md"), 7, "2026-10-25T10:02:00Z")
+        ],
+        f"/repos/{REPO}/commits/{HEAD24}/check-runs": fxj("macroscope_check_runs_pr24.json"),
+    }
+
+
+def test_check_run_with_empty_pull_requests_finds_the_pr_by_head_sha(
+    env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    _empty_prs_event(tmp_path, env)
+    pr = fxj("pr24_opened_event.json")["pull_request"]
+    net = Net(github=_mac_github([dict(pr, state="open")]))
+    assert rtl.main([], opener=net) == 0
+    [body] = comment_bodies(net)
+    assert body.startswith("Macroscope on PR #24 (98bbab7):")
+
+
+def test_check_run_with_empty_pull_requests_ignores_a_fork_pr(
+    env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    _empty_prs_event(tmp_path, env)
+    pr = fxj("pr24_opened_event.json")["pull_request"]
+    fork = json.loads(json.dumps(pr))
+    fork["head"]["repo"]["full_name"] = "someone/fork"
+    net = Net(github=_mac_github([dict(fork, state="open")]))
+    assert rtl.main([], opener=net) == 0
+    assert comment_bodies(net) == []

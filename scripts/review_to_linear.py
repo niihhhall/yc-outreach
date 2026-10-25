@@ -332,6 +332,34 @@ def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None)
     return None
 
 
+def check_run_head_sha(event: str, payload: dict[str, Any]) -> str | None:
+    """The commit of a completed Macroscope check run whose pull_requests list is empty
+    (GitHub fills it when the run is created, so it can be missing), else None."""
+    if event != "check_run" or payload.get("action") != "completed":
+        return None
+    run = payload.get("check_run") or {}
+    if (run.get("app") or {}).get("slug") != MACROSCOPE_APP:
+        return None
+    if run.get("name") not in (MACROSCOPE_APPROVABILITY, MACROSCOPE_CORRECTNESS):
+        return None
+    if run.get("pull_requests"):
+        return None  # resolve_pr_number already used it
+    return _sha(run.get("head_sha"))
+
+
+def pr_for_commit(pulls: Iterable[dict[str, Any]], sha: str, repo: str) -> int | None:
+    """The open same-repo PR whose head is `sha`, or None (a fork PR never matches)."""
+    for p in pulls:
+        head = p.get("head") or {}
+        if (
+            p.get("state") == "open"
+            and head.get("sha") == sha
+            and (head.get("repo") or {}).get("full_name") == repo
+        ):
+            return _to_int(p.get("number"))
+    return None
+
+
 # Posted text and label rule
 
 
@@ -966,6 +994,15 @@ class GitHubClient:
     def list_open_pulls(self) -> list[dict[str, Any]]:
         return self._get_all(f"/repos/{self.repo}/pulls?state=open&", "pulls")
 
+    def list_pulls_for_commit(self, sha: str) -> list[dict[str, Any]]:
+        """PRs that contain a commit (GET /repos/{repo}/commits/{sha}/pulls)."""
+        if not _SHA40.fullmatch(sha):
+            raise GitHubError("pulls for a commit need a full commit sha")
+        data = self._get(f"/repos/{self.repo}/commits/{sha}/pulls")
+        if not isinstance(data, list):
+            raise GitHubError("unexpected commit pulls payload")
+        return [p for p in data if isinstance(p, dict)]
+
     def list_check_runs(self, sha: str) -> list[dict[str, Any]]:
         """All check runs on a commit (the endpoint wraps them in {"check_runs": [...]})."""
         if not _SHA40.fullmatch(sha):
@@ -1164,6 +1201,9 @@ def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen)
     gh = GitHubClient(token, repo, opener=opener)
     try:
         pr_number = args.pr or resolve_pr_number(event, payload, env.get("PR_NUMBER"))
+        sha = check_run_head_sha(event, payload) if pr_number is None else None
+        if sha is not None:  # GitHub left check_run.pull_requests empty: find it by commit
+            pr_number = pr_for_commit(gh.list_pulls_for_commit(sha), sha, repo)
         if pr_number is None:
             log(f"event {event or 'none'} is not a bot review on a PR; nothing to do")
             return 0
