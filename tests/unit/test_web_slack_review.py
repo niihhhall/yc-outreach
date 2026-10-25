@@ -499,6 +499,46 @@ def test_submission_store_failure_is_reported_privately(web: Web) -> None:
     assert "open the form again" in web.slack_views.ephemerals[-1][2]
 
 
+def _task_failed_phases(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [str(getattr(r, "phase", "")) for r in caplog.records
+            if r.message == "review_task_failed"]  # fmt: skip
+
+
+def test_reject_lock_failure_logs_lock_failed(
+    web: Web, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed = Seed(web)
+
+    def broken_hold(_draft_id: str) -> Any:
+        raise RuntimeError("lock broke")
+
+    monkeypatch.setattr(web.app.state.deps.review_locks, "hold", broken_hold)
+    with caplog.at_level(logging.INFO):
+        resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert _click_outcomes(caplog, "reject_submit") == ["lock_failed"]
+    assert _task_failed_phases(caplog) == ["lock"]
+    assert seed.draft.review_status is None
+
+
+def test_reject_work_failure_inside_the_lock_logs_save_failed(
+    web: Web, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+
+    async def boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("bug inside the lock")
+
+    monkeypatch.setattr(slack_review, "_reject_locked", boom)
+    with caplog.at_level(logging.INFO):
+        resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert _click_outcomes(caplog, "reject_submit") == ["save_failed"]
+    assert _task_failed_phases(caplog) == ["work"]
+
+
 def test_message_edit_failure_does_not_undo_the_rejection(web: Web) -> None:
     seed = Seed(web)
     web.slack_views.update_ok = False

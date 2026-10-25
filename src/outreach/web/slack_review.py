@@ -602,8 +602,12 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
     with log_context(company_id=ref.company_id, stage="review"):
         label: str | None = None
         progress = Progress()
+        outcome: str = "lock_failed"  # only the lock can fail before _reject_locked sets it
+        note: str | None = SAVE_REJECT_NOTE
+        locked = False
         try:
             async with deps.review_locks.hold(ref.draft_id):
+                locked = True
                 try:
                     outcome, note, label = await _reject_locked(deps, data, ref, reason, progress)
                 except asyncio.CancelledError:  # shutdown: inside the lock, like Approve, so
@@ -614,8 +618,9 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
                     log_click("reject_submit", ref.draft_id, "cancelled", started)
                     raise
         except Exception as exc:  # the user still hears about it
-            log.error("review_task_failed", extra={"error": type(exc).__name__})
-            outcome, note = "save_failed", SAVE_REJECT_NOTE
+            phase = "work" if locked else "lock"
+            log.error("review_task_failed", extra={"error": type(exc).__name__, "phase": phase})
+            outcome, note = ("save_failed" if locked else "lock_failed"), SAVE_REJECT_NOTE
         if label is not None:
             await _show_rejected(deps, channel, ts, user_id, reason, label)
         elif note is not None:
