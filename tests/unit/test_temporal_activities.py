@@ -495,3 +495,17 @@ def test_blank_founder_name_still_gets_a_review_and_later_drafts_post(
         _approval(acts(cfg, env, store, notifier=n), company_id)
     assert len(n.reviews) == len(Channel) - 1
     assert all(r.founder_first_name == "there" for r in n.reviews)
+
+
+def test_failure_on_a_middle_draft_neither_raises_nor_reposts_the_others(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    """A raise fails the activity; the Temporal retry would post the sent drafts twice."""
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    n = FakeReviewNotifier()
+    n.fail_for = {ids[Channel.LI_NOTE]}
+    _approval(acts(cfg, env, store, notifier=n), company_id)  # must not raise
+    posted = [r.draft_id for r in n.reviews]
+    assert len(posted) == len(set(posted)) == len(Channel) - 1
+    assert ids[Channel.LI_NOTE] not in posted
