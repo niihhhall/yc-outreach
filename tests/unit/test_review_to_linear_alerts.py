@@ -375,6 +375,86 @@ def test_tokens_never_logged(
         assert secret not in seen
 
 
+def test_auth_repr_hides_token_placeholder() -> None:
+    assert "<token hidden>" in repr(rtl.LinearAuth(KEY, bearer=False, mode="operator"))
+
+
+# The operator mention, from a recorded user lookup
+
+USER_ID = "00000000-0000-4000-8000-000000000001"
+USER_EMAIL = "operator@example.com"
+MENTION = "https://linear.app/markeye/profiles/operator"
+
+
+def bot_client(net: Net) -> rtl.LinearClient:
+    return rtl.LinearClient(BOT, opener=net, bearer=True)
+
+
+def sent(net: Net) -> list[dict[str, Any]]:
+    return [json.loads(r.data or b"{}") for r in net.graphql()]  # type: ignore[arg-type]
+
+
+def test_mention_from_user_id() -> None:
+    net = Net(linear=fxj("linear_user_by_id.json"))
+    got = rtl.resolve_mention(bot_client(net), {"LINEAR_ALERT_USER_ID": USER_ID})
+    assert got == MENTION
+    [call] = sent(net)
+    assert call["query"] == linear_graphql.Q_USER_BY_ID
+    assert call["variables"] == {"id": USER_ID}
+    assert "user(id: $id)" in call["query"]
+
+
+def test_mention_from_email_when_no_id() -> None:
+    net = Net(linear=fxj("linear_users_by_email.json"))
+    got = rtl.resolve_mention(bot_client(net), {"LINEAR_ALERT_USER_EMAIL": USER_EMAIL})
+    assert got == MENTION
+    [call] = sent(net)
+    assert call["query"] == linear_graphql.Q_USER_BY_EMAIL
+    assert call["variables"] == {"email": USER_EMAIL}
+    assert "email: { eq: $email }" in call["query"]
+
+
+def test_mention_prefers_id_over_email() -> None:
+    net = Net(linear=fxj("linear_user_by_id.json"))
+    env = {"LINEAR_ALERT_USER_ID": USER_ID, "LINEAR_ALERT_USER_EMAIL": USER_EMAIL}
+    assert rtl.resolve_mention(bot_client(net), env) == MENTION
+    assert [c["variables"] for c in sent(net)] == [{"id": USER_ID}]
+
+
+def test_mention_missing_vars_logs_and_posts_without_mention(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    net = Net()
+    assert rtl.resolve_mention(bot_client(net), {"LINEAR_ALERT_USER_ID": "  "}) == ""
+    assert "alert_user_missing" in capsys.readouterr().out
+    assert net.requests == []
+
+
+@pytest.mark.parametrize(
+    ("variables", "response"),
+    [
+        ({"LINEAR_ALERT_USER_ID": USER_ID}, "linear_user_not_found.json"),
+        ({"LINEAR_ALERT_USER_EMAIL": USER_EMAIL}, {"data": {"users": {"nodes": []}}}),
+        ({"LINEAR_ALERT_USER_ID": USER_ID}, {"data": {"user": {"id": USER_ID}}}),
+        ({"LINEAR_ALERT_USER_ID": USER_ID}, {"data": {"user": {"url": "javascript:x"}}}),
+        (
+            {"LINEAR_ALERT_USER_ID": USER_ID},
+            http_error(linear_graphql.LINEAR_URL, 500, json.dumps({"errors": [{"message": BOT}]})),
+        ),
+    ],
+)
+def test_mention_lookup_error_posts_without_mention(
+    capsys: pytest.CaptureFixture[str], variables: dict[str, str], response: Any
+) -> None:
+    linear = fxj(response) if isinstance(response, str) else response
+    net = Net(linear=linear)
+    assert rtl.resolve_mention(bot_client(net), variables) == ""
+    out = capsys.readouterr()
+    assert "alert_user_lookup_failed" in out.out
+    for value in (USER_ID, USER_EMAIL, BOT):
+        assert value not in out.out + out.err
+
+
 def test_auth_repr_hides_token() -> None:
     auth = rtl.LinearAuth(BOT, bearer=True, mode="bot")
     assert BOT not in repr(auth)

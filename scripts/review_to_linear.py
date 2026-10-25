@@ -54,6 +54,8 @@ Q_LABEL: str = _GQL.Q_LABEL
 M_LABEL_CREATE: str = _GQL.M_LABEL_CREATE
 M_ADD_LABEL: str = _GQL.M_ADD_LABEL
 M_REMOVE_LABEL: str = _GQL.M_REMOVE_LABEL
+Q_USER_BY_ID: str = _GQL.Q_USER_BY_ID
+Q_USER_BY_EMAIL: str = _GQL.Q_USER_BY_EMAIL
 
 GREPTILE = "greptile-apps[bot]"
 ALEX = "alexreview-ai[bot]"
@@ -534,6 +536,46 @@ class LinearClient:
     def remove_label(self, issue_id: str, label_id: str) -> None:
         self._mutate(M_REMOVE_LABEL, {"id": issue_id, "labelId": label_id}, "issueRemoveLabel")
 
+    def find_user_url(self, user_id: str | None = None, email: str | None = None) -> str | None:
+        """Profile URL of a user by id (preferred) or email; None when not found."""
+        if user_id:
+            data, errors = self._call(Q_USER_BY_ID, {"id": user_id})
+            node = data.get("user")
+        elif email:
+            data, errors = self._call(Q_USER_BY_EMAIL, {"email": email})
+            nodes = (data.get("users") or {}).get("nodes") or []
+            node = nodes[0] if nodes else None
+        else:
+            return None
+        if errors and node is None and not all("not found" in e.lower() for e in errors):
+            raise self._fail("user lookup failed")
+        url = node.get("url") if isinstance(node, dict) else None
+        return url if isinstance(url, str) and url.startswith(LINEAR_PROFILE_PREFIX) else None
+
+
+LINEAR_PROFILE_PREFIX = "https://linear.app/"
+
+
+def resolve_mention(linear: LinearLike, env: Mapping[str, str]) -> str:
+    """The operator's profile URL (renders as an @mention), or "" (alert posts unmentioned).
+
+    LINEAR_ALERT_USER_ID is preferred, LINEAR_ALERT_USER_EMAIL is the fallback. The id
+    and email are never logged.
+    """
+    user_id = env.get("LINEAR_ALERT_USER_ID", "").strip()
+    email = env.get("LINEAR_ALERT_USER_EMAIL", "").strip()
+    if not user_id and not email:
+        log("alert_user_missing: set LINEAR_ALERT_USER_ID; posting without a mention")
+        return ""
+    try:
+        url = linear.find_user_url(user_id=user_id or None, email=None if user_id else email)
+    except LinearError:
+        url = None
+    if not url:
+        log("alert_user_lookup_failed: posting without a mention")
+        return ""
+    return url
+
 
 class GitHubClient:
     def __init__(self, token: str, repo: str, opener: Opener = urllib.request.urlopen) -> None:
@@ -601,6 +643,7 @@ class LinearLike(Protocol):
     def find_or_create_label(self) -> str: ...
     def add_label(self, issue_id: str, label_id: str) -> None: ...
     def remove_label(self, issue_id: str, label_id: str) -> None: ...
+    def find_user_url(self, user_id: str | None = None, email: str | None = None) -> str | None: ...
 
 
 # Orchestration

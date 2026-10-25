@@ -45,3 +45,13 @@ M_ADD_LABEL = """mutation AddLabel($id: String!, $labelId: String!) {
 M_REMOVE_LABEL = """mutation RemoveLabel($id: String!, $labelId: String!) {
   issueRemoveLabel(id: $id, labelId: $labelId) { success }
 }"""
+
+# The operator to @mention. `viewer` would be the bot itself with the bot token, so the
+# user is looked up by id (preferred) or email. A user's `url` (its profile URL) written
+# in comment markdown renders as a mention of that user.
+Q_USER_BY_ID = """query AlertUser($id: String!) {
+  user(id: $id) { id displayName url }
+}"""
+Q_USER_BY_EMAIL = """query AlertUserByEmail($email: String!) {
+  users(filter: { email: { eq: $email } }, first: 1) { nodes { id displayName url } }
+}"""
