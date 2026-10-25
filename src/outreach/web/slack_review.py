@@ -257,6 +257,8 @@ async def _best_effort(coro: Coroutine[Any, Any, None]) -> None:
     try:
         await asyncio.wait_for(asyncio.shield(task), CANCEL_CLEANUP_TIMEOUT)
     except Exception as exc:  # includes the timeout: the cleanup is a courtesy
+        task.cancel()  # wait_for only cancelled the shield: stop the cleanup itself
+        await asyncio.gather(task, return_exceptions=True)  # and retrieve its outcome
         log.warning("review_cleanup_failed", extra={"error": type(exc).__name__})
 
 

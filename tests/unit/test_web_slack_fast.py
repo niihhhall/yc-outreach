@@ -666,3 +666,25 @@ async def test_cancel_during_the_reject_write_finishes_it_and_edits_the_message(
     assert web.slack_views.ephemerals == []
     ((_, _, _, blocks),) = web.slack_views.updates
     assert "Rejected by" in json.dumps(blocks)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_timeout_cancels_and_retrieves_the_cleanup_task(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from outreach.web import slack_review
+
+    monkeypatch.setattr(slack_review, "CANCEL_CLEANUP_TIMEOUT", 0.05)
+    state: list[str] = []
+
+    async def slow_cleanup() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            state.append("cancelled")
+            raise
+
+    caplog.set_level(logging.WARNING)
+    await slack_review._best_effort(slow_cleanup())
+    assert state == ["cancelled"]  # not left running past the budget
+    assert any(r.message == "review_cleanup_failed" for r in caplog.records)
