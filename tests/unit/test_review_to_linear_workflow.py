@@ -119,8 +119,9 @@ def test_workflow_env_reads_bot_secrets_and_vars() -> None:
         "LINEAR_BOT_TOKEN": "${{ secrets.LINEAR_BOT_TOKEN }}",
         "LINEAR_BOT_CLIENT_ID": "${{ secrets.LINEAR_BOT_CLIENT_ID }}",
         "LINEAR_BOT_CLIENT_SECRET": "${{ secrets.LINEAR_BOT_CLIENT_SECRET }}",
-        "LINEAR_ALERT_USER_ID": "${{ vars.LINEAR_ALERT_USER_ID }}",
-        "LINEAR_ALERT_USER_EMAIL": "${{ vars.LINEAR_ALERT_USER_EMAIL }}",
+        # secrets, not vars: vars are stored unencrypted and not masked in logs
+        "LINEAR_ALERT_USER_ID": "${{ secrets.LINEAR_ALERT_USER_ID }}",
+        "LINEAR_ALERT_USER_EMAIL": "${{ secrets.LINEAR_ALERT_USER_EMAIL }}",
         "PR_NUMBER": "${{ inputs.pr_number }}",
     }
 
