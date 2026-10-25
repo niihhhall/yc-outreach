@@ -391,11 +391,17 @@ async def _show_terminal(deps: WebDeps, data: dict[str, Any], ref: DraftRef, out
         text: str | None = None
         if outcome == "refused:sent":
             text = "Already sent"
-        elif draft is not None and outcome == "refused:rejected":
+        # Show only what the store holds now: the draft may have changed since `outcome`
+        # was decided (another click, or the worker), so each branch checks the stored status.
+        elif draft is not None and draft.review_status is ReviewStatus.REJECTED:
             text = f"Rejected by <@{draft.reviewed_by or 'unknown'}>: " + _escape(
                 (draft.review_note or "")[:REASON_SHOWN]
             )
-        elif draft is not None and draft.reviewed_at is not None:
+        elif (
+            draft is not None
+            and draft.review_status is ReviewStatus.APPROVED
+            and draft.reviewed_at is not None
+        ):
             text = (f"Approved by <@{draft.reviewed_by or 'unknown'}> at "
                     f"{slack_when(draft.reviewed_at.timestamp())}")  # fmt: skip
         if text is not None:

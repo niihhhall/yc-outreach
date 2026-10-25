@@ -272,6 +272,42 @@ def test_final_state_after_the_working_edit_never_leaves_working(
     assert web.signaler.calls == []
 
 
+@pytest.mark.parametrize(("reported", "stored"), [("already_reviewed", "rejected"),
+                                                  ("rejected", "pending")])  # fmt: skip
+def test_final_state_shows_what_the_store_holds_not_the_reported_outcome(
+    web: Web, monkeypatch: pytest.MonkeyPatch, reported: str, stored: str
+) -> None:
+    """The draft changes again between the refusal and the final edit (another click, or the
+    worker): the message must show the stored state, never one it no longer has."""
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+    value = seed.value
+
+    async def fresh(deps: Any, ref: Any, seen: Any, *, reject: bool) -> str:
+        if stored == "rejected":
+            web.store.update_draft(seed.draft.model_copy(update={
+                "review_status": ReviewStatus.REJECTED, "review_note": "too long",
+                "reviewed_by": "U1AAA", "reviewed_at": NOW}))  # fmt: skip
+        else:  # back to pending, with a stale review time left on the record
+            web.store.update_draft(seed.draft.model_copy(update={
+                "review_status": ReviewStatus.PENDING, "reviewed_at": NOW}))  # fmt: skip
+        return reported
+
+    monkeypatch.setattr(slack_review, "_fresh", fresh)
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    last = json.dumps(web.slack_update.calls[-1][1]["blocks"])
+    assert "Working on it..." not in last
+    if stored == "rejected":
+        assert "Rejected by <@U1AAA>: too long" in last
+        assert "Approved by" not in last
+    else:  # no final state stored: the original message comes back with the reason
+        assert "Approved by" not in last
+        assert "Rejected by" not in last
+        assert web.slack_update.calls[-1][1]["blocks"][1:] == ORIGINAL_BLOCKS
+    assert web.signaler.calls == []
+
+
 def test_approved_by_someone_else_between_the_reads_shows_approved_not_live_buttons(
     web: Web,
 ) -> None:
