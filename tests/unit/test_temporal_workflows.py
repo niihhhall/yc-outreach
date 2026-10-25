@@ -34,6 +34,9 @@ from outreach.workflows.contract import (
     ACT_LOAD_SETTINGS,
     ACT_PLAN,
     ACT_RESEARCH,
+    ACT_REVIEW_STATE,
+    ACT_REVISE_DRAFT,
+    ACT_REVISE_FAILED,
     ACT_SELECT_BATCH,
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
@@ -44,6 +47,10 @@ from outreach.workflows.contract import (
     BatchResult,
     DailyBatchInput,
     FounderSequenceInput,
+    ReviewState,
+    ReviewStateInput,
+    ReviseInput,
+    ReviseOutcome,
     SendInput,
     SendOutcome,
     SequenceSettings,
@@ -100,6 +107,16 @@ class Fakes:
         self.research_error_type = research_error_type
         self.send_blocks = send_blocks or {}  # founder id -> queued block reason lists
         self.batch = batch or []
+        # review_state: founders in `ready` are ready, every other one waits (in_review);
+        # `review_script` (founder id -> states, the last one sticks) takes priority.
+        self.ready: set[str] = set()
+        self.review_script: dict[str, list[ReviewState]] = {}
+        self.review_returns: list[tuple[str, str]] = []  # (founder id, rule) per call
+        self.revise_results: list[str | Exception] = []  # popped per call; default revised
+        self.revise_hold: asyncio.Event | None = None  # revise_draft waits for it
+        self.stage_hold: dict[str, asyncio.Event] = {}  # pipeline stage waits for it
+        self.revise_failed_raises = False
+        self.alert_fail_kinds: set[str] = set()
 
     def names(self) -> list[str]:
         return [n for n, _ in self.calls]
@@ -110,11 +127,25 @@ class Fakes:
     def alerts(self) -> list[AlertInput]:
         return [a for n, a in self.calls if n == ACT_ALERT]
 
+    def kinds(self, kind: str) -> list[AlertInput]:
+        return [a for a in self.alerts() if a.kind == kind]
+
+    def revised(self) -> list[str]:
+        return [a.draft_id for n, a in self.calls if n == ACT_REVISE_DRAFT]
+
+    def revise_failures(self) -> list[str]:
+        return [a.draft_id for n, a in self.calls if n == ACT_REVISE_FAILED]
+
+    def review_calls(self) -> int:
+        return sum(1 for n, _ in self.calls if n == ACT_REVIEW_STATE)
+
     def pipeline(self) -> list[Callable[..., Awaitable[Any]]]:
         def stage(name: str) -> Callable[..., Awaitable[StageOutcome]]:
             @activity.defn(name=name)
             async def run(company_id: str) -> StageOutcome:
                 self.calls.append((name, company_id))
+                if name in self.stage_hold:
+                    await self.stage_hold[name].wait()
                 if name == ACT_RESEARCH and self.research_fail:
                     self.research_fail -= 1 if self.research_fail > 0 else 0
                     raise ApplicationError("research down", type=self.research_error_type)
@@ -139,6 +170,37 @@ class Fakes:
         @activity.defn(name=ACT_ALERT)
         async def alert(inp: AlertInput) -> None:
             self.calls.append((ACT_ALERT, inp))
+            if inp.kind in self.alert_fail_kinds:
+                raise ApplicationError("slack down", non_retryable=True)
+
+        @activity.defn(name=ACT_REVIEW_STATE)
+        async def review_state(inp: ReviewStateInput) -> ReviewState:
+            self.calls.append((ACT_REVIEW_STATE, inp))
+            script = self.review_script.get(inp.founder_id)
+            if script:
+                rs = script.pop(0) if len(script) > 1 else script[0]
+            elif inp.founder_id in self.ready:
+                rs = ReviewState("ready", "approved")
+            else:
+                rs = ReviewState("waiting", "in_review")
+            self.review_returns.append((inp.founder_id, rs.rule))
+            return rs
+
+        @activity.defn(name=ACT_REVISE_DRAFT)
+        async def revise_draft(inp: ReviseInput) -> ReviseOutcome:
+            self.calls.append((ACT_REVISE_DRAFT, inp))
+            if self.revise_hold is not None:
+                await self.revise_hold.wait()
+            result = self.revise_results.pop(0) if self.revise_results else "revised"
+            if isinstance(result, Exception):
+                raise result
+            return ReviseOutcome(inp.draft_id, result, 1, "pass")
+
+        @activity.defn(name=ACT_REVISE_FAILED)
+        async def revise_failed(inp: ReviseInput) -> None:
+            self.calls.append((ACT_REVISE_FAILED, inp))
+            if self.revise_failed_raises:
+                raise ApplicationError("airtable down", non_retryable=True)
 
         @activity.defn(name=ACT_LOAD_SETTINGS)
         async def load() -> SequenceSettings:
@@ -151,7 +213,16 @@ class Fakes:
             quota = 20 if limit is None else limit  # like select_batch: all candidates + quota
             return BatchPlan(company_ids=list(self.batch), limit=quota, settings=SETTINGS)
 
-        return [*(stage(n) for n in PIPELINE_STAGES), send, alert, load, select]
+        return [
+            *(stage(n) for n in PIPELINE_STAGES),
+            send,
+            alert,
+            load,
+            select,
+            review_state,
+            revise_draft,
+            revise_failed,
+        ]
 
     def social(self) -> list[Callable[..., Awaitable[Any]]]:
         @activity.defn(name=ACT_SOCIAL_STEP)
@@ -210,27 +281,21 @@ async def settle_and_terminate(env: WorkflowEnvironment, company_ids: list[str])
         await handle.terminate()
 
 
+async def approve_all(handle: WorkflowHandle[Any, Any], fakes: Fakes) -> None:
+    """Every founder's email is approved in the store, then the sequence is woken up."""
+    fakes.ready.update(FOUNDERS)
+    await handle.signal(FounderSequence.approve)
+
+
+async def eventually(check: Callable[[], bool], timeout: float = 20.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not check():
+        assert asyncio.get_running_loop().time() < deadline, "condition never held"
+        await asyncio.sleep(0.05)
+
+
 def _times(state: SequenceState) -> list[datetime]:
     return [datetime.fromisoformat(state.sent[f]) for f in FOUNDERS if f in state.sent]
-
-
-async def test_approve_sends_in_pitch_order_one_day_apart(wf_env: WorkflowEnvironment) -> None:
-    fakes = Fakes()
-    async with running(wf_env, fakes) as queue:
-        handle = await start(wf_env, queue)
-        state = await until(handle, lambda s: s.status == "awaiting_approval")
-        assert fakes.names()[:7] == list(PIPELINE_STAGES)
-        assert fakes.sends() == []
-        assert state.founder_ids == FOUNDERS
-        await handle.signal(FounderSequence.approve)
-        result = await handle.result()
-    assert result.status == "completed"
-    assert fakes.sends() == FOUNDERS
-    t = _times(result)
-    assert all(b - a >= timedelta(days=1) for a, b in itertools.pairwise(t))
-    assert ACT_SOCIAL_STEP not in fakes.names()
-    assert [a.kind for a in fakes.alerts()] == ["approval_needed"]
-    assert fakes.names().count(ACT_RESEARCH) == 1
 
 
 async def test_manual_start_loads_settings(wf_env: WorkflowEnvironment) -> None:
@@ -250,7 +315,7 @@ async def test_social_step_runs_only_when_enabled(wf_env: WorkflowEnvironment) -
     async with running(wf_env, fakes, social=True) as queue:
         handle = await start(wf_env, queue, settings=social)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         result = await handle.result()
     assert result.status == "completed"
     assert [a.founder_id for n, a in fakes.calls if n == ACT_SOCIAL_STEP] == FOUNDERS
@@ -261,7 +326,7 @@ async def _first_send_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: 
     async with running(env, fakes) as queue:
         handle = await start(env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
         await handle.signal(FounderSequence.reply, reply)
         return await handle.result()
@@ -299,7 +364,7 @@ async def test_not_now_pauses_30_days(wf_env: WorkflowEnvironment) -> None:
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
         await handle.signal(FounderSequence.reply, "not_now")
         signaled = await wf_env.get_current_time()
@@ -363,7 +428,7 @@ async def test_transient_block_retries_same_founder_next_day(wf_env: WorkflowEnv
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         result = await handle.result()
     assert fakes.sends() == ["f1", "f1", "f2", "f3"]
     assert set(result.sent) == {"f1", "f3"}
@@ -379,7 +444,7 @@ async def test_reverify_skipped_retries_same_founder_later(wf_env: WorkflowEnvir
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         result = await handle.result()
     assert fakes.sends() == ["f1", "f1", "f2", "f3"]
     assert set(result.sent) == set(FOUNDERS)
@@ -392,7 +457,7 @@ async def _lock_held_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: s
     async with running(env, fakes) as queue:
         handle = await start(env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
-        await handle.signal(FounderSequence.approve)
+        await approve_all(handle, fakes)
         deadline = asyncio.get_running_loop().time() + 20
         while fakes.sends() != ["f1"] or fakes.lock_held:
             assert asyncio.get_running_loop().time() < deadline, fakes.calls
@@ -492,7 +557,10 @@ async def test_replay_is_deterministic(wf_env: WorkflowEnvironment) -> None:
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await handle.signal(FounderSequence.reply, "not_now")
-        await handle.signal(FounderSequence.approve)
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        await handle.signal(FounderSequence.review, "d-f1")
+        await approve_all(handle, fakes)
         await handle.result()
         batch = await wf_env.client.start_workflow(
             DailyBatch.run, DailyBatchInput(), id=f"daily-batch-{uuid.uuid4()}", task_queue=queue
@@ -513,3 +581,283 @@ async def test_real_worker_passes_sandbox(
     with ThreadPoolExecutor(2) as ex:
         for queue in ("pipeline", "social"):
             build_worker(client, queue, cfg, env, executor=ex)  # validates both workflows
+
+
+# ---------- slice C: per-founder review wait, redrafts ----------
+
+READY = ReviewState("ready", "approved")
+WAIT = ReviewState("waiting", "in_review")
+
+
+async def test_review_waits_per_founder_and_sends_in_pitch_order(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval" and s.waiting_for == "f1")
+        assert fakes.names()[:7] == list(PIPELINE_STAGES)
+        assert fakes.sends() == []
+        fakes.ready.add("f1")
+        await handle.signal(FounderSequence.review, "d-f1")
+        await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
+        await wf_env.sleep(timedelta(days=1, hours=1))
+        await until(handle, lambda s: s.status == "awaiting_approval" and s.waiting_for == "f2")
+        assert fakes.sends() == ["f1"]
+        fakes.ready.update({"f2", "f3"})
+        await handle.signal(FounderSequence.review, "d-f2")
+        result = await handle.result()
+    assert result.status == "completed"
+    assert fakes.sends() == FOUNDERS
+    assert all(b - a >= timedelta(days=1) for a, b in itertools.pairwise(_times(result)))
+    assert [a.kind for a in fakes.alerts()] == ["approval_needed"]
+    assert fakes.alerts()[0].detail == "drafts gated: review each draft below"
+
+
+async def test_late_approval_after_the_gap_is_sent_not_passed_over(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    fakes = Fakes()
+    fakes.ready.add("f1")
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: len(s.sent) == 1)
+        await wf_env.sleep(timedelta(days=3))
+        state = await until(handle, lambda s: s.waiting_for == "f2")
+        assert state.status == "awaiting_approval"
+        assert fakes.sends() == ["f1"]
+        fakes.ready.update({"f2", "f3"})
+        await handle.signal(FounderSequence.review, "d-f2")
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert result.blocked == {}
+    t = _times(result)
+    assert t[1] - t[0] >= timedelta(days=3)
+    assert t[2] - t[1] >= timedelta(days=1)
+
+
+async def test_reject_holds_next_founder_then_redraft_and_approve_sends(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    fakes = Fakes()
+    fakes.ready.update({"f2", "f3"})  # f1 rejected below the limit: waiting / in_review
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.waiting_for == "f1")
+        await wf_env.sleep(timedelta(days=2))
+        await until(handle, lambda s: s.waiting_for == "f1")
+        assert fakes.sends() == []
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        fakes.ready.add("f1")
+        await handle.signal(FounderSequence.review, "d-f1")
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert result.status == "completed"
+
+
+async def test_revise_signal_runs_revise_draft_while_waiting(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.revise_hold = asyncio.Event()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        await handle.signal(FounderSequence.revise, "d-f2")
+        await handle.signal(FounderSequence.revise, "d-f2")  # queued once
+        fakes.revise_hold.set()
+        await eventually(lambda: fakes.revised() == ["d-f1", "d-f2"])
+        await asyncio.sleep(0.3)
+        state = await handle.query(FounderSequence.state)
+        assert state.status == "awaiting_approval"
+        await handle.terminate()
+    assert fakes.revised() == ["d-f1", "d-f2"]
+    assert fakes.revise_failures() == []
+
+
+async def test_revise_before_pipeline_ends_runs_after_it(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.stage_hold["gate"] = asyncio.Event()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await eventually(lambda: "gate" in fakes.names())
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await asyncio.sleep(0.3)
+        assert fakes.revised() == []  # never alongside the gate stage
+        fakes.stage_hold["gate"].set()
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.terminate()
+    names = fakes.names()
+    assert names.index(ACT_REVISE_DRAFT) > names.index("gate")
+
+
+async def _one_revise(env: WorkflowEnvironment, fakes: Fakes) -> SequenceState:
+    """Signal one revise while waiting; return the state once the loop has finished it."""
+    async with running(env, fakes) as queue:
+        handle = await start(env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        before = fakes.review_calls()
+        await handle.signal(FounderSequence.revise, "d-f1")
+        # the loop wakes the review wait after each redraft: one more review_state call
+        await eventually(lambda: fakes.review_calls() > before and bool(fakes.revised()))
+        await asyncio.sleep(0.2)
+        state = await handle.query(FounderSequence.state)
+        await handle.terminate()
+    return state
+
+
+async def test_revise_failure_marks_alerts_and_keeps_waiting(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.revise_results = [ApplicationError("llm down", type="VendorError", non_retryable=True)]
+    state = await _one_revise(wf_env, fakes)
+    assert state.status == "awaiting_approval"
+    assert fakes.revise_failures() == ["d-f1"]
+    (alert,) = fakes.kinds("stage_failed")
+    assert alert.detail == "revise failed for d-f1 (failed:VendorError)"
+
+
+@pytest.mark.parametrize(
+    ("result", "alerted"),
+    [("failed:LLMParseError", True), ("skipped:no_offer", True), ("skipped:stale", True),
+     ("failed:ReviewPostFailed", True), ("skipped:not_requested", False),
+     ("skipped:sent", False), ("skipped:suppressed", False), ("skipped:round_limit", False),
+     ("skipped:wrong_company", False)],
+)  # fmt: skip
+async def test_revise_parse_failure_posts_retry_and_alerts(
+    wf_env: WorkflowEnvironment, result: str, alerted: bool
+) -> None:
+    fakes = Fakes()
+    fakes.revise_results = [result]
+    state = await _one_revise(wf_env, fakes)
+    assert state.status == "awaiting_approval"
+    assert fakes.revise_failures() == (["d-f1"] if alerted else [])
+    failed = fakes.kinds("stage_failed")
+    assert len(failed) == int(alerted)
+    if alerted:
+        assert f"revise failed for d-f1 ({result})" in failed[0].detail
+        hint = "the revised draft is saved" in failed[0].detail
+        assert hint is (result == "failed:ReviewPostFailed")
+
+
+async def test_revise_failed_activity_error_still_alerts(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.revise_results = ["failed:LLMParseError"]
+    fakes.revise_failed_raises = True
+    state = await _one_revise(wf_env, fakes)
+    assert state.status == "awaiting_approval"
+    assert len(fakes.kinds("stage_failed")) == 1
+
+
+@pytest.mark.parametrize("alert_fails", [False, True])
+async def test_no_draft_founder_alerts_once_and_keeps_waiting(
+    wf_env: WorkflowEnvironment, alert_fails: bool
+) -> None:
+    fakes = Fakes()
+    no_draft = ReviewState("waiting", "no_draft")
+    fakes.review_script = {"f1": [no_draft, no_draft, no_draft, READY]}
+    fakes.ready.update({"f2", "f3"})
+    if alert_fails:
+        fakes.alert_fail_kinds = {"review_blocked"}
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        result = await handle.result()
+    assert result.status == "completed"
+    assert fakes.sends() == FOUNDERS
+    (blocked,) = fakes.kinds("review_blocked")
+    assert (blocked.founder_id, "no readable email draft" in blocked.detail) == ("f1", True)
+
+
+async def test_stop_answers_queued_revisions(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.revise_hold = asyncio.Event()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.revise, "d-f1")
+        await eventually(lambda: fakes.revised() == ["d-f1"])
+        await handle.signal(FounderSequence.revise, "d-f2")
+        await handle.signal(FounderSequence.reply, "unsubscribe")
+        await asyncio.sleep(0.3)  # run() now waits for the redraft in flight (closing)
+        await handle.signal(FounderSequence.revise, "d-f3")
+        await asyncio.sleep(0.2)
+        fakes.revise_hold.set()
+        result = await handle.result()
+    assert result.status == "stopped"
+    assert fakes.revised() == ["d-f1"]
+    assert sorted(fakes.revise_failures()) == ["d-f2", "d-f3"]
+    details = [a.detail for a in fakes.kinds("stage_failed")]
+    assert sorted(details) == ["revise failed for d-f2 (skipped:closed)",
+                               "revise failed for d-f3 (skipped:closed)"]  # fmt: skip
+    assert fakes.sends() == []
+
+
+async def test_recheck_failed_alerts_and_keeps_waiting(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.review_script = {"f1": [ReviewState("waiting", "recheck_failed"), WAIT, READY]}
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert result.status == "completed"
+    (blocked,) = fakes.kinds("review_blocked")
+    assert "failed the gate re-check" in blocked.detail
+    first_send = next(i for i, (n, _) in enumerate(fakes.calls) if n == ACT_SEND_EMAIL)
+    reviews_before = [r for f, r in fakes.review_returns[:first_send] if f == "f1"]
+    assert reviews_before[-1] == "approved"
+
+
+async def test_existing_tests_wait_for_awaiting_approval_with_default_fake(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await asyncio.sleep(0.2)
+        assert fakes.sends() == []
+        await approve_all(handle, fakes)
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert result.approved is True
+
+
+async def test_pause_during_review_wait_holds_the_send(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        await handle.signal(FounderSequence.reply, "not_now")
+        signaled = await wf_env.get_current_time()
+        await approve_all(handle, fakes)
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    assert datetime.fromisoformat(result.sent["f1"]) >= signaled + timedelta(days=30)
+
+
+async def test_poll_picks_up_airtable_tick_without_signal(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        waited = await wf_env.get_current_time()
+        fakes.ready.update(FOUNDERS)  # ticked in Airtable: no signal at all
+        result = await handle.result()
+    assert fakes.sends() == FOUNDERS
+    sent = datetime.fromisoformat(result.sent["f1"])
+    assert timedelta(hours=5) <= sent - waited <= timedelta(hours=7)
+
+
+async def test_review_timeout_blocks_founder_and_moves_on(wf_env: WorkflowEnvironment) -> None:
+    fakes = Fakes()
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        await until(handle, lambda s: s.status == "awaiting_approval")
+        waited = await wf_env.get_current_time()
+        result = await handle.result()
+    assert result.blocked == {"f1": ["review_timeout"]}
+    assert fakes.sends() == ["f2", "f3"]
+    assert datetime.fromisoformat(result.sent["f2"]) - waited >= timedelta(days=14)
