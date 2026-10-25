@@ -448,8 +448,12 @@ def merged_alert(pr: dict[str, Any], pr_number: int, repo: str) -> Alert | None:
 class MacroscopeResult:
     sha: str
     verdict: str  # "Approved" | "Needs human approval"
-    correctness: str  # "pass" | "fail"
+    correctness: str  # "pass" | "skipped" | "fail"
     runs: int  # completed Approvability runs on this sha (a re-review gives a new alert)
+
+
+# Correctness check-run conclusion -> alert word; any other conclusion is a fail.
+_CORRECTNESS = {"success": "pass", "skipped": "skipped"}
 
 
 def _latest_run(runs: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -463,7 +467,8 @@ def parse_macroscope_checks(
     """Macroscope's verdict on head_sha, once both of its latest check runs are completed.
 
     Only runs from the `macroscopeapp` app on that exact sha count. Approvability
-    `success` means Approved; anything else needs a human. Correctness `success` is a pass.
+    `success` means Approved; anything else needs a human. Correctness `success` is a pass,
+    `skipped` (a push with no new code to review) is reported as skipped, anything else fails.
     """
     ours = [
         r
@@ -484,7 +489,7 @@ def parse_macroscope_checks(
     return MacroscopeResult(
         sha=head_sha,
         verdict="Approved" if appr.get("conclusion") == "success" else "Needs human approval",
-        correctness="pass" if corr.get("conclusion") == "success" else "fail",
+        correctness=_CORRECTNESS.get(str(corr.get("conclusion")), "fail"),
         runs=done,
     )
 

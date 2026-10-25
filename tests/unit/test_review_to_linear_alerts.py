@@ -794,6 +794,23 @@ def test_parse_macroscope_checks_latest_run_wins() -> None:
     assert got == rtl.MacroscopeResult(sha=HEAD24, verdict="Approved", correctness="fail", runs=2)
 
 
+HEAD21 = "ca12aa770971862162a68f447747b6ae37ad47cb"
+
+
+def test_macroscope_correctness_skipped_is_not_a_fail() -> None:
+    # Recorded on PR 21: Correctness is `skipped` when the push has no new code to review.
+    got = rtl.parse_macroscope_checks(runs("macroscope_check_runs_pr21.json"), HEAD21)
+    assert got == rtl.MacroscopeResult(
+        sha=HEAD21, verdict="Approved", correctness="skipped", runs=1
+    )
+    url = f"https://github.com/{REPO}/pull/21"
+    alert = rtl.macroscope_alert(got, 0, 21, url, REPO)
+    assert (
+        alert.headline
+        == "Macroscope on PR #21 (ca12aa7): Approved, Correctness skipped, 0 blocking"
+    )
+
+
 def mac_comment(body: str, id: int, updated: str, login: str = rtl.MACROSCOPE) -> dict[str, Any]:
     return dict(gh_comment(login, body, id), updated_at=updated, created_at="2026-10-25T08:39:00Z")
 
