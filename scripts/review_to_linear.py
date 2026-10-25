@@ -260,6 +260,12 @@ def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None)
         if _login(payload.get("review")) in BOTS:
             return _to_int((payload.get("pull_request") or {}).get("number"))
         return None
+    if event == "pull_request":
+        pr = payload.get("pull_request") or {}
+        action = payload.get("action")
+        if action in LIFECYCLE or (action == "closed" and pr.get("merged") is True):
+            return _to_int(pr.get("number"))
+        return None
     if event == "workflow_dispatch":
         return _to_int(pr_input or (payload.get("inputs") or {}).get("pr_number"))
     return None
@@ -322,6 +328,59 @@ def build_body(
     review: Review, pr: int, pr_title: str, pr_url: str, repo: str, mention: str = ""
 ) -> str:
     return render_alert(review_alert(review, pr, pr_title, pr_url, repo), mention)
+
+
+# pull_request action -> (key word, headline verb). Merged comes from the PR itself.
+LIFECYCLE = {
+    "opened": ("opened", "opened"),
+    "reopened": ("reopened", "reopened"),
+    "ready_for_review": ("ready", "ready for review"),
+}
+TITLE_MAX = 120
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+
+
+def short_title(title: str) -> str:
+    """One line, ASCII dashes, at most TITLE_MAX characters."""
+    return " ".join(no_dashes(title).split())[:TITLE_MAX]
+
+
+def _sha(value: Any) -> str | None:
+    return value if isinstance(value, str) and _SHA40.fullmatch(value) else None
+
+
+def lifecycle_alert(
+    event: str, payload: dict[str, Any], pr: dict[str, Any], pr_number: int, ident: str
+) -> Alert | None:
+    """PR opened / reopened / ready for review, only from that event on this PR."""
+    if event != "pull_request" or payload.get("action") not in LIFECYCLE:
+        return None
+    if _to_int((payload.get("pull_request") or {}).get("number")) != pr_number:
+        return None
+    word, verb = LIFECYCLE[str(payload["action"])]
+    head = _sha((pr.get("head") or {}).get("sha")) or "nohead"
+    url = str(pr.get("html_url") or "")
+    title = short_title(str(pr.get("title") or ""))
+    return Alert(
+        f"review-to-linear: pr-{pr_number} {word} {head} r1",
+        f"PR #{pr_number} {verb} for {ident}: {title}",
+        (f"PR: {url}",),
+        f"PR {word}",
+    )
+
+
+def merged_alert(pr: dict[str, Any], pr_number: int, repo: str) -> Alert | None:
+    """PR merged, from the PR as the API returns it (so any later run can recover it)."""
+    sha = _sha(pr.get("merge_commit_sha"))
+    if pr.get("merged") is not True or sha is None:
+        return None
+    url = str(pr.get("html_url") or "")
+    return Alert(
+        f"review-to-linear: pr-{pr_number} merged {sha} r1",
+        f"PR #{pr_number} merged as {sha[:7]}",
+        (f"PR: {url}", f"Merge commit: {_commit_url(repo, sha)}"),
+        "PR merged",
+    )
 
 
 def _is_low(r: Review) -> bool:
@@ -719,6 +778,8 @@ def sync(
     repo: str,
     dry_run: bool = False,
     mention: MentionSource = "",
+    event: str = "",
+    payload: dict[str, Any] | None = None,
 ) -> int:
     """Post every alert for the PR that is not on its Linear issues yet, then sync the label.
 
@@ -739,15 +800,23 @@ def sync(
     reviews = [r for r in latest.values() if r is not None]
     title = str(pr.get("title") or "")
     url = str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr_number}")
-    alerts = [review_alert(r, pr_number, title, url, repo) for r in reviews]
-    if not alerts:
+    shared = [review_alert(r, pr_number, title, url, repo) for r in reviews]
+    merged = merged_alert(pr, pr_number, repo)
+    if merged:
+        shared.append(merged)
+
+    def alerts_for(ident: str) -> list[Alert]:
+        started = lifecycle_alert(event, payload or {}, pr, pr_number, ident)
+        return ([started] if started else []) + shared
+
+    if not any(alerts_for(ident) for ident in ids):
         log(f"PR #{pr_number} has nothing to post yet; skipping")
         return 0
     action = label_action(latest)
 
     if dry_run or linear is None:
         for ident in ids:
-            for alert in alerts:
+            for alert in alerts_for(ident):
                 print(f"--- {ident}\n{render_alert(alert)}\n")
             print(f"--- {ident} label: {action}\n")
         return 0
@@ -767,7 +836,7 @@ def sync(
         if issue is None:
             log(f"Linear issue {ident} not found; skipping it")
             continue
-        for alert in alerts:
+        for alert in alerts_for(ident):
             if is_posted(alert.key, issue.comment_bodies):
                 log(f"{ident}: {alert.kind} already posted")
                 continue
@@ -836,7 +905,16 @@ def main(argv: list[str] | None = None, opener: Opener = urllib.request.urlopen)
         def mention() -> str:
             return resolve_mention(bot, env) if bot is not None else ""
 
-        return sync(pr_number, gh, linear, repo, dry_run=args.dry_run, mention=mention)
+        return sync(
+            pr_number,
+            gh,
+            linear,
+            repo,
+            dry_run=args.dry_run,
+            mention=mention,
+            event=event,
+            payload=payload,
+        )
     except LinearError as e:
         print(f"Linear API error: {redact(str(e), secrets)}", file=sys.stderr)
         return 1

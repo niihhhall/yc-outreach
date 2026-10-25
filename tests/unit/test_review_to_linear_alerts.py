@@ -575,6 +575,186 @@ def test_main_posts_alert_with_mention_as_bot(env: pytest.MonkeyPatch) -> None:
     assert sum("AlertUser" in q for q in net.queries()) == 1
 
 
+# PR lifecycle: opened, reopened, ready for review, merged
+
+HEAD24 = "98bbab7b03d90cd8dfe669915eda6771e7836162"
+MERGE23 = "834ba0822e9bd8d0b91a2480e6ad612296044382"
+TITLE24 = "MARKEYE-92 B2: fast, reliable Slack Approve and Reject"
+
+
+def event_with(name: str, action: str) -> dict[str, Any]:
+    data: dict[str, Any] = fxj(name)
+    data["action"] = action
+    return data
+
+
+@pytest.mark.parametrize(
+    ("name", "action", "expected"),
+    [
+        ("pr24_opened_event.json", "opened", 24),
+        ("pr24_opened_event.json", "reopened", 24),
+        ("pr24_opened_event.json", "ready_for_review", 24),
+        ("pr24_opened_event.json", "synchronize", None),
+        ("pr24_opened_event.json", "edited", None),
+        ("pr23_closed_merged_event.json", "closed", 23),
+        ("pr23_closed_unmerged_event.json", "closed", None),
+    ],
+)
+def test_resolve_pr_number_pull_request(name: str, action: str, expected: int | None) -> None:
+    assert rtl.resolve_pr_number("pull_request", event_with(name, action), None) == expected
+
+
+def lifecycle_sync(
+    event: dict[str, Any], lin: FakeLinear, comments: list[dict[str, Any]] | None = None
+) -> int:
+    pr = event["pull_request"]
+    gh = FakeGitHub(pr, comments or [])
+    return rtl.sync(
+        int(pr["number"]), gh, lin, REPO, event="pull_request", payload=event, mention=MENTION
+    )
+
+
+def m92() -> FakeLinear:
+    return FakeLinear({"MARKEYE-92": fake_issue("MARKEYE-92")})
+
+
+def test_opened_alert_text() -> None:
+    lin = m92()
+    assert lifecycle_sync(fxj("pr24_opened_event.json"), lin) == 0
+    [body] = posted(lin, "MARKEYE-92")
+    assert body.splitlines() == [
+        f"{MENTION} PR #24 opened for MARKEYE-92: {TITLE24}",
+        "",
+        f"PR: {PR24_URL}",
+        "",
+        f"review-to-linear: pr-24 opened {HEAD24} r1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("action", "headline", "key"),
+    [
+        ("reopened", "PR #24 reopened for MARKEYE-92", "reopened"),
+        ("ready_for_review", "PR #24 ready for review for MARKEYE-92", "ready"),
+    ],
+)
+def test_reopened_and_ready_alert_texts(action: str, headline: str, key: str) -> None:
+    lin = m92()
+    lifecycle_sync(event_with("pr24_opened_event.json", action), lin)
+    [body] = posted(lin, "MARKEYE-92")
+    assert body.splitlines()[0] == f"{MENTION} {headline}: {TITLE24}"
+    assert body.splitlines()[-1] == f"review-to-linear: pr-24 {key} {HEAD24} r1"
+
+
+def test_lifecycle_alert_names_each_issue() -> None:
+    event = fxj("pr24_opened_event.json")
+    event["pull_request"]["body"] = "Refs MARKEYE-92\nRefs MARKEYE-93"
+    lin = FakeLinear(
+        {"MARKEYE-92": fake_issue("MARKEYE-92"), "MARKEYE-93": fake_issue("MARKEYE-93")}
+    )
+    lifecycle_sync(event, lin)
+    assert (
+        posted(lin, "MARKEYE-93")[0]
+        .splitlines()[0]
+        .endswith(f"PR #24 opened for MARKEYE-93: {TITLE24}")
+    )
+
+
+def test_merged_alert_text() -> None:
+    lin = m92()
+    assert lifecycle_sync(fxj("pr23_closed_merged_event.json"), lin) == 0
+    [body] = posted(lin, "MARKEYE-92")
+    assert body.splitlines() == [
+        f"{MENTION} PR #23 merged as 834ba08",
+        "",
+        f"PR: https://github.com/{REPO}/pull/23",
+        f"Merge commit: https://github.com/{REPO}/commit/{MERGE23}",
+        "",
+        f"review-to-linear: pr-23 merged {MERGE23} r1",
+    ]
+
+
+def test_merged_alert_recovered_by_dispatch() -> None:
+    pr = fxj("pr23_closed_merged_event.json")["pull_request"]
+    lin = m92()
+    rtl.sync(23, FakeGitHub(pr, []), lin, REPO, event="workflow_dispatch", payload={})
+    assert [b.splitlines()[0] for b in posted(lin, "MARKEYE-92")] == ["PR #23 merged as 834ba08"]
+
+
+def test_unmerged_pr_gets_no_merged_alert() -> None:
+    pr = fxj("pr23_closed_unmerged_event.json")["pull_request"]
+    lin = m92()
+    assert rtl.sync(23, FakeGitHub(pr, []), lin, REPO) == 0
+    assert lin.calls == []
+
+
+def test_closed_not_merged_posts_nothing(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "event.json"
+    path.write_text(fx("pr23_closed_unmerged_event.json"), encoding="utf-8")
+    env.setenv("GITHUB_EVENT_NAME", "pull_request")
+    env.setenv("GITHUB_EVENT_PATH", str(path))
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    net = Net(github={})
+    assert rtl.main([], opener=net) == 0
+    assert net.requests == []
+
+
+def test_main_posts_opened_alert_from_event(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "event.json"
+    event = fxj("pr24_opened_event.json")
+    path.write_text(json.dumps(event), encoding="utf-8")
+    env.setenv("GITHUB_EVENT_NAME", "pull_request")
+    env.setenv("GITHUB_EVENT_PATH", str(path))
+    env.setenv("LINEAR_BOT_TOKEN", BOT)
+    net = Net(
+        github={
+            f"/repos/{REPO}/pulls/24": event["pull_request"],
+            f"/repos/{REPO}/issues/24/comments": [],
+            f"/repos/{REPO}/commits/{HEAD24}/check-runs": {"total_count": 0, "check_runs": []},
+        }
+    )
+    assert rtl.main([], opener=net) == 0
+    [body] = comment_bodies(net)
+    assert body.startswith(f"PR #24 opened for MARKEYE-92: {TITLE24}\n")
+
+
+def test_opened_alert_posted_once() -> None:
+    lin = m92()
+    event = fxj("pr24_opened_event.json")
+    lifecycle_sync(event, lin)
+    lifecycle_sync(event, lin)
+    assert len(posted(lin, "MARKEYE-92")) == 1
+
+
+def test_opened_alert_from_fork_skipped() -> None:
+    event = fxj("pr24_opened_event.json")
+    event["pull_request"]["head"]["repo"] = {"full_name": "someone/yc-outreach"}
+    lin = m92()
+    assert lifecycle_sync(event, lin) == 0
+    assert lin.calls == []
+
+
+def test_opened_alert_ignores_other_pr_event() -> None:
+    event = fxj("pr24_opened_event.json")
+    pr = dict(event["pull_request"], number=25)
+    lin = m92()
+    rtl.sync(25, FakeGitHub(pr, []), lin, REPO, event="pull_request", payload=event)
+    assert lin.calls == []
+
+
+def test_lifecycle_title_dashes_removed_and_cut() -> None:
+    event = fxj("pr24_opened_event.json")
+    event["pull_request"]["title"] = "MARKEYE-92 fast \u2014 clicks \u2013 now\n" + "x" * 300
+    lin = m92()
+    lifecycle_sync(event, lin)
+    first = posted(lin, "MARKEYE-92")[0].splitlines()[0]
+    assert "\u2014" not in first
+    assert "\u2013" not in first
+    title = first.split(": ", 1)[1]
+    assert title.startswith("MARKEYE-92 fast - clicks - now x")
+    assert len(title) == 120
+
+
 def test_auth_repr_hides_token() -> None:
     auth = rtl.LinearAuth(BOT, bearer=True, mode="bot")
     assert BOT not in repr(auth)
