@@ -16,7 +16,16 @@ from outreach.actions.send import Sender, check_sending_domain
 from outreach.adapters.email import Verification
 from outreach.adapters.mailer import SentMessage
 from outreach.config import GuardrailsConfig
-from outreach.domain import Channel, Confidence, EmailStatus, GateResult, Stage, SuppressionReason
+from outreach.domain import (
+    Channel,
+    Confidence,
+    Draft,
+    EmailStatus,
+    GateResult,
+    ReviewStatus,
+    Stage,
+    SuppressionReason,
+)
 from outreach.domain.models import suppression_for
 from outreach.errors import AuthError, ConfigError, LockHeldError, VendorError
 from outreach.services.agentmail import AgentMailMailer
@@ -694,3 +703,22 @@ def test_slack_post_approval_maps_errors() -> None:
     client = httpx.Client(transport=httpx.MockTransport(rec))
     with pytest.raises(AuthError):
         SlackNotifier("xoxb-test", "C123", client=client).post_approval("t", "recC1")
+
+
+@pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED])
+def test_sender_refuses_a_turned_down_draft_even_if_approved_is_ticked(
+    gcfg: GuardrailsConfig, status: ReviewStatus
+) -> None:
+    store, (did,) = setup(gcfg)
+    base = store.get_draft(did)
+    # approved=True with a turned-down status cannot be built through validation: it is what a
+    # hand tick in Airtable would look like, so bypass validation to model it.
+    forced = Draft.model_construct(**{**base.model_dump(), "review_status": status,
+                                      "review_note": "no", "reviewed_by": "U1AAA",
+                                      "reviewed_at": NOW, "approved": True})  # fmt: skip
+    store._drafts[did] = forced  # type: ignore[attr-defined]
+    mailer = FakeMailer()
+    report = sender(store, gcfg, mailer).run()
+    assert report.sent == []
+    assert "review_not_cleared" in report.blocked[did]
+    assert mailer.sent == []

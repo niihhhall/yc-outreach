@@ -1,4 +1,6 @@
-"""POST /webhooks/slack: Slack interactivity for the approval alert's Approve button.
+"""POST /webhooks/slack: Slack interactivity for the approval alert and the per-draft review.
+Per-draft Approve / Reject / reject form submission live in slack_review.py; the company-level
+Approve button below keeps working for old messages.
 
 Verified with the signing secret (v0 HMAC over the raw body, 5 minute window) before the
 body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may approve (403 otherwise).
@@ -23,7 +25,11 @@ from fastapi import APIRouter, Request
 from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
-from outreach.adapters.mailer import APPROVE_ACTION_ID
+from outreach.adapters.mailer import (
+    APPROVE_ACTION_ID,
+    APPROVE_DRAFT_ACTION_ID,
+    REJECT_DRAFT_ACTION_ID,
+)
 from outreach.log import log_context
 from outreach.services.notify import approved_blocks
 from outreach.web.body import read_limited_body
@@ -32,6 +38,12 @@ from outreach.web.responses import reply
 from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
 from outreach.web.signing import verify_slack
+from outreach.web.slack_review import (
+    approve_draft,
+    open_reject_form,
+    reject_submission,
+    user_id_of,
+)
 from outreach.web.slack_update import is_slack_response_url
 from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
@@ -39,6 +51,16 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID)
+
+
+def _first_action(data: dict[str, Any]) -> dict[str, Any] | None:
+    actions = data.get("actions")
+    if not isinstance(actions, list):
+        return None
+    return next(
+        (a for a in actions if isinstance(a, dict) and a.get("action_id") in ACTION_IDS), None
+    )
 
 
 def _payload(body: bytes) -> dict[str, Any] | None:
@@ -66,19 +88,24 @@ async def slack_webhook(request: Request) -> JSONResponse:
     if data is None:
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
-    actions = data.get("actions")
-    action = next((a for a in actions if isinstance(a, dict)
-                   and a.get("action_id") == APPROVE_ACTION_ID), None) if isinstance(
-        actions, list) else None  # fmt: skip
-    if data.get("type") != "block_actions" or action is None:
+    user_id = user_id_of(data)
+    allowed = user_id in deps.settings.approver_ids
+    kind = data.get("type")
+    action = _first_action(data)
+    if kind == "view_submission":
+        log.info("slack_review_submit", extra={"approver_allowed": allowed})  # never the user id
+        return await reject_submission(deps, data) if allowed else reply(403)
+    if kind != "block_actions" or action is None:
         log.info("webhook_ignored", extra={"source": "slack"})
         return reply(200)
-    user = data.get("user")
-    user_id = user.get("id") if isinstance(user, dict) else None
-    allowed = isinstance(user_id, str) and user_id in deps.settings.approver_ids
     log.info("slack_approve_click", extra={"approver_allowed": allowed})  # never the user id
     if not allowed:
         return reply(403)
+    action_id = action.get("action_id")
+    if action_id == APPROVE_DRAFT_ACTION_ID:
+        return await approve_draft(deps, data, action.get("value"))
+    if action_id == REJECT_DRAFT_ACTION_ID:
+        return await open_reject_form(deps, data, action.get("value"))
     company_id = action.get("value")
     if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
         log.warning("webhook_bad_payload", extra={"source": "slack"})

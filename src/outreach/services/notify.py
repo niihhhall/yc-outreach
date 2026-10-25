@@ -12,7 +12,14 @@ from typing import Any, Final
 
 import httpx
 
-from outreach.adapters.mailer import APPROVE_ACTION_ID
+from outreach.adapters.mailer import (
+    APPROVE_ACTION_ID,
+    APPROVE_DRAFT_ACTION_ID,
+    REJECT_DRAFT_ACTION_ID,
+    DraftReview,
+)
+from outreach.domain.enums import Channel
+from outreach.domain.review import draft_value
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -54,12 +61,80 @@ class GoogleDoh:
         return out
 
 
+CHANNEL_LABELS: Final = {
+    Channel.EMAIL: "Email",
+    Channel.LI_NOTE: "LinkedIn note",
+    Channel.LI_DM: "LinkedIn DM",
+    Channel.X_DM: "X DM",
+}
+SECTION_LIMIT: Final = 3000  # Slack: a section text is at most 3000 characters
+BODY_SHOWN: Final = 2800
+NOTES_SHOWN: Final = 500
+SUBJECT_SHOWN: Final = 300
+TRUNCATED: Final = "...(truncated, full text in Airtable)"
+
+
+def review_header(review: DraftReview) -> str:
+    """Short line: channel, founder first name, company. Also the notification fallback."""
+    label = CHANNEL_LABELS[review.channel]
+    return f"{review.banner}{label} draft for {review.founder_first_name} at {review.company_name}"
+
+
+def _shown(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + TRUNCATED
+
+
+def draft_review_blocks(review: DraftReview) -> list[dict[str, Any]]:
+    """One draft: header, (subject), full body, gate result and notes, Approve and Reject."""
+    head = review_header(review)
+    if review.channel is Channel.EMAIL and review.subject:
+        head += f"\nSubject: {_shown(review.subject, SUBJECT_SHOWN)}"
+    gate = f"Gate: {review.gate_result.value if review.gate_result else 'none'}"
+    if review.gate_notes:
+        gate += f" | {_shown(review.gate_notes, NOTES_SHOWN)}"
+    value = draft_value(review.company_id, review.draft_id, review.content_hash)
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": head}},
+        {"type": "section",
+         "text": {"type": "plain_text", "text": _shown(review.body, BODY_SHOWN) or "(empty)"}},
+        {"type": "context", "elements": [{"type": "plain_text", "text": gate}]},
+        {"type": "actions", "elements": [
+            {
+                "type": "button", "action_id": APPROVE_DRAFT_ACTION_ID, "value": value,
+                "style": "primary", "text": {"type": "plain_text", "text": "Approve"},
+                "confirm": {
+                    "title": {"type": "plain_text", "text": "Approve this draft?"},
+                    "text": {"type": "plain_text",
+                             "text": "It becomes eligible to send once the sequence runs."},
+                    "confirm": {"type": "plain_text", "text": "Approve"},
+                    "deny": {"type": "plain_text", "text": "Cancel"},
+                },
+            },
+            {
+                "type": "button", "action_id": REJECT_DRAFT_ACTION_ID, "value": value,
+                "style": "danger", "text": {"type": "plain_text", "text": "Reject"},
+            },
+        ]},
+    ]  # fmt: skip
+
+
+def reviewed_blocks(header: str, note: str) -> list[dict[str, Any]]:
+    """The review message after a click: header, no buttons, one line saying what happened."""
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": header[:SECTION_LIMIT]}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": note[:SECTION_LIMIT]}]},
+    ]
+
+
 class StdoutNotifier:
     def post(self, text: str) -> None:
         print(text, file=sys.stdout)  # noqa: T201
 
     def post_approval(self, text: str, company_id: str) -> None:
         self.post(text)  # no button on stdout: `outreach` has no approve command here
+
+    def post_draft_review(self, review: DraftReview) -> None:
+        self.post(f"{review_header(review)}\n{review.body}")
 
 
 def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
@@ -81,12 +156,17 @@ def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
     ]  # fmt: skip
 
 
+def slack_when(unix: float) -> str:
+    """Slack mrkdwn date: Slack shows the local time, with a UTC fallback."""
+    return f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
+
+
 def approved_blocks(
     text: str, user_id: str, unix: float, *, approved: bool
 ) -> list[dict[str, Any]]:
     """The alert after a click: same text, no button, one line saying what happened.
     `<@id>` and `<!date^...>` are Slack mrkdwn: Slack renders the name and the local time."""
-    when = f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
+    when = slack_when(unix)
     note = (
         f"Approved by <@{user_id}> at {when}. Only drafts approved in Airtable are sent."
         if approved
@@ -115,6 +195,10 @@ class SlackNotifier:
         """`text` stays as the notification fallback; blocks add the Approve button."""
         self._send({"channel": self._channel, "text": text,
                     "blocks": approval_blocks(text, company_id)})  # fmt: skip
+
+    def post_draft_review(self, review: DraftReview) -> None:
+        self._send({"channel": self._channel, "text": review_header(review),
+                    "blocks": draft_review_blocks(review)})  # fmt: skip
 
     def _send(self, payload: dict[str, Any]) -> None:
         request = self._client.build_request("POST", SLACK, json=payload, headers=self._headers)

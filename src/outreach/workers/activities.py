@@ -20,18 +20,24 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.actions.draft import Drafter
+from outreach.actions.draft import Drafter, first_name
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.research import Research
 from outreach.actions.send import Sender
 from outreach.adapters.llm import LLM
-from outreach.adapters.mailer import ApprovalNotifier, Notifier
+from outreach.adapters.mailer import (
+    ApprovalNotifier,
+    DraftReview,
+    DraftReviewNotifier,
+    Notifier,
+)
 from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings
 from outreach.domain.enums import Stage
 from outreach.domain.models import StageResult
+from outreach.domain.review import content_hash, needs_review
 from outreach.domain.stages import is_done
 from outreach.errors import ConfigError, OutreachError
 from outreach.log import log_context
@@ -371,6 +377,40 @@ class PipelineActivities:
                 notifier.post_approval(text, inp.company_id)  # Slack: Approve sends button
             else:
                 notifier.post(text)
+            if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, DraftReviewNotifier):
+                self._post_draft_reviews(notifier, inp.company_id)
+
+    def _post_draft_reviews(self, notifier: DraftReviewNotifier, company_id: str) -> None:
+        """One Slack message per draft that needs review. A failed post never stops the rest.
+        Draft text goes only through the notifier; logs carry ids and counts."""
+        store = self.store()
+        company = store.get_company(company_id)
+        posted = failed = 0
+        for founder in store.list_founders(company_id):
+            if founder.id is None:
+                continue
+            suppressed = store.is_suppressed(
+                email=founder.email, founder_id=founder.id,
+                linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+            )  # fmt: skip
+            for draft in store.list_drafts(founder_id=founder.id, sent=False):
+                if draft.id is None or not needs_review(draft, suppressed=suppressed):
+                    continue
+                try:  # building or posting one review must never hide the other drafts
+                    review = DraftReview(
+                        company_id=company_id, company_name=company.name,
+                        founder_first_name=first_name(founder.name).strip() or "there",
+                        draft_id=draft.id, channel=draft.channel, subject=draft.subject,
+                        body=draft.body, gate_result=draft.gate_result,
+                        gate_notes=draft.gate_notes, content_hash=content_hash(draft),
+                    )  # fmt: skip
+                    notifier.post_draft_review(review)
+                    posted += 1
+                except Exception as exc:  # one bad draft or Slack error: log ids only
+                    failed += 1
+                    log.warning("review_post_failed", extra={
+                        "draft_id": draft.id, "error": type(exc).__name__})  # fmt: skip
+        log.info("review_posted", extra={"posted": posted, "failed": failed})
 
     def all(self) -> list[Callable[..., Any]]:
         return [

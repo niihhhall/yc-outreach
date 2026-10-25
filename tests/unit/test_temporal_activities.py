@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,15 @@ from temporalio.testing import ActivityEnvironment
 
 from outreach.actions.brief import BriefAndPlan
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.domain import Stage, StageResult
+from outreach.domain import (
+    Channel,
+    GateResult,
+    ReviewStatus,
+    Stage,
+    StageResult,
+    SuppressionReason,
+    suppression_for,
+)
 from outreach.errors import AuthError
 from outreach.guardrails import reply_policy
 from outreach.services.memory_store import InMemoryStore
@@ -27,11 +37,12 @@ from outreach.workflows.contract import (
     SendInput,
     SocialInput,
 )
-from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_founder
+from tests.conftest import REPO_CONFIG, edit_yaml, make_company, make_draft, make_founder
 from tests.unit.test_send import FakeMailer, sender, setup
 from tests.unit.test_temporal_contract import env_with
 
 ENV = ActivityEnvironment()
+NOW_UTC = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
 
 
 class FakeStage:
@@ -335,3 +346,166 @@ def test_alert_approval_needed_plain_notifier_posts(cfg: AppConfig, env: EnvSett
     ENV.run(acts(cfg, env, InMemoryStore(), notifier=n).alert_operator,
             AlertInput("approval_needed", "recC"))  # fmt: skip
     assert n.posts == ["[approval_needed] company recC"]
+
+
+# ---------- per-draft review messages (MARKEYE-92 slice B) ----------
+
+
+class FakeReviewNotifier(FakeApprovalNotifier):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reviews: list[Any] = []
+        self.fail_for: set[str] = set()
+
+    def post_draft_review(self, review: Any) -> None:
+        if review.draft_id in self.fail_for:
+            raise RuntimeError("slack down")
+        self.reviews.append(review)
+
+
+def _review_setup(store: InMemoryStore, **draft_kw: Any) -> tuple[str, str, dict[Channel, str]]:
+    company = store.create_company(make_company())
+    assert company.id is not None
+    founder = store.create_founder(make_founder(id=None, company_id=company.id))
+    assert founder.id is not None
+    ids: dict[Channel, str] = {}
+    for channel in Channel:
+        d = store.create_draft(make_draft(
+            id=None, founder_id=founder.id, channel=channel,
+            subject="Hello" if channel is Channel.EMAIL else None,
+            **{"approved": False, **draft_kw}))  # fmt: skip
+        assert d.id is not None
+        ids[channel] = d.id
+    return company.id, founder.id, ids
+
+
+def _approval(a: PipelineActivities, company_id: str) -> None:
+    ENV.run(a.alert_operator, AlertInput("approval_needed", company_id, detail="drafts gated"))
+
+
+def test_approval_alert_posts_one_message_per_eligible_draft(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    n = FakeReviewNotifier()
+    _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert len(n.approvals) == 1  # the company message is kept
+    assert {r.channel for r in n.reviews} == set(Channel)
+    assert {r.draft_id for r in n.reviews} == set(ids.values())
+    email = next(r for r in n.reviews if r.channel is Channel.EMAIL)
+    assert (email.company_name, email.founder_first_name, email.subject) == (
+        "Example Co", "Ada", "Hello")  # fmt: skip
+    assert email.content_hash
+    assert n.posts == []
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"gate_result": None},
+        {"gate_result": GateResult.UNCHECKED},
+        {"sent_at": NOW_UTC, "sent_from": "a@b.co"},
+        {
+            "review_status": ReviewStatus.APPROVED,
+            "approved": True,
+            "reviewed_by": "U1AAA",
+            "reviewed_at": NOW_UTC,
+        },
+        {
+            "review_status": ReviewStatus.REJECTED,
+            "review_note": "no",
+            "reviewed_by": "U1AAA",
+            "reviewed_at": NOW_UTC,
+        },
+        {
+            "review_status": ReviewStatus.CHANGES_REQUESTED,
+            "review_note": "no",
+            "reviewed_by": "U1AAA",
+            "reviewed_at": NOW_UTC,
+        },
+    ],
+    ids=["ungated", "unchecked", "sent", "approved", "rejected", "changes"],
+)
+def test_approval_alert_skips_ineligible_drafts(
+    cfg: AppConfig, env: EnvSettings, kw: dict[str, Any]
+) -> None:
+    store = InMemoryStore()
+    company_id, _, _ = _review_setup(store, **kw)
+    n = FakeReviewNotifier()
+    _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert n.reviews == []
+    assert len(n.approvals) == 1
+
+
+def test_approval_alert_skips_suppressed_founders(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    company_id, founder_id, _ = _review_setup(store)
+    store.add_suppression(
+        suppression_for(store.get_founder(founder_id), SuppressionReason.MANUAL, NOW_UTC)
+    )
+    n = FakeReviewNotifier()
+    _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert n.reviews == []
+
+
+def test_one_failed_review_post_does_not_stop_the_others(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    n = FakeReviewNotifier()
+    n.fail_for = {ids[Channel.EMAIL]}
+    with caplog.at_level(logging.WARNING):
+        _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert len(n.reviews) == 3
+    assert "Hello" not in caplog.text
+    assert "slack down" not in caplog.text
+
+
+def test_other_alert_kinds_post_no_reviews(cfg: AppConfig, env: EnvSettings) -> None:
+    store = InMemoryStore()
+    company_id, founder_id, _ = _review_setup(store)
+    n = FakeReviewNotifier()
+    ENV.run(acts(cfg, env, store, notifier=n).alert_operator,
+            AlertInput("reply", company_id, founder_id, "reply interested"))  # fmt: skip
+    assert n.reviews == []
+
+
+def test_approval_alert_without_review_support_posts_company_message(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    store = InMemoryStore()
+    company_id, _, _ = _review_setup(store)
+    n = FakeApprovalNotifier()
+    _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert len(n.approvals) == 1
+
+
+def test_blank_founder_name_still_gets_a_review_and_later_drafts_post(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = InMemoryStore()
+    company_id, founder_id, ids = _review_setup(store)
+    blank = store.get_founder(founder_id).model_copy(update={"name": "   "})
+    store.update_founder(blank)
+    n = FakeReviewNotifier()
+    n.fail_for = {ids[Channel.EMAIL]}
+    with caplog.at_level(logging.WARNING):
+        _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert len(n.reviews) == len(Channel) - 1
+    assert all(r.founder_first_name == "there" for r in n.reviews)
+
+
+def test_failure_on_a_middle_draft_neither_raises_nor_reposts_the_others(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    """A raise fails the activity; the Temporal retry would post the sent drafts twice."""
+    store = InMemoryStore()
+    company_id, _, ids = _review_setup(store)
+    n = FakeReviewNotifier()
+    n.fail_for = {ids[Channel.LI_NOTE]}
+    _approval(acts(cfg, env, store, notifier=n), company_id)  # must not raise
+    posted = [r.draft_id for r in n.reviews]
+    assert len(posted) == len(set(posted)) == len(Channel) - 1
+    assert ids[Channel.LI_NOTE] not in posted

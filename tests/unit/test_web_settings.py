@@ -186,3 +186,12 @@ def test_dedupe_state_errors_never_raise(caplog: pytest.LogCaptureFixture) -> No
         assert d.seen("x") is False
         d.mark("x")
     assert [r.msg for r in caplog.records].count("webhook_dedupe_unavailable") == 2
+
+
+def test_slack_bot_token_is_optional_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert WebSettings.from_env(web_env(monkeypatch)).slack_bot_token is None
+    s = WebSettings.from_env(web_env(monkeypatch, SLACK_BOT_TOKEN="xoxb-synthetic-token"))
+    assert isinstance(s.slack_bot_token, SecretStr)
+    assert s.slack_bot_token.get_secret_value() == "xoxb-synthetic-token"
+    assert "xoxb-synthetic-token" not in repr(s)
+    assert "xoxb-synthetic-token" not in str(s)
