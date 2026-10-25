@@ -28,6 +28,7 @@ from outreach.domain.models import Draft, Founder
 from outreach.domain.review import (
     DraftRef,
     approved_update,
+    content_hash,
     parse_draft_value,
     refusal,
     rejected_update,
@@ -133,7 +134,8 @@ def _answer(deps: WebDeps, data: dict[str, Any], note: str) -> JSONResponse:
     return response
 
 
-def _user_id(data: dict[str, Any]) -> str:
+def user_id_of(data: dict[str, Any]) -> str:
+    """Slack member id of the clicker ('' when absent). Shared with web/slack.py."""
     user = data.get("user")
     uid = user.get("id") if isinstance(user, dict) else None
     return uid if isinstance(uid, str) else ""
@@ -144,39 +146,73 @@ async def approve_draft(deps: WebDeps, data: dict[str, Any], value: object) -> J
     if ref is None:
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
+    # check, write and signal run under the draft's lock (see _fresh for the second layer)
     with log_context(company_id=ref.company_id, stage="review"):
-        checked = await _check(deps, ref, reject=False)
-        if checked is None:
+        async with deps.review_locks.hold(ref.draft_id):
+            return await _approve_locked(deps, data, ref)
+
+
+async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> str | None:
+    """Second layer: re-read the draft right before the write and refuse when it is no longer
+    what the first read saw. Airtable has no conditional update, so a change made outside this
+    process (an edit, a gate re-run) between the read and the write can only be caught here.
+    The Slice C redraft runs in the worker process and will need its own guard."""
+    again = await _check(deps, ref, reject=reject)
+    if again is None:
+        return "unreadable"
+    loaded, code = again
+    if code is not None or loaded.draft is None:
+        return code or "missing"
+    now = loaded.draft
+    if (now.review_status, now.approved, content_hash(now)) != (
+        seen.review_status,
+        seen.approved,
+        content_hash(seen),
+    ):
+        return "stale"
+    return None
+
+
+async def _approve_locked(deps: WebDeps, data: dict[str, Any], ref: DraftRef) -> JSONResponse:
+    checked = await _check(deps, ref, reject=False)
+    if checked is None:
+        return reply(503)
+    loaded, code = checked
+    if code is not None or loaded.draft is None:
+        log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
+                                             "action": "approve"})  # fmt: skip
+        return _answer(deps, data, NOTES.get(code or "missing", NOTES["missing"]))
+    draft = loaded.draft
+    user_id = user_id_of(data)
+    if not (draft.review_status is ReviewStatus.APPROVED and draft.approved):
+        changed = await _fresh(deps, ref, draft, reject=False)
+        if changed == "unreadable":
             return reply(503)
-        loaded, code = checked
-        if code is not None or loaded.draft is None:
-            log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
+        if changed is not None:
+            log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
                                                  "action": "approve"})  # fmt: skip
-            return _answer(deps, data, NOTES.get(code or "missing", NOTES["missing"]))
-        draft = loaded.draft
-        user_id = _user_id(data)
-        if not (draft.review_status is ReviewStatus.APPROVED and draft.approved):
-            try:
-                updated = approved_update(draft, user_id, deps.now())
-                await asyncio.to_thread(deps.store.update_draft, updated)
-            except (OutreachError, ValueError) as exc:
-                log.error("review_write_failed", extra={"draft_id": ref.draft_id,
-                                                        "error": type(exc).__name__})  # fmt: skip
-                return reply(503)
-            by, at = user_id, deps.now()
-            log.info("draft_approved", extra={"draft_id": ref.draft_id})
-        else:
-            by, at = draft.reviewed_by or user_id, draft.reviewed_at or deps.now()
-            log.info("draft_already_approved", extra={"draft_id": ref.draft_id})
-        workflow_id = founder_sequence_id(ref.company_id)
-        try:  # idempotent: also finishes a click whose first signal failed
-            result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
-                                                timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
-        except SignalError as exc:
-            log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
+            return _answer(deps, data, NOTES.get(changed, NOTES["stale"]))
+        try:
+            updated = approved_update(draft, user_id, deps.now())
+            await asyncio.to_thread(deps.store.update_draft, updated)
+        except (OutreachError, ValueError) as exc:
+            log.error("review_write_failed", extra={"draft_id": ref.draft_id,
+                                                    "error": type(exc).__name__})  # fmt: skip
             return reply(503)
-        if result is SignalResult.NO_WORKFLOW:
-            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+        by, at = user_id, deps.now()
+        log.info("draft_approved", extra={"draft_id": ref.draft_id})
+    else:
+        by, at = draft.reviewed_by or user_id, draft.reviewed_at or deps.now()
+        log.info("draft_already_approved", extra={"draft_id": ref.draft_id})
+    workflow_id = founder_sequence_id(ref.company_id)
+    try:  # idempotent: also finishes a click whose first signal failed
+        result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
+                                            timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
+    except SignalError as exc:
+        log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
+        return reply(503)
+    if result is SignalResult.NO_WORKFLOW:
+        log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
     response = reply(200)
     response.background = BackgroundTask(_show_approved, deps, data, by, at)
     return response
@@ -303,23 +339,37 @@ async def reject_submission(deps: WebDeps, data: dict[str, Any]) -> JSONResponse
     if len(reason) > REASON_MAX:
         return _errors(f"At most {REASON_MAX} characters")
     with log_context(company_id=ref.company_id, stage="review"):
-        checked = await _check(deps, ref, reject=True)
-        if checked is None:
-            return reply(503)
-        loaded, code = checked
-        if code is not None or loaded.draft is None:
-            log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
-                                                 "action": "reject_submit"})  # fmt: skip
-            return _errors(NOTES.get(code or "missing", NOTES["missing"]))
-        user_id = _user_id(data)
-        try:
-            updated = rejected_update(loaded.draft, user_id, deps.now(), reason)
-            await asyncio.to_thread(deps.store.update_draft, updated)
-        except (OutreachError, ValueError) as exc:
-            log.error("review_write_failed", extra={"draft_id": ref.draft_id,
-                                                    "error": type(exc).__name__})  # fmt: skip
-            return reply(503)
-        log.info("draft_rejected", extra={"draft_id": ref.draft_id})
+        async with deps.review_locks.hold(ref.draft_id):
+            return await _reject_locked(deps, data, ref, reason, channel, ts)
+
+
+async def _reject_locked(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str,
+                         channel: str, ts: str) -> JSONResponse:  # fmt: skip
+    checked = await _check(deps, ref, reject=True)
+    if checked is None:
+        return reply(503)
+    loaded, code = checked
+    if code is not None or loaded.draft is None:
+        log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
+                                             "action": "reject_submit"})  # fmt: skip
+        return _errors(NOTES.get(code or "missing", NOTES["missing"]))
+    changed = await _fresh(deps, ref, loaded.draft, reject=True)
+    if changed == "unreadable":
+        return reply(503)
+    if changed is not None:
+        log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": changed,
+                                             "action": "reject_submit"})  # fmt: skip
+        return _errors(NOTES.get(changed, NOTES["stale"]))
+    user_id = user_id_of(data)
+    try:
+        updated = rejected_update(loaded.draft, user_id, deps.now(), reason)
+        await asyncio.to_thread(deps.store.update_draft, updated)
+    except (OutreachError, ValueError) as exc:
+        log.error("review_write_failed", extra={"draft_id": ref.draft_id,
+                                                "error": type(exc).__name__})  # fmt: skip
+        return reply(503)
+    log.info("draft_rejected", extra={"draft_id": ref.draft_id})
+
     response = JSONResponse({"response_action": "clear"})
     if channel and ts:
         response.background = BackgroundTask(

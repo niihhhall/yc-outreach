@@ -38,7 +38,12 @@ from outreach.web.responses import reply
 from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
 from outreach.web.signing import verify_slack
-from outreach.web.slack_review import approve_draft, open_reject_form, reject_submission
+from outreach.web.slack_review import (
+    approve_draft,
+    open_reject_form,
+    reject_submission,
+    user_id_of,
+)
 from outreach.web.slack_update import is_slack_response_url
 from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
@@ -47,12 +52,6 @@ router = APIRouter()
 
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID)
-
-
-def _user_id(data: dict[str, Any]) -> str:
-    user = data.get("user")
-    uid = user.get("id") if isinstance(user, dict) else None
-    return uid if isinstance(uid, str) else ""
 
 
 def _first_action(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -89,7 +88,7 @@ async def slack_webhook(request: Request) -> JSONResponse:
     if data is None:
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
-    user_id = _user_id(data)
+    user_id = user_id_of(data)
     allowed = user_id in deps.settings.approver_ids
     kind = data.get("type")
     action = _first_action(data)

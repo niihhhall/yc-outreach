@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -16,6 +18,7 @@ from outreach.domain.models import suppression_for
 from outreach.domain.review import content_hash, draft_value
 from outreach.errors import VendorError
 from outreach.web.signals import SignalError
+from outreach.web.slack_review import approve_draft, reject_submission
 from tests.conftest import REPO_CONFIG, make_company, make_draft, make_founder
 from tests.unit.web_helpers import APPROVER, NOW, UNIX, Web, sign_slack, web_env
 
@@ -444,3 +447,93 @@ def test_rejected_draft_cannot_be_approved_afterwards(web: Web) -> None:
     assert seed.draft.review_status is ReviewStatus.REJECTED
     assert seed.draft.approved is False
     assert web.signaler.calls == []
+
+
+# ---------- concurrent review clicks (one final state) ----------
+def _slow_reads(web: Web) -> None:
+    """Every draft read takes a moment, so two unserialized handlers would both see pending."""
+    real = web.store.get_draft
+
+    def slow(draft_id: str) -> Draft:
+        draft = real(draft_id)
+        time.sleep(0.05)
+        return draft
+
+    web.store.get_draft = slow  # type: ignore[method-assign]
+
+
+def _approve_data() -> dict[str, Any]:
+    return {"user": {"id": APPROVER}, "response_url": RESPONSE_URL}
+
+
+def _reject_data(seed: Seed) -> dict[str, Any]:
+    values = {"reason_block": {"reason": {"type": "plain_text_input", "value": REASON}}}
+    view = {"callback_id": "reject_draft_modal", "private_metadata": metadata(seed),
+            "state": {"values": values}}  # fmt: skip
+    return {"type": "view_submission", "user": {"id": APPROVER}, "view": view}
+
+
+@pytest.mark.parametrize("approve_first", [True, False], ids=["approve_first", "reject_first"])
+def test_concurrent_approve_and_reject_end_in_one_consistent_state(
+    web: Web, approve_first: bool
+) -> None:
+    seed = Seed(web)
+    _slow_reads(web)
+    deps = web.app.state.deps
+    value = seed.value
+    meta_seed = _reject_data(seed)
+
+    async def race() -> None:
+        approve = approve_draft(deps, _approve_data(), value)
+        reject = reject_submission(deps, meta_seed)
+        await asyncio.gather(*((approve, reject) if approve_first else (reject, approve)))
+
+    asyncio.run(race())
+    d = seed.draft
+    if d.review_status is ReviewStatus.REJECTED:
+        assert d.approved is False
+        assert web.signaler.calls == []  # the refused Approve never wakes the workflow
+    else:
+        assert d.review_status is ReviewStatus.APPROVED
+        assert d.approved is True
+        assert len(web.signaler.calls) == 1
+        assert d.review_note is None  # the refused Reject wrote nothing
+    assert (d.review_status is ReviewStatus.APPROVED) == d.approved
+
+
+def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
+    seed = Seed(web)
+    deps = web.app.state.deps
+    value = seed.value  # hashed before the store is wrapped
+    real = web.store.get_draft
+    reads: list[int] = []
+
+    def edited_after_first_read(draft_id: str) -> Draft:
+        draft = real(draft_id)
+        reads.append(1)
+        if len(reads) == 2:  # the re-read just before the write sees another process's edit
+            web.store.update_draft(draft.model_copy(update={"body": "Edited elsewhere."}))
+            return real(draft_id)
+        return draft
+
+    web.store.get_draft = edited_after_first_read  # type: ignore[method-assign]
+    resp = asyncio.run(approve_draft(deps, _approve_data(), value))
+    assert resp.status_code == 200
+    d = seed.draft
+    assert (d.approved, d.review_status, d.reviewed_by) == (False, None, None)
+    assert web.signaler.calls == []
+
+
+def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -> None:
+    """Contract: Approve ticks only its own draft and sends one idempotent signal per click."""
+    seed = Seed(web)
+    other = web.store.create_draft(make_draft(
+        id=None, founder_id=seed.founder_id, channel=Channel.LI_NOTE,
+        subject=None, approved=False))  # fmt: skip
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 1
+    assert other.id is not None
+    untouched = web.store.get_draft(other.id)
+    assert (untouched.approved, untouched.review_status) == (False, None)
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 2  # per click, never batched or skipped
