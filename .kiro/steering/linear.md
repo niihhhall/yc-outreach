@@ -27,11 +27,12 @@ Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`, `Blocked
 - Never push to `main`; never merge without the operator's yes.
 
 ## Bot reviews (Greptile, Alex, Macroscope)
-- Every PR gets reviewed by Greptile and Alex. Read both before asking to merge.
-- Macroscope (GitHub app, installed for all repos) is a third, advisory reviewer. Trigger it by commenting @macroscope-app review on the PR. Read its findings like the others and fix real ones with a regression test; its output is not a merge gate (no score is required) until its format is known. Say here what it reports once it has reviewed a PR.
-- Bot triggers: post /alex and @greptileai as their own comments, each alone on the line. A trigger buried inside a longer comment is ignored by Alex.
-- Confidence 3/5 or lower, or any P1 → do not merge. Fix with a regression test per finding, push, then ask for re-review (comment `/alex` and `@greptileai`).
-- Exception (operator approved): a P1 proven to be a false positive (shown by running the tool or a test, explained in a PR comment) does not block the merge, as long as the other bot scores 4/5 or higher, CI is green and no other P1 is open. Note it in the Linear review comment.
+- Greptile is unavailable (operator decision 2026-10-25: free plan, the 50 credits are used up). Do not trigger it and do not wait for it. Macroscope takes its place as the second reviewer next to Alex. If the operator upgrades Greptile, restore it as a required reviewer.
+- Every PR gets reviewed by Alex and Macroscope. Read both before asking to merge.
+- Macroscope (GitHub app, installed for all repos): trigger it by commenting @macroscope-app review on the PR. It reports two GitHub checks, Approvability and Correctness, plus a comment with a verdict ("Approved at <sha>") and no numeric score. It counts as clean when Approvability says Approved on the current head commit and the Correctness check passes. Fix its real findings with a regression test.
+- Bot triggers: post /alex and @macroscope-app review as their own comments, each alone on the line. A trigger buried inside a longer comment is ignored by Alex.
+- Alex confidence 3/5 or lower, any P1, or a Macroscope review that is not approved or has a failing Correctness check → do not merge. Fix with a regression test per finding, push, then ask for re-review (comment `/alex` and `@macroscope-app review`).
+- Exception (operator approved): a P1 proven to be a false positive (shown by running the tool or a test, explained in a PR comment) does not block the merge, as long as the other bot is clean (Alex 4/5 or higher, or Macroscope approved), CI is green and no other P1 is open. Note it in the Linear review comment.
 - After a review, comment on the Linear issue: score from each bot, P1/P2 counts, one line per P1, PR link.
 - Review-result comments in Linear are posted by `.github/workflows/review-to-linear.yml` (one comment per bot review; label `review-low` while any review is 3/5 or lower or has a P1). Post by hand only if that job failed.
-- Standing approval (operator, Phase 2): when a PR is clean (Greptile and Alex both 4/5 or higher on the current head commit, no open P1 except one proven false positive, CI green, no conflicts), the agent may merge it and start the next task without asking. Anything else goes back to the operator.
+- Standing approval (operator, Phase 2): when a PR is clean (Alex 4/5 or higher and Macroscope approved with a passing Correctness check, both on the current head commit, no open P1 except one proven false positive, CI green, no conflicts), the agent may merge it and start the next task without asking. Anything else goes back to the operator.
