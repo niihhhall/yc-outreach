@@ -146,6 +146,34 @@ def test_pass_marks_gate_and_never_approves() -> None:
     assert store.get_founder(fid).stage is Stage.GATE
 
 
+def test_regate_clears_an_approved_review() -> None:
+    from datetime import UTC, datetime
+
+    from outreach.domain import ReviewStatus
+
+    g, store, fid, did = _setup(GOOD)
+    store.update_draft(
+        store.get_draft(did).model_copy(
+            update={
+                "approved": True,
+                "review_status": ReviewStatus.APPROVED,
+                "reviewed_by": "U0123ABCD",
+                "reviewed_at": datetime(2026, 10, 21, tzinfo=UTC),
+                "review_note": "keep",
+                "review_round": 2,
+            }
+        )
+    )
+    g.gate_founder(fid)
+    d = store.get_draft(did)
+    assert d.approved is False
+    assert d.review_status is None
+    assert d.reviewed_by is None
+    assert d.reviewed_at is None
+    assert d.review_note == "keep"
+    assert d.review_round == 2
+
+
 def test_fail_rewrite_once_then_pass() -> None:
     llm = FakeLLM({"subject": "Example Co idea", "body": GOOD})
     g, store, fid, did = _setup(GOOD + "\n\nI also reached out to Bo.", llm)

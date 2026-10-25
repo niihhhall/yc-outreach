@@ -9,7 +9,17 @@ import pytest
 from outreach.actions.copy_select import resolve_copy
 from outreach.actions.draft import Drafter, DraftSet, channels_for
 from outreach.config import CopyConfig, GuardrailsConfig, PlaybookConfig, RoleCopy
-from outreach.domain import Channel, Company, Confidence, Fact, FactKind, Founder, ModelRole, Stage
+from outreach.domain import (
+    Channel,
+    Company,
+    Confidence,
+    Fact,
+    FactKind,
+    Founder,
+    ModelRole,
+    ReviewStatus,
+    Stage,
+)
 from outreach.domain.text import find_dashes, sanitize_dashes, word_count
 from outreach.services.memory_store import InMemoryStore
 from tests.conftest import make_draft, make_founder
@@ -228,6 +238,42 @@ def test_redraft_updates_in_place_and_skips_by_default() -> None:
     store.update_founder(f)
     d.run([cid])
     assert len(store.list_drafts(founder_id=ada)) == 4  # replaced, not duplicated
+
+
+@pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.APPROVED])
+def test_redraft_clears_the_review(status: ReviewStatus) -> None:
+    """A full redraft starts a fresh review: no old decision, note or round survives."""
+    from datetime import UTC, datetime
+
+    d, store, (ada, _), _llm = _setup()
+    cid = store.get_founder(ada).company_id
+    d.run([cid])
+    for draft in store.list_drafts(founder_id=ada):
+        store.update_draft(
+            draft.model_copy(
+                update={
+                    "review_status": status,
+                    "approved": status is ReviewStatus.APPROVED,
+                    "review_note": "old note",
+                    "reviewed_by": "U0123ABCD",
+                    "reviewed_at": datetime(2026, 10, 21, tzinfo=UTC),
+                    "review_round": 3,
+                }
+            )
+        )
+    f = store.get_founder(ada)
+    f.stage = Stage.VERIFY
+    store.update_founder(f)
+    d.run([cid])
+    drafts = store.list_drafts(founder_id=ada)
+    assert len(drafts) == 4
+    for draft in drafts:
+        assert draft.review_status is None
+        assert draft.review_note is None
+        assert draft.reviewed_by is None
+        assert draft.reviewed_at is None
+        assert draft.review_round == 0
+        assert draft.approved is False
 
 
 def test_no_offer_is_not_drafted() -> None:

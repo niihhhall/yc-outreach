@@ -23,7 +23,7 @@ from outreach.adapters.judge import Judge
 from outreach.adapters.llm import LLM, Message
 from outreach.adapters.store import Store
 from outreach.config import CopyConfig, PlaybookConfig
-from outreach.domain.enums import Channel, GateResult, ModelRole, RecordKind, Stage
+from outreach.domain.enums import Channel, GateResult, ModelRole, RecordKind, ReviewStatus, Stage
 from outreach.domain.gate import (
     ALLOWED_NUMBERS,
     CAPS,
@@ -165,6 +165,10 @@ class Gate:
         else:
             d.gate_result = GateResult.PASS
         d.gate_notes = ", ".join(reasons) if reasons else None
+        if d.review_status is ReviewStatus.APPROVED:
+            # An approval is void once the gate re-checks. Clear the status first so the
+            # review rules never see approved=False with an approved status.
+            d.review_status, d.reviewed_by, d.reviewed_at = None, None, None
         d.approved = False  # the gate never approves
         self._store.update_draft(d)
         return d.gate_result, reasons, rewritten

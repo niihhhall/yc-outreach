@@ -176,8 +176,13 @@ class Drafter:
         if existing:
             d = existing[0]
             # send_key / send_attempt_at are kept: an unresolved send stays blocked after a redraft
+            # A full redraft starts a fresh review. Clear the status before pproved so the
+            # review rules never see a decision without its note or reviewer.
+            d.review_status = None
             d.subject, d.body, d.gate_result, d.approved = subject, body, None, False
             d.gate_notes, d.copy_source = None, source
+            d.review_note, d.reviewed_by, d.reviewed_at = None, None, None
+            d.review_round = 0
             return self._store.update_draft(d)
         return self._store.create_draft(
             Draft(founder_id=founder_id, channel=channel, subject=subject, body=body,

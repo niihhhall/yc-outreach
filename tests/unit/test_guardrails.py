@@ -7,7 +7,14 @@ from typing import Any
 import pytest
 
 from outreach.config import GuardrailsConfig
-from outreach.domain import Channel, Confidence, EmailStatus, GateResult, SocialAction
+from outreach.domain import (
+    Channel,
+    Confidence,
+    EmailStatus,
+    GateResult,
+    ReviewStatus,
+    SocialAction,
+)
 from outreach.errors import GuardrailError
 from outreach.guardrails import (
     EmailCounters,
@@ -61,6 +68,18 @@ def test_happy_path(gcfg: GuardrailsConfig) -> None:
     assert _send(gcfg) == ()
 
 
+def _tick_over(status: ReviewStatus) -> Any:
+    """A rejected draft that someone then ticked `approved` on in Airtable (set after build)."""
+    draft = make_draft(
+        approved=False,
+        review_status=status,
+        review_note="not this one",
+        reviewed_by="U0123ABCD",
+        reviewed_at=NOW,
+    )
+    return draft.model_copy(update={"approved": True})  # copy skips validation
+
+
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
@@ -68,6 +87,8 @@ def test_happy_path(gcfg: GuardrailsConfig) -> None:
         ({"draft": make_draft(founder_id="recOTHER000000001")}, "founder_mismatch"),
         ({"draft": make_draft(approved=False)}, "not_approved"),
         ({"draft": make_draft(message_id="m1")}, "already_sent"),
+        ({"draft": _tick_over(ReviewStatus.REJECTED)}, "review_not_cleared"),
+        ({"draft": _tick_over(ReviewStatus.CHANGES_REQUESTED)}, "review_not_cleared"),
         ({"draft": make_draft(gate_result=None)}, "not_gated"),
         ({"draft": make_draft(subject="  ")}, "empty_subject"),
         ({"draft": make_draft(body="Proof: {{proof}}")}, "placeholder"),
@@ -86,6 +107,18 @@ def test_happy_path(gcfg: GuardrailsConfig) -> None:
 )
 def test_each_rule(gcfg: GuardrailsConfig, kwargs: dict[str, Any], reason: str) -> None:
     assert reason in _send(gcfg, **kwargs)
+
+
+@pytest.mark.parametrize("status", [ReviewStatus.PENDING, ReviewStatus.APPROVED, None])
+def test_review_cleared_states_do_not_block(
+    gcfg: GuardrailsConfig, status: ReviewStatus | None
+) -> None:
+    draft = make_draft(
+        review_status=status,
+        reviewed_by="U0123ABCD" if status is ReviewStatus.APPROVED else None,
+        reviewed_at=NOW if status is ReviewStatus.APPROVED else None,
+    )
+    assert "review_not_cleared" not in _send(gcfg, draft=draft)
 
 
 def test_unresolved_send_attempt_blocks(gcfg: GuardrailsConfig) -> None:
