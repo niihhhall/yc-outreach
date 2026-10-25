@@ -123,6 +123,41 @@ def channels_for(founder: Founder) -> list[Channel]:
     return out
 
 
+def emailed_this_week(recent: list[Draft], founder_ids: set[str], now: datetime) -> set[str]:
+    """Ids in `founder_ids` with an email draft really sent in the last 7 days (inclusive)."""
+    if not founder_ids:
+        return set()
+    since = now - CONTACT_WINDOW
+    return {
+        d.founder_id for d in recent
+        if d.founder_id in founder_ids and d.channel is Channel.EMAIL
+        and d.sent_at is not None and d.sent_at >= since
+    }  # fmt: skip
+
+
+def earlier_contacts(
+    store: Store,
+    team: list[Founder],
+    founder: Founder,
+    now: datetime,
+    recent: list[Draft] | None = None,
+) -> list[Founder]:
+    """Founders ahead of `founder` in pitch order who were really emailed this week, sorted
+    by rank: the "I also reached out to X this week" line must be true. `recent` (sent
+    drafts, read once per run) avoids a store read; None reads it here."""
+    rank = founder.pitch_rank or 1
+    ahead = [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank]
+    ids = {f.id for f in ahead if f.id}
+    if not ids:
+        return []
+    if recent is None:
+        # sent_since is exclusive; widen by a second and keep the inclusive check
+        since = now - CONTACT_WINDOW
+        recent = store.list_drafts(sent=True, sent_since=since - timedelta(seconds=1))
+    emailed = emailed_this_week(recent, ids, now)
+    return sorted([f for f in ahead if f.id in emailed], key=lambda f: f.pitch_rank or 99)
+
+
 class Drafter:
     def __init__(
         self,
@@ -141,22 +176,6 @@ class Drafter:
         # Recent sent drafts, read once per `run` (drafting never sends, so the set does not
         # change during a run). None outside `run`: draft_founder then reads it itself.
         self._recent_sent: list[Draft] | None = None
-
-    def _emailed_this_week(self, founders: list[Founder]) -> set[str]:
-        """Ids of `founders` actually emailed in the last 7 days: one store read for the set."""
-        ids = {f.id for f in founders if f.id}
-        if not ids:
-            return set()
-        since = self._now() - CONTACT_WINDOW
-        recent = self._recent_sent
-        if recent is None:
-            # sent_since is exclusive; widen by a second and keep the inclusive check here
-            recent = self._store.list_drafts(sent=True, sent_since=since - timedelta(seconds=1))
-        return {
-            d.founder_id for d in recent
-            if d.founder_id in ids and d.channel is Channel.EMAIL
-            and d.sent_at is not None and d.sent_at >= since
-        }  # fmt: skip
 
     @property
     def store(self) -> Store:
@@ -214,12 +233,8 @@ class Drafter:
                     f"({copy.role}.offer) or founders.offer in Airtable",
                 )
             team = self._store.list_founders(founder.company_id)
-            rank = founder.pitch_rank or 1
-            # "I also reached out to X this week" must be true: only founders really emailed.
-            ahead = [f for f in team if f.id != founder.id and (f.pitch_rank or 99) < rank]
-            emailed = self._emailed_this_week(ahead)
-            earlier = sorted([f for f in ahead if f.id in emailed],
-                             key=lambda f: f.pitch_rank or 99)  # fmt: skip
+            earlier = earlier_contacts(self._store, team, founder, self._now(),
+                                       self._recent_sent)  # fmt: skip
             prompt = build_prompt(company, founder, earlier, self._defaults.sender_name, copy)
             messages: list[Message] = [
                 {"role": "system", "content": SYSTEM},

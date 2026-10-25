@@ -397,3 +397,24 @@ def test_suppressed_founder_gets_no_new_drafts() -> None:
     again = d.run([store.get_founder(ada).company_id])
     assert store.list_drafts(founder_id=ada) == []
     assert again[ada].data.get("note") == "suppressed"
+
+
+# ---------- slice C: shared earlier-contacts helpers ----------
+
+
+def test_emailed_this_week_window_edges() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from outreach.actions.draft import CONTACT_WINDOW, emailed_this_week
+
+    now = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
+    sent = {"sent_from": "a@b.co"}
+    inside = make_draft(id="recD1", founder_id="recF1", sent_at=now - CONTACT_WINDOW, **sent)
+    outside = make_draft(id="recD2", founder_id="recF2",
+                         sent_at=now - CONTACT_WINDOW - timedelta(seconds=1), **sent)  # fmt: skip
+    social = make_draft(id="recD3", founder_id="recF3", channel=Channel.LI_DM, subject=None,
+                        sent_at=now, **sent)  # fmt: skip
+    other = make_draft(id="recD4", founder_id="recF9", sent_at=now, **sent)
+    recent = [inside, outside, social, other]
+    assert emailed_this_week(recent, {"recF1", "recF2", "recF3"}, now) == {"recF1"}
+    assert emailed_this_week(recent, set(), now) == set()
