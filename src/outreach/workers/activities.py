@@ -509,6 +509,12 @@ class PipelineActivities:
         try:
             founder = store.get_founder(draft.founder_id)
             company = store.get_company(company_id)
+        except Exception as exc:  # same result as a failed post: the revision is saved
+            log.warning("review_load_failed", extra={"company_id": company_id,
+                                                     "draft_id": draft.id,
+                                                     "error": type(exc).__name__})  # fmt: skip
+            return "failed:ReviewPostFailed"
+        try:
             notifier.post_draft_review(self._review_for(draft, founder, company))
         except Exception as exc:  # the revision is saved; the workflow alerts the operator
             log.warning("review_post_failed", extra={"company_id": company_id,

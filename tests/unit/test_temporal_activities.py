@@ -770,6 +770,28 @@ def test_revise_draft_plain_notifier_logs_the_real_gate_result(
     assert getattr(rec, "gate_result", None) == "pass"
 
 
+def test_revise_draft_load_failure_is_logged_as_a_load(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review (Alex P2): a store read failing before the post is logged as a load failure,
+    not as a Slack post failure (same result code: the revision is saved)."""
+    store = InMemoryStore()
+    company_id, did = _changes_setup(store)
+    a, n = _revise_acts(cfg, env, store, FakeReviser(store))
+
+    def down(founder_id: str) -> Any:
+        raise VendorError("airtable", 503, "down", retryable=True)
+
+    store.get_founder = down  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        out = ENV.run(a.revise_draft, ReviseInput(company_id, did))
+    assert out.result == "failed:ReviewPostFailed"
+    assert n.reviews == []
+    messages = [r.message for r in caplog.records]
+    assert "review_load_failed" in messages
+    assert "review_post_failed" not in messages
+
+
 def test_revise_draft_post_failure_returns_failed(cfg: AppConfig, env: EnvSettings) -> None:
     store = InMemoryStore()
     company_id, did = _changes_setup(store)
