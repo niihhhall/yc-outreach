@@ -29,6 +29,8 @@ class SlackViews(Protocol):
         self, channel: str, ts: str, text: str, blocks: list[dict[str, Any]]
     ) -> bool: ...
 
+    async def post_ephemeral(self, channel: str, user: str, text: str) -> bool: ...
+
 
 class HttpxSlackViews:
     def __init__(self, token: str, client: httpx.AsyncClient | None = None) -> None:

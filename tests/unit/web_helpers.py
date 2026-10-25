@@ -97,11 +97,14 @@ class FakeSlackViews:
         self.open_ok = True
         self.closed = False
         self.update_ok = True
+        self.ephemerals: list[tuple[str, str, str]] = []
+        self.order: list[str] = []  # call order, shared with tests that also log store calls
 
     async def aclose(self) -> None:
         self.closed = True
 
     async def open_modal(self, trigger_id: str, view: dict[str, Any]) -> bool:
+        self.order.append("open_modal")
         self.modals.append((trigger_id, view))
         return self.open_ok
 
@@ -110,6 +113,10 @@ class FakeSlackViews:
     ) -> bool:
         self.updates.append((channel, ts, text, blocks))
         return self.update_ok
+
+    async def post_ephemeral(self, channel: str, user: str, text: str) -> bool:
+        self.ephemerals.append((channel, user, text))
+        return True
 
 
 class FakeInbox:

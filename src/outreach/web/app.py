@@ -40,6 +40,7 @@ from outreach.workers.client import TemporalSettings
 log = logging.getLogger(__name__)
 
 WEBHOOK_ALERT_CLASSES = ("human",)
+SHUTDOWN_WAIT = 8.0  # seconds the shutdown waits for pending review tasks
 
 
 def _now() -> datetime:
@@ -98,6 +99,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
+        await deps.tasks.drain(timeout=SHUTDOWN_WAIT)  # answered clicks finish their work first
         if deps.slack_views is not None:  # release the connection pool on shutdown
             await deps.slack_views.aclose()
 
