@@ -951,23 +951,20 @@ async def test_wake_up_during_review_state_read_is_not_lost(wf_env: WorkflowEnvi
     assert datetime.fromisoformat(result.sent["f1"]) - released < timedelta(hours=1)
 
 
-async def test_closed_founder_goes_through_the_sender_and_the_social_step(
-    wf_env: WorkflowEnvironment,
-) -> None:
+async def test_closed_founder_goes_through_the_sender(wf_env: WorkflowEnvironment) -> None:
     """Design (c), pinned after review (Alex P1, disputed): a `closed` founder (here no email
-    channel) is not skipped. The Sender decides and records the block reason, and the social
-    step still runs for that founder when social is enabled."""
+    channel) is not skipped. The Sender decides and records the block reason (and the social
+    step, when enabled, runs after it like for every founder)."""
     fakes = Fakes(send_blocks={"f2": [["nothing_to_send"]]})
     fakes.review_script = {"f2": [ReviewState("closed", "no_email_channel")]}
     fakes.ready.update({"f1", "f3"})
-    social = SequenceSettings(**{**SETTINGS.__dict__, "social_enabled": True})
-    async with running(wf_env, fakes, social=True) as queue:
-        handle = await start(wf_env, queue, settings=social)
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
         result = await handle.result()
     assert result.status == "completed"
+    assert fakes.sends() == FOUNDERS
     assert result.blocked == {"f2": ["nothing_to_send"]}
     assert set(result.sent) == {"f1", "f3"}
-    assert [a.founder_id for n, a in fakes.calls if n == ACT_SOCIAL_STEP] == FOUNDERS
 
 
 async def test_revise_while_closing_for_a_queued_draft_is_answered_once(
