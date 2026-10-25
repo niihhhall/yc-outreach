@@ -15,11 +15,14 @@ import httpx
 from outreach.adapters.mailer import (
     APPROVE_ACTION_ID,
     APPROVE_DRAFT_ACTION_ID,
+    REDRAFT_ACTION_ID,
     REJECT_DRAFT_ACTION_ID,
+    REQUEST_CHANGES_ACTION_ID,
+    RETRY_REDRAFT_ACTION_ID,
     DraftReview,
 )
 from outreach.domain.enums import Channel
-from outreach.domain.review import draft_value
+from outreach.domain.review import draft_value, revise_failed_text
 from outreach.errors import AuthError, ConfigError, VendorError
 from outreach.services.http import RetryPolicy, send_with_retry
 
@@ -74,10 +77,24 @@ SUBJECT_SHOWN: Final = 300
 TRUNCATED: Final = "...(truncated, full text in Airtable)"
 
 
+MAX_ROUNDS_SHOWN: Final = 3  # domain.review.MAX_CHANGE_ROUNDS
+LAST_ROUND_NOTE: Final = "Last change round: another request sends it to the human queue."
+LIMIT_NOTE: Final = "Change limit reached, edit it in Airtable."
+
+
 def review_header(review: DraftReview) -> str:
-    """Short line: channel, founder first name, company. Also the notification fallback."""
+    """Short line: channel, founder first name, company (and the change round of a revised
+    draft). Also the notification fallback."""
     label = CHANNEL_LABELS[review.channel]
-    return f"{review.banner}{label} draft for {review.founder_first_name} at {review.company_name}"
+    head = f"{review.banner}{label} draft for {review.founder_first_name} at {review.company_name}"
+    if review.round > 0:
+        head += f", revised (change round {review.round} of {MAX_ROUNDS_SHOWN})"
+    return head
+
+
+def _button(action_id: str, text: str, value: str) -> dict[str, Any]:
+    return {"type": "button", "action_id": action_id, "value": value,
+            "text": {"type": "plain_text", "text": text}}  # fmt: skip
 
 
 def _shown(text: str, limit: int) -> str:
@@ -93,11 +110,13 @@ def draft_review_blocks(review: DraftReview) -> list[dict[str, Any]]:
     if review.gate_notes:
         gate += f" | {_shown(review.gate_notes, NOTES_SHOWN)}"
     value = draft_value(review.company_id, review.draft_id, review.content_hash)
+    last = [{"type": "context", "elements": [{"type": "plain_text", "text": LAST_ROUND_NOTE}]}]
     return [
         {"type": "section", "text": {"type": "plain_text", "text": head}},
         {"type": "section",
          "text": {"type": "plain_text", "text": _shown(review.body, BODY_SHOWN) or "(empty)"}},
         {"type": "context", "elements": [{"type": "plain_text", "text": gate}]},
+        *(last if review.round >= MAX_ROUNDS_SHOWN else []),
         {"type": "actions", "elements": [
             {
                 "type": "button", "action_id": APPROVE_DRAFT_ACTION_ID, "value": value,
@@ -110,6 +129,7 @@ def draft_review_blocks(review: DraftReview) -> list[dict[str, Any]]:
                     "deny": {"type": "plain_text", "text": "Cancel"},
                 },
             },
+            _button(REQUEST_CHANGES_ACTION_ID, "Request changes", value),
             {
                 "type": "button", "action_id": REJECT_DRAFT_ACTION_ID, "value": value,
                 "style": "danger", "text": {"type": "plain_text", "text": "Reject"},
@@ -126,6 +146,34 @@ def reviewed_blocks(header: str, note: str) -> list[dict[str, Any]]:
     ]
 
 
+def rejected_blocks(
+    header: str, note: str, value: str, *, can_redraft: bool
+) -> list[dict[str, Any]]:
+    """A rejected draft: who and why, then Redraft with a note while change rounds are left,
+    else a line saying the limit is reached."""
+    blocks = reviewed_blocks(header, note)
+    if can_redraft:
+        button = _button(REDRAFT_ACTION_ID, "Redraft with a note", value)
+        blocks.append({"type": "actions", "elements": [button]})
+    else:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": LIMIT_NOTE}]})
+    return blocks
+
+
+def retry_blocks(text: str, value: str) -> list[dict[str, Any]]:
+    """A line and the Retry redraft button (the stored note is used again, no form)."""
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": text[:SECTION_LIMIT]}},
+        {"type": "actions",
+         "elements": [_button(RETRY_REDRAFT_ACTION_ID, "Retry redraft", value)]},
+    ]  # fmt: skip
+
+
+def retired_blocks(text: str) -> list[dict[str, Any]]:
+    """An old button that no longer acts: one line, no buttons."""
+    return [{"type": "section", "text": {"type": "mrkdwn", "text": text[:SECTION_LIMIT]}}]
+
+
 class StdoutNotifier:
     def post(self, text: str) -> None:
         print(text, file=sys.stdout)  # noqa: T201
@@ -135,6 +183,10 @@ class StdoutNotifier:
 
     def post_draft_review(self, review: DraftReview) -> None:
         self.post(f"{review_header(review)}\n{review.body}")
+
+    def post_revise_failed(self, company_id: str, draft_id: str, value: str, can_retry: bool,
+                           *, banner: str = "") -> None:  # fmt: skip
+        self.post(banner + revise_failed_text(company_id, draft_id))
 
 
 def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
@@ -199,6 +251,12 @@ class SlackNotifier:
     def post_draft_review(self, review: DraftReview) -> None:
         self._send({"channel": self._channel, "text": review_header(review),
                     "blocks": draft_review_blocks(review)})  # fmt: skip
+
+    def post_revise_failed(self, company_id: str, draft_id: str, value: str, can_retry: bool,
+                           *, banner: str = "") -> None:  # fmt: skip
+        text = banner + revise_failed_text(company_id, draft_id)
+        blocks = retry_blocks(text, value) if can_retry else retired_blocks(text)
+        self._send({"channel": self._channel, "text": text, "blocks": blocks})
 
     def _send(self, payload: dict[str, Any]) -> None:
         request = self._client.build_request("POST", SLACK, json=payload, headers=self._headers)

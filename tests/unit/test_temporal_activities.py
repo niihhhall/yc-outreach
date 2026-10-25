@@ -356,11 +356,16 @@ class FakeReviewNotifier(FakeApprovalNotifier):
         super().__init__()
         self.reviews: list[Any] = []
         self.fail_for: set[str] = set()
+        self.revise_failed: list[tuple[str, str, bool]] = []
 
     def post_draft_review(self, review: Any) -> None:
         if review.draft_id in self.fail_for:
             raise RuntimeError("slack down")
         self.reviews.append(review)
+
+    def post_revise_failed(self, company_id: str, draft_id: str, value: str, can_retry: bool,
+                           *, banner: str = "") -> None:  # fmt: skip
+        self.revise_failed.append((company_id, draft_id, can_retry))
 
 
 def _review_setup(store: InMemoryStore, **draft_kw: Any) -> tuple[str, str, dict[Channel, str]]:

@@ -104,15 +104,24 @@ class DraftReview:
     gate_notes: str | None
     content_hash: str
     banner: str = ""  # e.g. "[SANDBOX] ", set by the sandbox notifier
+    round: int = 0  # change rounds already redrafted (review_round); 0 = first draft
 
 
 # Slack buttons on a per-draft review message; outreach.web handles the clicks.
 APPROVE_DRAFT_ACTION_ID: Final = "approve_draft"
 REJECT_DRAFT_ACTION_ID: Final = "reject_draft"
+REQUEST_CHANGES_ACTION_ID: Final = "request_changes_draft"
+REDRAFT_ACTION_ID: Final = "redraft_draft"  # on a rejected message
+RETRY_REDRAFT_ACTION_ID: Final = "retry_redraft"  # after a redraft that could not run
 
 
 @runtime_checkable
 class DraftReviewNotifier(Notifier, Protocol):
-    """A notifier that can post one message per draft with Approve and Reject buttons."""
+    """A notifier that can post one message per draft (Approve, Request changes, Reject) and
+    the Redraft failed message (with Retry redraft while rounds are left)."""
 
     def post_draft_review(self, review: DraftReview) -> None: ...
+
+    def post_revise_failed(
+        self, company_id: str, draft_id: str, value: str, can_retry: bool, *, banner: str = ""
+    ) -> None: ...

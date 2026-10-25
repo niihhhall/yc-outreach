@@ -20,6 +20,7 @@ from outreach.adapters.mailer import (
     Notifier,
     SentMessage,
 )
+from outreach.domain.review import revise_failed_text
 from outreach.domain.sandbox import (
     SANDBOX_PREFIX,
     intent_line,
@@ -112,6 +113,14 @@ class SandboxNotifier:
             self._inner.post(
                 _prefixed(f"[review] company {review.company_id} draft {review.draft_id}")
             )
+
+    def post_revise_failed(self, company_id: str, draft_id: str, value: str, can_retry: bool,
+                           *, banner: str = "") -> None:  # fmt: skip
+        if isinstance(self._inner, DraftReviewNotifier):
+            self._inner.post_revise_failed(company_id, draft_id, value, can_retry,
+                                           banner=banner or SANDBOX_PREFIX)  # fmt: skip
+        else:
+            self._inner.post(_prefixed(revise_failed_text(company_id, draft_id)))
 
 
 def _prefixed(text: str) -> str:

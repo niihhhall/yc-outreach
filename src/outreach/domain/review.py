@@ -171,6 +171,12 @@ def revised_update(draft: Draft, subject: str | None, body: str) -> Draft:
                     gate_notes=None)  # fmt: skip
 
 
+def revise_failed_text(company_id: str, draft_id: str) -> str:
+    """The Slack Redraft failed message: ids only, no draft text."""
+    return (f"Redraft failed for draft {draft_id} (company {company_id}). It is in the human "
+            "queue: retry, or edit it in Airtable.")  # fmt: skip
+
+
 def in_human_queue(draft: Draft) -> bool:
     """Changes requested and no redraft will come: the round limit, or a failed redraft."""
     return draft.review_status is ReviewStatus.CHANGES_REQUESTED and (
