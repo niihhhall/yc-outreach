@@ -14,9 +14,12 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.config import AppConfig, EnvSettings, load_config
+from outreach.actions.gate import Gate
+from outreach.config import AppConfig, CopyConfig, EnvSettings, PlaybookConfig, load_config
 from outreach.domain import (
     Channel,
+    Fact,
+    FactKind,
     GateResult,
     ReviewStatus,
     Stage,
@@ -24,8 +27,9 @@ from outreach.domain import (
     SuppressionReason,
     suppression_for,
 )
-from outreach.errors import AuthError
-from outreach.guardrails import reply_policy
+from outreach.domain.review import approved_update, content_hash, rejected_update
+from outreach.errors import AuthError, VendorError
+from outreach.guardrails import EmailCounters, can_send_email, reply_policy
 from outreach.services.memory_store import InMemoryStore
 from outreach.workers import activities as activities_module
 from outreach.workers.activities import PipelineActivities, SocialActivities
@@ -34,6 +38,8 @@ from outreach.workflows.contract import (
     RETRY_POLICY,
     SOCIAL_ACTIVITIES,
     AlertInput,
+    ReviewState,
+    ReviewStateInput,
     SendInput,
     SocialInput,
 )
@@ -514,3 +520,158 @@ def test_failure_on_a_middle_draft_neither_raises_nor_reposts_the_others(
     posted = [r.draft_id for r in n.reviews]
     assert len(posted) == len(set(posted)) == len(Channel) - 1
     assert ids[Channel.LI_NOTE] not in posted
+
+
+# ---------- review_state: per-founder readiness and the approval re-check (slice C) ----------
+
+RS_COPY = CopyConfig(sender_name="Sam", offer="We run outbound for you", gift_url="", proof="")
+RS_FACTS = [Fact(id="f1", kind=FactKind.PRODUCT, source_url="https://example.com/",
+                 text="Example Co connects with 200+ tools including Gmail and Slack")]  # fmt: skip
+RS_GOOD = ("Hi Ada,\n\nExample Co connects with 200+ tools like Gmail and Slack.\n\n"
+           "We run outbound for you.\n\n15 min Thu or Fri?")  # fmt: skip
+
+
+class RS:
+    """A company, one founder and one gated, Slack-approved email draft."""
+
+    def __init__(self, cfg: AppConfig, env: EnvSettings, *, n_emails: int = 1) -> None:
+        self.store = InMemoryStore()
+        c = self.store.create_company(make_company(facts=RS_FACTS, founder_count=2))
+        assert c.id is not None
+        self.company_id = c.id
+        f = self.store.create_founder(make_founder(id=None, company_id=c.id))
+        assert f.id is not None
+        self.founder_id = f.id
+        self.gate = Gate(self.store, None, RS_COPY, PlaybookConfig())
+        self.draft_ids: list[str] = []
+        for _ in range(n_emails):
+            new = make_draft(id=None, founder_id=f.id, approved=False,
+                             subject="Example Co idea", body=RS_GOOD)  # fmt: skip
+            d = self.store.create_draft(new)
+            assert d.id is not None
+            self.gate.gate_draft(d, c, f)
+            self.store.update_draft(approved_update(self.store.get_draft(d.id), "U1AAA", NOW_UTC))
+            self.draft_ids.append(d.id)
+        self.notifier = FakeReviewNotifier()
+        self.acts = acts(cfg, env, self.store, notifier=self.notifier, gate=lambda s: self.gate)
+
+    def run(self) -> ReviewState:
+        return ENV.run(self.acts.review_state, ReviewStateInput(self.company_id, self.founder_id))
+
+    def edit(self, draft_id: str, **update: Any) -> None:
+        self.store.update_draft(self.store.get_draft(draft_id).model_copy(update=update))
+
+
+def test_review_state_unchanged_approval_is_ready(cfg: AppConfig, env: EnvSettings) -> None:
+    w = RS(cfg, env)
+    writes: list[Any] = []
+    real = w.store.update_draft
+    w.store.update_draft = lambda d: (writes.append(d), real(d))[1]  # type: ignore[method-assign]
+    assert w.run() == ReviewState("ready", "approved")
+    assert writes == []
+    assert w.notifier.reviews == []
+    # a quality-only new code (cta_count) does not void the approval
+    w.store.update_draft = real  # type: ignore[method-assign]
+    w.edit(w.draft_ids[0], body=RS_GOOD.replace("15 min", "Want it? 15 min"))
+    assert w.run() == ReviewState("ready", "approved")
+
+
+def test_review_state_voids_hand_edited_approval(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    w = RS(cfg, env)
+    (did,) = w.draft_ids
+    secret = RS_GOOD.replace("15 min", "Try a 7-day pilot first. 15 min")
+    w.edit(did, body=secret)
+    with caplog.at_level(logging.INFO):
+        assert w.run() == ReviewState("waiting", "recheck_failed")
+    d = w.store.get_draft(did)
+    assert (d.approved, d.review_status, d.reviewed_by, d.gate_result) == (
+        False, None, None, GateResult.HUMAN)  # fmt: skip
+    assert "invented_number" in (d.gate_notes or "")
+    assert "unsupported_claim" in (d.gate_notes or "")
+    (review,) = w.notifier.reviews
+    assert review.content_hash == content_hash(d)
+    assert any(r.message == "review_recheck_failed" for r in caplog.records)
+    assert secret not in caplog.text
+    # the Sender's first check: an unapproved draft is never sent
+    decision = can_send_email(d, w.store.get_founder(w.founder_id),
+                              EmailCounters(day=NOW_UTC.date()), NOW_UTC, cfg=cfg.guardrails,
+                              sender_address="sam@example.net", suppressed=False)  # fmt: skip
+    assert decision.allowed is False
+    assert "not_approved" in decision.reasons
+
+
+def test_review_state_recheck_post_failure_still_voids(cfg: AppConfig, env: EnvSettings) -> None:
+    w = RS(cfg, env)
+    (did,) = w.draft_ids
+    w.edit(did, body=RS_GOOD.replace("15 min", "Our price is low. 15 min"))
+    w.notifier.fail_for = {did}
+    assert w.run() == ReviewState("waiting", "recheck_failed")
+    assert w.store.get_draft(did).approved is False
+
+
+def test_review_state_write_failure_posts_nothing_and_raises(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    w = RS(cfg, env)
+    (did,) = w.draft_ids
+    w.edit(did, body=RS_GOOD.replace("15 min", "Our price is low. 15 min"))
+
+    def boom(_d: Any) -> Any:
+        raise VendorError("airtable", 500, "down", retryable=True)
+
+    w.store.update_draft = boom  # type: ignore[method-assign]
+    with pytest.raises(ApplicationError):
+        w.run()
+    assert w.notifier.reviews == []
+
+
+def test_review_state_rechecks_every_approved_email_draft(cfg: AppConfig, env: EnvSettings) -> None:
+    w = RS(cfg, env, n_emails=2)
+    first, second = w.draft_ids
+    w.edit(second, body=RS_GOOD.replace("15 min", "A 9 day trial. 15 min"))
+    assert w.run() == ReviewState("waiting", "recheck_failed")
+    assert w.store.get_draft(first).approved is True
+    assert w.store.get_draft(second).approved is False
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("pending", ("waiting", "in_review")),
+        ("suppressed", ("closed", "suppressed")),
+        ("sent", ("closed", "sent")),
+        ("rejected_final", ("closed", "rejected_final")),
+    ],
+)
+def test_review_state_readiness_values(
+    cfg: AppConfig, env: EnvSettings, case: str, expected: tuple[str, str]
+) -> None:
+    w = RS(cfg, env)
+    (did,) = w.draft_ids
+    d = w.store.get_draft(did)
+    if case == "pending":
+        clear = {"approved": False, "review_status": None, "reviewed_by": None,
+                 "reviewed_at": None}  # fmt: skip
+        w.store.update_draft(d.model_copy(update=clear))
+    elif case == "suppressed":
+        w.store.add_suppression(suppression_for(w.store.get_founder(w.founder_id),
+                                                SuppressionReason.MANUAL, NOW_UTC))  # fmt: skip
+    elif case == "sent":
+        w.edit(did, sent_at=NOW_UTC, sent_from="a@b.co")
+    else:
+        w.store.update_draft(rejected_update(d, "U1AAA", NOW_UTC, "no").model_copy(
+            update={"review_round": 3}))  # fmt: skip
+    assert w.run() == ReviewState(*expected)
+
+
+def test_review_state_waits_when_the_email_row_is_skipped(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    w = RS(cfg, env, n_emails=0)
+    with caplog.at_level(logging.WARNING):
+        assert w.run() == ReviewState("waiting", "no_draft")
+    (rec,) = [r for r in caplog.records if r.message == "review_state_no_draft"]
+    assert getattr(rec, "founder_id", None) == w.founder_id
+    assert "Ada" not in caplog.text

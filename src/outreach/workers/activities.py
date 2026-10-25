@@ -20,7 +20,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.actions.draft import Drafter, first_name
+from outreach.actions.draft import Drafter, channels_for, first_name
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.research import Research
@@ -35,9 +35,17 @@ from outreach.adapters.mailer import (
 from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings
-from outreach.domain.enums import Stage
-from outreach.domain.models import StageResult
-from outreach.domain.review import content_hash, needs_review
+from outreach.domain.enums import Channel, Stage
+from outreach.domain.models import Company, Draft, Founder, StageResult
+from outreach.domain.review import (
+    RECHECK_BLOCKING,
+    content_hash,
+    founder_readiness,
+    gate_codes,
+    is_sent,
+    needs_review,
+    recheck_update,
+)
 from outreach.domain.stages import is_done
 from outreach.errors import ConfigError, OutreachError
 from outreach.log import log_context
@@ -53,6 +61,7 @@ from outreach.workflows.contract import (
     ACT_LOAD_SETTINGS,
     ACT_PLAN,
     ACT_RESEARCH,
+    ACT_REVIEW_STATE,
     ACT_SELECT_BATCH,
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
@@ -66,6 +75,8 @@ from outreach.workflows.contract import (
     RETRY_POLICY,
     AlertInput,
     BatchPlan,
+    ReviewState,
+    ReviewStateInput,
     SendInput,
     SendOutcome,
     SequenceSettings,
@@ -380,6 +391,76 @@ class PipelineActivities:
             if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, DraftReviewNotifier):
                 self._post_draft_reviews(notifier, inp.company_id)
 
+    @activity.defn(name=ACT_REVIEW_STATE)
+    def review_state(self, inp: ReviewStateInput) -> ReviewState:
+        """Is this founder's email ready to send, still under review, or closed? Read from the
+        store on every call (Slack and Airtable decisions both count). Before `ready`, every
+        approved unsent email draft is re-checked with the gate rules: a hand edit or a removed
+        offer that adds a new blocking code voids the approval and posts the draft again."""
+        with _context(ACT_REVIEW_STATE, inp.company_id, inp.founder_id):
+            store = self.store()
+            founder = store.get_founder(inp.founder_id)
+            suppressed = store.is_suppressed(
+                email=founder.email, founder_id=founder.id,
+                linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+            )  # fmt: skip
+            emails = [d for d in store.list_drafts(founder_id=inp.founder_id)
+                      if d.channel is Channel.EMAIL]  # fmt: skip
+            state, rule = founder_readiness(
+                emails, suppressed=suppressed,
+                email_expected=Channel.EMAIL in channels_for(founder),
+            )  # fmt: skip
+            if rule == "no_draft":
+                ids = {"company_id": inp.company_id, "founder_id": inp.founder_id}
+                log.warning("review_state_no_draft", extra=ids)
+            if state == "ready":
+                approved = [d for d in emails if d.approved is True and not is_sent(d)]
+                if self._recheck(store, founder, approved):
+                    return ReviewState("waiting", "recheck_failed")
+            return ReviewState(state, rule)
+
+    def _recheck(self, store: Store, founder: Founder, drafts: list[Draft]) -> bool:
+        """Void every approved draft whose text now fails a blocking gate rule it did not fail
+        when the operator saw it. Write first, then post (a post failure is logged; the
+        workflow's review_blocked alert is the backup). True when any approval was voided."""
+        if not drafts:
+            return False
+        company = store.get_company(founder.company_id)
+        gate = self._gate(store)
+        voided_any = False
+        for d in drafts:
+            reasons = gate.check(d, company, founder)
+            known = set(gate_codes(d))
+            new = [r for r in reasons if r in RECHECK_BLOCKING and r not in known]
+            if not new:
+                continue
+            voided = store.update_draft(recheck_update(d, reasons))
+            voided_any = True
+            log.warning("review_recheck_failed", extra={
+                "company_id": company.id, "founder_id": founder.id, "draft_id": d.id,
+                "reasons": sorted(set(new)),
+            })  # fmt: skip
+            notifier = self.notifier()
+            if isinstance(notifier, DraftReviewNotifier):
+                try:
+                    notifier.post_draft_review(self._review_for(voided, founder, company))
+                except Exception as exc:  # the alert in the workflow says so too
+                    log.warning("review_post_failed", extra={
+                        "company_id": company.id, "draft_id": d.id,
+                        "error": type(exc).__name__})  # fmt: skip
+        return voided_any
+
+    @staticmethod
+    def _review_for(draft: Draft, founder: Founder, company: Company) -> DraftReview:
+        """The Slack review of one draft (text goes only to the private channel)."""
+        return DraftReview(
+            company_id=company.id or "", company_name=company.name,
+            founder_first_name=first_name(founder.name).strip() or "there",
+            draft_id=draft.id or "", channel=draft.channel, subject=draft.subject,
+            body=draft.body, gate_result=draft.gate_result, gate_notes=draft.gate_notes,
+            content_hash=content_hash(draft), round=draft.review_round,
+        )  # fmt: skip
+
     def _post_draft_reviews(self, notifier: DraftReviewNotifier, company_id: str) -> None:
         """One Slack message per draft that needs review. A failed post never stops the rest.
         Draft text goes only through the notifier; logs carry ids and counts."""
@@ -397,14 +478,7 @@ class PipelineActivities:
                 if draft.id is None or not needs_review(draft, suppressed=suppressed):
                     continue
                 try:  # building or posting one review must never hide the other drafts
-                    review = DraftReview(
-                        company_id=company_id, company_name=company.name,
-                        founder_first_name=first_name(founder.name).strip() or "there",
-                        draft_id=draft.id, channel=draft.channel, subject=draft.subject,
-                        body=draft.body, gate_result=draft.gate_result,
-                        gate_notes=draft.gate_notes, content_hash=content_hash(draft),
-                    )  # fmt: skip
-                    notifier.post_draft_review(review)
+                    notifier.post_draft_review(self._review_for(draft, founder, company))
                     posted += 1
                 except Exception as exc:  # one bad draft or Slack error: log ids only
                     failed += 1
@@ -416,7 +490,7 @@ class PipelineActivities:
         return [
             self.load_sequence_settings, self.select_batch, self.research, self.email_find,
             self.verify, self.brief, self.plan, self.draft, self.gate, self.send_email,
-            self.alert_operator,
+            self.alert_operator, self.review_state,
         ]  # fmt: skip
 
 

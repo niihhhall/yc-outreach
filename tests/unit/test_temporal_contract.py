@@ -66,6 +66,19 @@ def test_retry_policy_and_timeout() -> None:
     assert founder_sequence_id("recX") == "founder-sequence-recX"
 
 
+def test_slice_c_contract_names() -> None:
+    from outreach.workflows import contract as c
+
+    assert (c.SIGNAL_REVIEW, c.SIGNAL_REVISE, c.SIGNAL_APPROVE) == ("review", "revise", "approve")
+    assert c.ACT_REVIEW_STATE in c.PIPELINE_ACTIVITIES
+    assert c.ALERT_REVIEW_BLOCKED == "review_blocked"
+    assert timedelta(hours=6) == c.REVIEW_POLL
+    assert timedelta(days=14) == c.REVIEW_WAIT_MAX
+    assert timedelta(minutes=40) == c.REVISE_TIMEOUT
+    assert c.ReviewState("ready", "approved").state == "ready"
+    assert c.SequenceState("recC").waiting_for is None
+
+
 # ---------- error mapping ----------
 
 
