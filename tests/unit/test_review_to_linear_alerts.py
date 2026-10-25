@@ -1177,3 +1177,14 @@ def test_check_run_with_empty_pull_requests_ignores_a_fork_pr(
     net = Net(github=_mac_github([dict(fork, state="open")]))
     assert rtl.main([], opener=net) == 0
     assert comment_bodies(net) == []
+
+
+def test_issue_query_filters_labels_by_name_so_no_page_can_hide_it() -> None:
+    """Only the review-low label matters: the issue query asks for it by name, so an issue
+    with more labels than one page can never hide it (no pagination needed)."""
+    net = Net()
+    rtl.LinearClient(BOT, opener=net).get_issue("MARKEYE-92")
+    [req] = net.graphql()
+    body = json.loads(req.data or b"{}")  # type: ignore[arg-type]
+    assert "labels(filter: { name: { eq: $label } }" in body["query"]
+    assert body["variables"] == {"id": "MARKEYE-92", "label": rtl.LABEL_NAME}

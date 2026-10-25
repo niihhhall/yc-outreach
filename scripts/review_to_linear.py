@@ -844,7 +844,7 @@ class LinearClient:
         return result
 
     def get_issue(self, identifier: str) -> LinearIssue | None:
-        data, errors = self._call(Q_ISSUE, {"id": identifier})
+        data, errors = self._call(Q_ISSUE, {"id": identifier, "label": LABEL_NAME})
         node = data.get("issue")
         if node is None:
             if errors and all("not found" in e.lower() for e in errors):

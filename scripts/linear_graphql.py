@@ -16,12 +16,14 @@ LINEAR_URL = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"  # noqa: S105 (a URL, not a secret)
 BOT_SCOPE = "read,write"
 
-Q_ISSUE = """query Issue($id: String!) {
+# Only the review-low label is read, so it is asked for by name: an issue with more labels
+# than one page can never hide it.
+Q_ISSUE = """query Issue($id: String!, $label: String!) {
   issue(id: $id) {
     id
     identifier
     url
-    labels(first: 50) { nodes { id name } }
+    labels(filter: { name: { eq: $label } }, first: 10) { nodes { id name } }
     comments(first: 100) { nodes { body } pageInfo { hasNextPage endCursor } }
   }
 }"""

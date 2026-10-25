@@ -600,7 +600,10 @@ def test_linear_sends_raw_authorization_header() -> None:
     assert client.get_issue("MARKEYE-1") is None
     req = opener.requests[0]
     assert req.get_header("Authorization") == KEY
-    assert json.loads(req.data or b"{}")["variables"] == {"id": "MARKEYE-1"}  # type: ignore[arg-type]
+    assert json.loads(req.data or b"{}")["variables"] == {  # type: ignore[arg-type]
+        "id": "MARKEYE-1",
+        "label": rtl.LABEL_NAME,  # the issue query asks for the review-low label by name
+    }
 
 
 def test_linear_get_issue_parses_nodes() -> None:
