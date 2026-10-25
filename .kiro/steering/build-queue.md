@@ -11,7 +11,7 @@ Reminder for every session: items 1, 2 and 11 were added by the operator on purp
 
 | # | Item | Linear | Note |
 |---|---|---|---|
-| 1 | Slack draft review: full draft in Slack, Approve ticks `approved` in the store | MARKEYE-92 | Removes the Airtable trip and the approval order mistake |
+| 1 | Slack draft review: full draft in Slack, Approve ticks `approved` in the store | MARKEYE-92 | Removes the Airtable trip and the approval order mistake. Decided 2026-10-25: one draft at a time (email, LinkedIn note, LinkedIn DM, X DM each separate), buttons Approve, Request changes (note, redraft that draft only), Reject (reason). Details in the Linear issue |
 | 2 | Failure tracking: run record per stage, Slack failure alert, troubleshooting guide, `outreach failures` | MARKEYE-91 | Ids only, no founder data in logs or alerts |
 | 3 | Atomic reply events (webhook and `sync-replies` must not insert the same reply twice) | MARKEYE-82 | Small, real duplicate-data risk |
 | 4 | Draft quality: Jev gate tuning, and inferences the rules gate cannot catch | MARKEYE-88 | Jev gate stays off until tuned |
