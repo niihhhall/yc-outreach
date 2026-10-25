@@ -87,6 +87,11 @@ class Gate:
         """Company numbers the copy may use beyond the facts (team size, batch)."""
         return [x for x in (str(company.founder_count or ""), company.batch or "") if x]
 
+    def check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
+        """The rule codes `gate_draft` would find, with no LLM call, no Jev call and no store
+        write. Used by the approval re-check before sending (a hand edit is caught here)."""
+        return self._check(d, company, founder)
+
     def _check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
         extra = " ".join(self._extra_numbers(company))
         # Only THIS founder's offer/proof numbers are allowed (no leaking another role's proof).
