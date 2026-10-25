@@ -272,6 +272,33 @@ def test_final_state_after_the_working_edit_never_leaves_working(
     assert web.signaler.calls == []
 
 
+def test_approved_by_someone_else_between_the_reads_shows_approved_not_live_buttons(
+    web: Web,
+) -> None:
+    """Real `_fresh` path (no monkeypatch): another actor approves between the two reads."""
+    seed = Seed(web)
+    value = seed.value
+    real = web.store.get_draft
+    reads: list[int] = []
+
+    def get_draft(draft_id: str) -> Any:
+        reads.append(1)
+        if len(reads) == 2:  # the re-read in _fresh: the other approval has landed
+            web.store.update_draft(seed.draft.model_copy(update={
+                "approved": True, "review_status": ReviewStatus.APPROVED,
+                "reviewed_by": "U2BBB", "reviewed_at": NOW}))  # fmt: skip
+        return real(draft_id)
+
+    web.store.get_draft = get_draft  # type: ignore[method-assign]
+    assert post(web, click_body("approve_draft", value)).status_code == 200
+    last = web.slack_update.calls[-1][1]
+    assert last["replace_original"] is True
+    assert "Working on it..." not in json.dumps(last["blocks"])
+    assert "Approved by <@U2BBB>" in json.dumps(last["blocks"])
+    assert all(b["type"] != "actions" for b in last["blocks"])
+    assert web.signaler.calls == []
+
+
 def test_rejected_after_working_with_an_unreadable_store_restores_the_original(
     web: Web, monkeypatch: pytest.MonkeyPatch
 ) -> None:

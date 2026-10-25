@@ -295,6 +295,10 @@ async def _fresh(deps: WebDeps, ref: DraftRef, seen: Draft, *, reject: bool) -> 
     if code is not None or loaded.draft is None:
         return code or "missing"
     now = loaded.draft
+    if now.review_status is ReviewStatus.APPROVED and seen.review_status is not (
+        ReviewStatus.APPROVED
+    ):  # approved by someone else meanwhile: a final state, not a stale draft
+        return "already_reviewed"
     if (now.review_status, now.approved, content_hash(now)) != (
         seen.review_status,
         seen.approved,
