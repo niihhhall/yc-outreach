@@ -26,7 +26,7 @@ Process rules:
 
 - [x] B1 Each unsent draft that needs review gets its own Slack message (email, LinkedIn note, LinkedIn DM, X DM), showing channel, subject (email), body, gate result
 - [x] B2 Approve ticks `approved` and sets review_status approved, reviewed_by, reviewed_at in Airtable, and wakes the sequence
-- [~] B3 The Slack message is edited after the click: "Approved by <name> at <time>", buttons gone
+- [x] B3 The Slack message is edited after the click: "Approved by <name> at <time>", buttons gone
 - [x] B4 Reject opens a Slack form; an empty reason is refused
 - [x] B5 Reject stores review_status rejected, the reason, reviewer and time; approved stays false; the message shows "Rejected"
 - [ ] B6 A rejected draft is not sent, even if `approved` is ticked by hand in Airtable
@@ -34,7 +34,7 @@ Process rules:
 - [ ] B8 A user not in SLACK_APPROVER_IDS gets 403 on Approve and on Reject
 - [ ] B9 A button for a draft of another company is refused
 - [ ] B10 A draft with no gate result, a sent draft, or a suppressed founder cannot be approved
-- [ ] B11 Pressing Approve twice changes nothing the second time
+- [x] B11 Pressing Approve twice changes nothing the second time
 - [ ] B12 Only the operator's private channel receives draft text; logs and alerts hold ids only
 - [x] B13 SLACK_BOT_TOKEN set on outreach-web (secret, set through the Render API, name checked against render.yaml: 0 missing)
 - [x] B14 Deployed 834ba08 to Render web and worker, both live, /healthz 200, no startup errors (PR 23 merged)
@@ -86,4 +86,5 @@ Process rules:
 | 10 | Approve on one draft took 4.8 s: draft approved and the email sent, but Slack looked as if it failed | Fixed (PR 24): answered in 5 ms, approved and sent in the background |
 | 11 | A successful click logs nothing, so 4 clicks on the first draft could not be traced afterward | Fixed (PR 24): every click logs review_click with outcome and duration |
 | 12 | Operator request: after a reject there should be a way to give feedback that leads to a redraft | Fold into Slice C (Request changes) |
-| 13 | Retest 2026-10-25 not yet seen in Slack by the agent: the message edits (Working, Approved by, Rejected by) are confirmed only by the operator | Open: operator to confirm |
+| 13 | Retest 2026-10-25: the operator saw no message change after a click; Slack edits were failing silently | Fixed (PR 26, 769a5ce): every edit is logged; retest showed Approved by and Rejected by in Slack, all edits ok |
+| 14 | Operator asks: the Approve confirm text is unclear; the old company Approve sends alert is noise | Slice C: clearer confirm text, drop the old alert |
