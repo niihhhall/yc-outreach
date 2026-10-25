@@ -1,15 +1,40 @@
-"""Post Greptile and Alex PR review results onto the linked Linear issues.
+"""Post PR lifecycle alerts (and bot review results) onto the linked Linear issues.
 
 Stdlib only. Run by `.github/workflows/review-to-linear.yml`, or by hand:
 
     GITHUB_TOKEN=... uv run --no-project --no-config python -I scripts/review_to_linear.py \\
         --pr 6 --dry-run
 
-Every run re-reads all comments of the PR, takes the latest summary of each bot,
-and posts one Linear comment per bot review that is not on the issue yet (a key line
-at the end of the comment makes re-runs a no-op). The `review-low` label is added
-when a review scores 3/5 or lower or has a P1, and removed once both bots are clean
-and no other open same-repo PR naming the issue is still low.
+Every run re-reads the PR, its comments and its head check runs, and posts each alert
+that is not on the issue yet: PR opened / reopened / ready for review (from that
+event), each Alex or Greptile review, each Macroscope verdict, each review-loop round,
+and PR merged. The last line of every comment is a key (`review-to-linear: ...`) that
+makes re-runs a no-op. The `review-low` label is added when a review scores 3/5 or
+lower or has a P1, and removed once both bots are clean and no other open same-repo
+PR naming the issue is still low.
+
+Identity (so the alert reaches the operator's Linear inbox): the comment is written by
+the Markeye Bot OAuth app, from LINEAR_BOT_TOKEN, else a fresh client credentials token
+from LINEAR_BOT_CLIENT_ID + LINEAR_BOT_CLIENT_SECRET. Without either it falls back to
+LINEAR_API_KEY (the operator's key; posts, but Linear does not notify you of your own
+comment) and logs `bot_token_missing`. Every alert starts with the profile URL of the
+user in LINEAR_ALERT_USER_ID (or LINEAR_ALERT_USER_EMAIL), which Linear renders as a
+mention. Tokens, the user id and the email are never printed.
+
+Review-loop marker: the review loop posts one PR comment per round holding
+
+    <!-- review-loop: {"pr": 24, "round": 2, "max": 4, "fixed": 2, "answered": 1,
+                       "state": "running", "head": "<40-hex sha>"} -->
+
+on one line (it may sit inside a longer comment). Fields: "pr" equals the PR number;
+"round" is an int >= 1; "max" an int >= "round"; "fixed" and "answered" ints >= 0;
+"state" is "running" (a round ended, more may follow), "clean" (the loop stopped with
+the PR clean) or "paused" (the loop stopped and needs the operator); "head" is the
+full lowercase commit sha the round ended on. Only comments whose author_association
+is OWNER, MEMBER or COLLABORATOR count; invalid markers are skipped (log
+`loop_marker_invalid`). Alerts: `Review loop round 2 of 4 on PR #24: fixed 2,
+answered 1`, `Review loop clean after 3 rounds`, `Review loop paused after 4 rounds,
+needs you`.
 """
 
 from __future__ import annotations
@@ -256,11 +281,28 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
+LOOP_MARKER = "<!-- review-loop:"
+LOOP_AUTHORS = ("OWNER", "MEMBER", "COLLABORATOR")
+LOOP_STATES = ("running", "clean", "paused")
+_LOOP = re.compile(r"<!--\s*review-loop:\s*(\{.*?\})\s*-->", re.DOTALL)
+
+
+def _is_loop_comment(comment: Any) -> bool:
+    if not isinstance(comment, dict):
+        return False
+    return comment.get("author_association") in LOOP_AUTHORS and LOOP_MARKER in str(
+        comment.get("body") or ""
+    )
+
+
 def resolve_pr_number(event: str, payload: dict[str, Any], pr_input: str | None) -> int | None:
     """Which PR this event is about, or None when the event is not ours to handle."""
     if event == "issue_comment":
         issue = payload.get("issue") or {}
-        if issue.get("pull_request") and _login(payload.get("comment")) in COMMENT_BOTS:
+        comment = payload.get("comment") or {}
+        if not issue.get("pull_request"):
+            return None
+        if _login(comment) in COMMENT_BOTS or _is_loop_comment(comment):
             return _to_int(issue.get("number"))
         return None
     if event == "check_run":
@@ -475,6 +517,81 @@ def macroscope_blocking(comments: Iterable[dict[str, Any]]) -> int:
         return 0
     found = _BLOCKING.search(body, because.end())
     return int(found.group(1)) if found else 0
+
+
+@dataclass(frozen=True)
+class LoopMarker:
+    pr: int
+    round: int
+    max: int
+    fixed: int
+    answered: int
+    state: str  # "running" | "clean" | "paused"
+    head: str
+
+
+def _count(value: Any, minimum: int) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        return None
+    return value
+
+
+def _loop_marker(raw: str, pr_number: int) -> LoopMarker | None:
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("pr") != pr_number:
+        return None
+    rnd = _count(data.get("round"), 1)
+    fixed = _count(data.get("fixed"), 0)
+    answered = _count(data.get("answered"), 0)
+    head = _sha(data.get("head"))
+    state = data.get("state")
+    if rnd is None or fixed is None or answered is None or head is None:
+        return None
+    top = _count(data.get("max"), rnd)
+    if top is None or state not in LOOP_STATES:
+        return None
+    return LoopMarker(pr_number, rnd, top, fixed, answered, str(state), head)
+
+
+def parse_loop_markers(comments: Iterable[dict[str, Any]], pr_number: int) -> list[LoopMarker]:
+    """Every valid review-loop marker on the PR, oldest first (see the module docstring)."""
+    out: list[LoopMarker] = []
+    for c in comments:
+        if not _is_loop_comment(c):
+            continue
+        for m in _LOOP.finditer(str(c.get("body") or "")):
+            marker = _loop_marker(m.group(1), pr_number)
+            if marker is None:
+                log(f"loop_marker_invalid: comment {_to_int(c.get('id'))} skipped")
+                continue
+            out.append(marker)
+    return out
+
+
+def _rounds(n: int) -> str:
+    return f"{n} round" if n == 1 else f"{n} rounds"
+
+
+def loop_alert(marker: LoopMarker, pr_url: str) -> Alert:
+    pr = marker.pr
+    if marker.state == "running":
+        headline = (
+            f"Review loop round {marker.round} of {marker.max} on PR #{pr}: "
+            f"fixed {marker.fixed}, answered {marker.answered}"
+        )
+    elif marker.state == "clean":
+        headline = f"Review loop clean after {_rounds(marker.round)}"
+    else:
+        headline = f"Review loop paused after {_rounds(marker.round)}, needs you"
+    return Alert(
+        f"review-to-linear: pr-{pr} loop-{marker.state} {marker.head} r{marker.round}",
+        headline,
+        (f"PR: {pr_url}", f"Head: {marker.head[:7]}"),
+        f"review loop {marker.state} round {marker.round}",
+    )
 
 
 def macroscope_alert(
@@ -934,13 +1051,17 @@ def sync(
         if verdict:
             blocking = macroscope_blocking(comments)
             shared.append(macroscope_alert(verdict, blocking, pr_number, url, repo))
+    shared += [loop_alert(m, url) for m in parse_loop_markers(comments, pr_number)]
     merged = merged_alert(pr, pr_number, repo)
     if merged:
         shared.append(merged)
 
     def alerts_for(ident: str) -> list[Alert]:
         started = lifecycle_alert(event, payload or {}, pr, pr_number, ident)
-        return ([started] if started else []) + shared
+        unique: dict[str, Alert] = {}  # a repeated marker must not post twice in one run
+        for alert in ([started] if started else []) + shared:
+            unique.setdefault(alert.key, alert)
+        return list(unique.values())
 
     if not any(alerts_for(ident) for ident in ids):
         log(f"PR #{pr_number} has nothing to post yet; skipping")

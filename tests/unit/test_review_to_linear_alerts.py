@@ -941,6 +941,139 @@ def test_main_posts_macroscope_alert(env: pytest.MonkeyPatch) -> None:
     )
 
 
+# Review loop rounds: the hidden <!-- review-loop: {...} --> marker
+
+
+def loop_comments() -> list[dict[str, Any]]:
+    data: list[dict[str, Any]] = fxj("loop_markers_pr24.json")
+    return data
+
+
+def paused_comment() -> dict[str, Any]:
+    return gh_comment("niihhhall", fx("loop_marker_paused.md"), 9010, assoc="OWNER")
+
+
+def test_parse_loop_markers(capsys: pytest.CaptureFixture[str]) -> None:
+    got = rtl.parse_loop_markers(loop_comments(), 24)
+    assert got == [
+        rtl.LoopMarker(pr=24, round=1, max=4, fixed=2, answered=0, state="running", head=HEAD24),
+        rtl.LoopMarker(pr=24, round=2, max=4, fixed=1, answered=1, state="running", head=HEAD24),
+        rtl.LoopMarker(pr=24, round=3, max=4, fixed=0, answered=0, state="clean", head=HEAD24),
+    ]
+    out = capsys.readouterr().out
+    assert "loop_marker_invalid" in out
+    assert "review-loop" not in out.replace("review-to-linear", "")  # no marker body printed
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"round": 0},
+        {"round": 5},
+        {"max": "4"},
+        {"fixed": -1},
+        {"answered": True},
+        {"state": "done"},
+        {"head": "98bbab7"},
+        {"head": HEAD24.upper()},
+    ],
+)
+def test_loop_marker_field_rules(bad: dict[str, Any]) -> None:
+    data = {
+        "pr": 24,
+        "round": 1,
+        "max": 4,
+        "fixed": 0,
+        "answered": 0,
+        "state": "running",
+        "head": HEAD24,
+    }
+    data.update(bad)
+    body = f"<!-- review-loop: {json.dumps(data)} -->"
+    assert rtl.parse_loop_markers([gh_comment("x", body, 1, assoc="MEMBER")], 24) == []
+
+
+@pytest.mark.parametrize("assoc", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_loop_marker_trusted_authors(assoc: str) -> None:
+    c = dict(paused_comment(), author_association=assoc)
+    assert len(rtl.parse_loop_markers([c], 24)) == 1
+
+
+def loop_sync(lin: FakeLinear, comments: list[dict[str, Any]]) -> int:
+    gh = FakeGitHub(fxj("pr24_opened_event.json")["pull_request"], comments)
+    return rtl.sync(24, gh, lin, REPO, mention=MENTION)
+
+
+def test_loop_alert_texts() -> None:
+    lin = m92()
+    loop_sync(lin, [*loop_comments(), paused_comment()])
+    bodies = [b.splitlines() for b in posted(lin, "MARKEYE-92")]
+    assert [b[0] for b in bodies] == [
+        f"{MENTION} Review loop round 1 of 4 on PR #24: fixed 2, answered 0",
+        f"{MENTION} Review loop round 2 of 4 on PR #24: fixed 1, answered 1",
+        f"{MENTION} Review loop clean after 3 rounds",
+        f"{MENTION} Review loop paused after 4 rounds, needs you",
+    ]
+    assert bodies[1][2:4] == [f"PR: {PR24_URL}", "Head: 98bbab7"]
+    assert [b[-1] for b in bodies] == [
+        f"review-to-linear: pr-24 loop-running {HEAD24} r1",
+        f"review-to-linear: pr-24 loop-running {HEAD24} r2",
+        f"review-to-linear: pr-24 loop-clean {HEAD24} r3",
+        f"review-to-linear: pr-24 loop-paused {HEAD24} r4",
+    ]
+
+
+def test_loop_clean_after_one_round() -> None:
+    marker = {
+        "pr": 24,
+        "round": 1,
+        "max": 4,
+        "fixed": 0,
+        "answered": 0,
+        "state": "clean",
+        "head": HEAD24,
+    }
+    c = gh_comment("niihhhall", f"<!-- review-loop: {json.dumps(marker)} -->", 1, "OWNER")
+    lin = m92()
+    loop_sync(lin, [c])
+    assert posted(lin, "MARKEYE-92")[0].splitlines()[0] == (
+        f"{MENTION} Review loop clean after 1 round"
+    )
+
+
+def test_loop_alerts_posted_once() -> None:
+    lin = m92()
+    comments = [*loop_comments(), paused_comment(), paused_comment()]  # a repeated marker too
+    loop_sync(lin, comments)
+    loop_sync(lin, comments)
+    assert len(posted(lin, "MARKEYE-92")) == 4
+
+
+@pytest.mark.parametrize(
+    ("assoc", "body", "expected"),
+    [
+        ("OWNER", fx("loop_marker_paused.md"), 24),
+        ("COLLABORATOR", fx("loop_marker_paused.md"), 24),
+        ("NONE", fx("loop_marker_paused.md"), None),
+        ("CONTRIBUTOR", fx("loop_marker_paused.md"), None),
+        ("OWNER", "Thanks, merging after CI.", None),
+    ],
+)
+def test_resolve_pr_number_loop_marker_comment(assoc: str, body: str, expected: int | None) -> None:
+    payload = {
+        "issue": {"number": 24, "pull_request": {"url": "x"}},
+        "comment": {"user": {"login": "niihhhall"}, "author_association": assoc, "body": body},
+    }
+    assert rtl.resolve_pr_number("issue_comment", payload, None) == expected
+
+
+def test_loop_marker_format_documented() -> None:
+    doc = rtl.__doc__ or ""
+    assert "<!-- review-loop:" in doc
+    for field in ('"round"', '"max"', '"fixed"', '"answered"', '"state"', '"head"'):
+        assert field in doc
+
+
 def test_auth_repr_hides_token() -> None:
     auth = rtl.LinearAuth(BOT, bearer=True, mode="bot")
     assert BOT not in repr(auth)
