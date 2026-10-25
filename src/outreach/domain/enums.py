@@ -52,6 +52,13 @@ class GateResult(StrEnum):
     UNCHECKED = "unchecked"
 
 
+class ReviewStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    CHANGES_REQUESTED = "changes_requested"
+    REJECTED = "rejected"
+
+
 class EventType(StrEnum):
     REPLY = "reply"
     BOUNCE = "bounce"

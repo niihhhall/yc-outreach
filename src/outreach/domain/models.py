@@ -16,6 +16,7 @@ from outreach.domain.enums import (
     EventType,
     FactKind,
     GateResult,
+    ReviewStatus,
     Stage,
     SuppressionReason,
 )
@@ -108,6 +109,12 @@ class Draft(Record):
     # = unresolved: never sent automatically again until the operator resolves it.
     send_key: str | None = None  # idempotency key `record_id:send`
     send_attempt_at: AwareDatetime | None = None
+    # Operator review (Slack). reviewed_by is a Slack member id and is never logged.
+    review_status: ReviewStatus | None = None
+    review_note: str | None = Field(default=None, max_length=2000)
+    reviewed_by: str | None = Field(default=None, max_length=64)
+    reviewed_at: AwareDatetime | None = None
+    review_round: int = Field(default=0, ge=0, le=20)
 
     @model_validator(mode="after")
     def _rules(self) -> Self:
@@ -115,7 +122,23 @@ class Draft(Record):
             raise ValueError("subject is only allowed on email drafts")
         if self.sent_at is not None and not self.sent_from:
             raise ValueError("sent_at requires sent_from")
+        self._review_rules()
         return self
+
+    def _review_rules(self) -> None:
+        status = self.review_status
+        if status is None or status is ReviewStatus.PENDING:
+            return
+        if not self.reviewed_by:
+            raise ValueError("a review decision requires reviewed_by")
+        if self.reviewed_at is None:
+            raise ValueError("a review decision requires reviewed_at")
+        if status is ReviewStatus.APPROVED:
+            return
+        if not (self.review_note or "").strip():
+            raise ValueError(f"review_note is required when {status.value}")
+        if self.approved:
+            raise ValueError(f"approved must be false when {status.value}")
 
 
 class Event(Record):

@@ -13,6 +13,7 @@ from outreach.domain import (
     EventType,
     Founder,
     RecordKind,
+    ReviewStatus,
     Stage,
     StageResult,
     Suppression,
@@ -209,3 +210,79 @@ def test_mask_email(email: str | None, masked: str) -> None:
     from outreach.domain.email import mask_email
 
     assert mask_email(email) == masked
+
+
+def _reviewed(status: ReviewStatus, **kw: object) -> dict[str, object]:
+    data: dict[str, object] = {
+        "review_status": status,
+        "review_note": "too salesy",
+        "reviewed_by": "U0123ABCD",
+        "reviewed_at": AT,
+        "approved": False,
+    }
+    data.update(kw)
+    return data
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ReviewStatus.PENDING,
+        ReviewStatus.APPROVED,
+        ReviewStatus.CHANGES_REQUESTED,
+        ReviewStatus.REJECTED,
+    ],
+)
+def test_valid_review_combination_for_every_status(status: ReviewStatus) -> None:
+    kw = _reviewed(status, approved=status is ReviewStatus.APPROVED)
+    d = make_draft(**kw)
+    assert d.review_status is status
+    assert d.review_round == 0
+
+
+def test_review_status_values_match_airtable_options() -> None:
+    assert [s.value for s in ReviewStatus] == [
+        "pending",
+        "approved",
+        "changes_requested",
+        "rejected",
+    ]
+
+
+def test_review_defaults_are_empty() -> None:
+    d = make_draft()
+    assert d.review_status is None
+    assert d.review_note is None
+    assert d.reviewed_by is None
+    assert d.reviewed_at is None
+    assert d.review_round == 0
+
+
+@pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED])
+@pytest.mark.parametrize("note", [None, "", "   \n"])
+def test_rejection_needs_a_real_note(status: ReviewStatus, note: str | None) -> None:
+    with pytest.raises(ValidationError, match="review_note"):
+        make_draft(**_reviewed(status, review_note=note))
+
+
+@pytest.mark.parametrize(
+    "status", [ReviewStatus.APPROVED, ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED]
+)
+@pytest.mark.parametrize("missing", ["reviewed_by", "reviewed_at"])
+def test_decision_needs_reviewer_and_time(status: ReviewStatus, missing: str) -> None:
+    kw = _reviewed(status, approved=status is ReviewStatus.APPROVED)
+    kw[missing] = None
+    with pytest.raises(ValidationError, match=missing):
+        make_draft(**kw)
+
+
+@pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED])
+def test_rejected_or_changes_requested_cannot_be_approved(status: ReviewStatus) -> None:
+    with pytest.raises(ValidationError, match="approved"):
+        make_draft(**_reviewed(status, approved=True))
+
+
+@pytest.mark.parametrize("rounds", [-1, 21])
+def test_review_round_out_of_range(rounds: int) -> None:
+    with pytest.raises(ValidationError):
+        make_draft(review_round=rounds)
