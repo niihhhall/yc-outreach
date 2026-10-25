@@ -24,7 +24,8 @@ Labels: `phase-1` | `phase-2`, `pipeline-skill`, `infra`, `discovered`, `Blocked
   - One line per issue when a PR covers several.
 - Commit messages that finish an issue may also say `Fixes MARKEYE-15`.
 - One task per PR where possible. If PRs are stacked, say so in the description and name the base PR.
-- Never push to `main`; never merge without the operator's yes.
+- Code changes (fixing, developing, coding anything under `src/`, `tests/`, `scripts/`, `.github/`, config that changes behavior): always a branch and a PR, never a direct push to `main`. Never merge without the operator's yes, except under the standing approval below.
+- Document-only changes (operator rule, 2026-10-25): steering files, `.md` files, docs, new notes, folder moves of documents: commit and push straight to `main`, no PR. Keep these commits separate from code changes, and never mix a document update into a code PR. Run the dash and code-map checks first.
 
 ## Bot reviews (Greptile, Alex, Macroscope)
 - Greptile is unavailable (operator decision 2026-10-25: free plan, the 50 credits are used up). Do not trigger it and do not wait for it. Macroscope takes its place as the second reviewer next to Alex. If the operator upgrades Greptile, restore it as a required reviewer.
