@@ -99,9 +99,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
-        await deps.tasks.drain(timeout=SHUTDOWN_WAIT)  # answered clicks finish their work first
-        if deps.slack_views is not None:  # release the connection pool on shutdown
-            await deps.slack_views.aclose()
+        try:
+            await deps.tasks.drain(timeout=SHUTDOWN_WAIT)  # answered clicks finish first
+        finally:  # a failing drain never leaks the Slack connection pool
+            if deps.slack_views is not None:
+                await deps.slack_views.aclose()
 
     app = FastAPI(title="outreach", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)  # fmt: skip
