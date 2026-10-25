@@ -199,7 +199,9 @@ def test_failed_signal_restores_the_original_message(web: Web) -> None:
 
 
 @pytest.mark.parametrize("case", ["stale", "sent", "rejected"])
-def test_refused_approve_restores_the_message_with_the_reason(web: Web, case: str) -> None:
+def test_refused_approve_explains_itself_without_overwriting_final_states(
+    web: Web, case: str
+) -> None:
     kw: dict[str, Any] = {}
     if case == "sent":
         kw = {"sent_at": NOW, "sent_from": "a@b.co"}
@@ -212,11 +214,15 @@ def test_refused_approve_restores_the_message_with_the_reason(web: Web, case: st
         web.store.update_draft(seed.draft.model_copy(update={"body": "edited later"}))
     assert post(web, click_body("approve_draft", value)).status_code == 200
     assert web.signaler.calls == []
-    restored = web.slack_update.calls[-1][1]
-    note = json.dumps(restored["blocks"][0])
-    assert {"stale": "changed after", "sent": "already sent",
-            "rejected": "was rejected"}[case] in note  # fmt: skip
-    assert restored["blocks"][1:] == ORIGINAL_BLOCKS
+    last = web.slack_update.calls[-1][1]
+    if case == "stale":  # transient: the original message comes back with the reason on top
+        assert "changed after" in json.dumps(last["blocks"][0])
+        assert last["blocks"][1:] == ORIGINAL_BLOCKS
+    else:  # final state: the message is left alone, the clicker gets a private note
+        assert last["response_type"] == "ephemeral"
+        assert last.get("replace_original") is False
+        assert {"sent": "already sent", "rejected": "was rejected"}[case] in last["text"]
+        assert all(c[1].get("replace_original") is not True for c in web.slack_update.calls)
     assert seed.draft.approved is False
 
 

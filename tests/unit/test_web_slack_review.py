@@ -525,6 +525,30 @@ def test_concurrent_approve_and_reject_end_in_one_consistent_state(
     assert (d.review_status is ReviewStatus.APPROVED) == d.approved
 
 
+def test_approve_queued_behind_a_reject_does_not_overwrite_the_rejection(web: Web) -> None:
+    seed = Seed(web)
+    _slow_reads(web)
+    deps = web.app.state.deps
+    stale = {**_approve_data(), "message": {"text": HEADER, "blocks": [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "draft"}},
+        {"type": "actions", "elements": []}]}}  # fmt: skip
+
+    async def race() -> None:
+        await reject_submission(deps, _reject_data(seed))  # task 1 takes the lock first
+        await approve_draft(deps, stale, seed.value)  # task 2 waits, then is refused
+        await deps.tasks.drain()
+
+    asyncio.run(race())
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert len(web.slack_views.updates) == 1  # the rejection message was published
+    # the queued Approve never replaced the message (no "Working on it...", no restore)
+    assert all(body.get("replace_original") is not True for _, body in web.slack_update.calls)
+    ((_, note),) = web.slack_update.calls
+    assert note["response_type"] == "ephemeral"
+    assert "rejected" in note["text"]
+    assert web.signaler.calls == []
+
+
 def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
     seed = Seed(web)
     deps = web.app.state.deps

@@ -78,6 +78,11 @@ WORKING_NOTE: Final = "Working on it..."
 SAVE_APPROVE_NOTE: Final = "Could not save, press Approve again"
 SAVE_REJECT_NOTE: Final = "Could not save, open the form again"
 LOAD_FAILED_NOTE: Final = "Could not read that draft, try again."
+# The draft is in a final state; its message already shows it, so a refused click must not
+# restore its own (stale) copy of the message. The clicker gets a private note instead.
+TERMINAL_REFUSALS: Final = frozenset(
+    {"refused:rejected", "refused:sent", "refused:already_reviewed"}
+)
 
 
 @dataclass(frozen=True)
@@ -203,19 +208,23 @@ async def approve_draft(deps: WebDeps, data: dict[str, Any], value: object,
 async def _approve_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
                         started: float) -> None:  # fmt: skip
     with log_context(company_id=ref.company_id, stage="review"):
-        if _original_blocks(data) is not None:  # guards against repeated clicks
-            await _post_to_response_url(deps, data, _working_body(data))
-        final: tuple[str, datetime] | None = None
-        try:  # check, write and signal run under the draft's lock (see _fresh)
+        outcome = "save_failed"
+        try:  # check, write, signal AND the message edit run under the draft's lock, so a
+            # click queued behind a Reject cannot overwrite the rejection with its stale copy
             async with deps.review_locks.hold(ref.draft_id):
-                outcome, note, final = await _approve_locked(deps, data, ref)
-        except Exception as exc:  # never leave the message on "Working on it..."
+                try:
+                    outcome, note, final = await _approve_locked(deps, data, ref)
+                except Exception as exc:  # never leave the message on "Working on it..."
+                    log.error("review_task_failed", extra={"error": type(exc).__name__})
+                    outcome, note, final = "save_failed", SAVE_APPROVE_NOTE, None
+                if final is not None:
+                    await _show_approved(deps, data, *final)
+                elif outcome in TERMINAL_REFUSALS:  # the message already shows the final state
+                    await _note_only(deps, data, note or SAVE_APPROVE_NOTE)
+                else:
+                    await _restore(deps, data, note or SAVE_APPROVE_NOTE)
+        except Exception as exc:  # the lock itself failed: nothing was edited
             log.error("review_task_failed", extra={"error": type(exc).__name__})
-            outcome, note = "save_failed", SAVE_APPROVE_NOTE
-        if final is not None:
-            await _show_approved(deps, data, *final)
-        else:
-            await _restore(deps, data, note or SAVE_APPROVE_NOTE)
         _log_click("approve", ref.draft_id, outcome, started)
 
 
@@ -252,6 +261,8 @@ async def _approve_locked(
         log.warning("review_refused", extra={"draft_id": ref.draft_id, "reason": code,
                                              "action": "approve"})  # fmt: skip
         return f"refused:{code or 'missing'}", NOTES.get(code or "missing", NOTES["missing"]), None
+    if _original_blocks(data) is not None:  # only now: a refused click must not touch the message
+        await _post_to_response_url(deps, data, _working_body(data))
     draft = loaded.draft
     user_id = user_id_of(data)
     already = draft.review_status is ReviewStatus.APPROVED and draft.approved
