@@ -66,6 +66,15 @@ def test_buttons_and_value() -> None:
     assert "confirm" not in reject
 
 
+def test_approve_confirm_text_exact() -> None:
+    approve = draft_review_blocks(review())[-1]["elements"][0]
+    confirm = approve["confirm"]
+    assert confirm["title"]["text"] == "Approve draft"
+    assert confirm["text"]["text"] == "Approve this draft? It will be sent at its scheduled time."
+    assert confirm["confirm"]["text"] == "Approve"
+    assert confirm["deny"]["text"] == "Cancel"
+
+
 def test_long_body_is_truncated_with_marker() -> None:
     blocks = draft_review_blocks(review(body="x" * 6000, gate_notes="n" * 5000))
     for b in blocks:

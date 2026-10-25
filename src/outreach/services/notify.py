@@ -103,9 +103,9 @@ def draft_review_blocks(review: DraftReview) -> list[dict[str, Any]]:
                 "type": "button", "action_id": APPROVE_DRAFT_ACTION_ID, "value": value,
                 "style": "primary", "text": {"type": "plain_text", "text": "Approve"},
                 "confirm": {
-                    "title": {"type": "plain_text", "text": "Approve this draft?"},
+                    "title": {"type": "plain_text", "text": "Approve draft"},
                     "text": {"type": "plain_text",
-                             "text": "It becomes eligible to send once the sequence runs."},
+                             "text": "Approve this draft? It will be sent at its scheduled time."},
                     "confirm": {"type": "plain_text", "text": "Approve"},
                     "deny": {"type": "plain_text", "text": "Cancel"},
                 },
