@@ -15,6 +15,7 @@ from outreach.domain import (
     Event,
     EventType,
     RecordKind,
+    ReviewStatus,
     Stage,
     SuppressionReason,
     suppression_for,
@@ -143,6 +144,59 @@ def test_update_sends_null_to_clear() -> None:
     fields = to_fields(f, for_update=True)
     assert fields["title"] is None
     assert fields["company"] == ["recCOMPANY0000001"]
+
+
+def _reviewed_draft() -> Any:
+    return make_draft(
+        approved=False,
+        review_status=ReviewStatus.CHANGES_REQUESTED,
+        review_note="shorter, drop the second paragraph",
+        reviewed_by="U0123ABCD",
+        reviewed_at=AT,
+        review_round=2,
+    )
+
+
+def test_review_fields_round_trip_through_airtable() -> None:
+    d = _reviewed_draft()
+    fields = to_fields(d, for_update=False)
+    assert fields["review_status"] == "changes_requested"
+    assert fields["review_note"] == "shorter, drop the second paragraph"
+    assert fields["reviewed_by"] == "U0123ABCD"
+    assert fields["reviewed_at"] == "2026-10-21T08:00:00.000Z"
+    assert fields["review_round"] == 2
+    back = from_record(type(d), {"id": "recDRAFT000000001", "fields": fields})
+    assert back.review_status is ReviewStatus.CHANGES_REQUESTED
+    assert back.review_note == d.review_note
+    assert back.reviewed_by == "U0123ABCD"
+    assert back.reviewed_at == AT
+    assert back.review_round == 2
+
+
+def test_create_sends_only_non_null_review_fields() -> None:
+    fields = to_fields(make_draft(), for_update=False)
+    assert fields["review_round"] == 0  # 0 is not None, so it is sent
+    for name in ("review_status", "review_note", "reviewed_by", "reviewed_at"):
+        assert name not in fields
+
+
+def test_update_clears_review_fields_with_null() -> None:
+    fields = to_fields(make_draft(), for_update=True)
+    for name in ("review_status", "review_note", "reviewed_by", "reviewed_at"):
+        assert fields[name] is None
+    assert fields["review_round"] == 0
+
+
+def test_record_without_review_fields_gets_defaults() -> None:
+    d = from_record(
+        type(make_draft()),
+        {
+            "id": "recDRAFT000000001",
+            "fields": {"founder_id": "recF", "channel": "email", "body": "x"},
+        },
+    )
+    assert d.review_status is None
+    assert d.review_round == 0
 
 
 def test_event_class_rename_and_datetime_format() -> None:
