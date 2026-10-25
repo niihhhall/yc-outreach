@@ -20,7 +20,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.actions.draft import Drafter
+from outreach.actions.draft import Drafter, first_name
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.research import Research
@@ -396,17 +396,17 @@ class PipelineActivities:
             for draft in store.list_drafts(founder_id=founder.id, sent=False):
                 if draft.id is None or not needs_review(draft, suppressed=suppressed):
                     continue
-                review = DraftReview(
-                    company_id=company_id, company_name=company.name,
-                    founder_first_name=founder.name.split()[0], draft_id=draft.id,
-                    channel=draft.channel, subject=draft.subject, body=draft.body,
-                    gate_result=draft.gate_result, gate_notes=draft.gate_notes,
-                    content_hash=content_hash(draft),
-                )  # fmt: skip
-                try:
+                try:  # building or posting one review must never hide the other drafts
+                    review = DraftReview(
+                        company_id=company_id, company_name=company.name,
+                        founder_first_name=first_name(founder.name).strip() or "there",
+                        draft_id=draft.id, channel=draft.channel, subject=draft.subject,
+                        body=draft.body, gate_result=draft.gate_result,
+                        gate_notes=draft.gate_notes, content_hash=content_hash(draft),
+                    )  # fmt: skip
                     notifier.post_draft_review(review)
                     posted += 1
-                except Exception as exc:  # one Slack error must not hide the other drafts
+                except Exception as exc:  # one bad draft or Slack error: log ids only
                     failed += 1
                     log.warning("review_post_failed", extra={
                         "draft_id": draft.id, "error": type(exc).__name__})  # fmt: skip

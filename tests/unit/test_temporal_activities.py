@@ -480,3 +480,18 @@ def test_approval_alert_without_review_support_posts_company_message(
     n = FakeApprovalNotifier()
     _approval(acts(cfg, env, store, notifier=n), company_id)
     assert len(n.approvals) == 1
+
+
+def test_blank_founder_name_still_gets_a_review_and_later_drafts_post(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = InMemoryStore()
+    company_id, founder_id, ids = _review_setup(store)
+    blank = store.get_founder(founder_id).model_copy(update={"name": "   "})
+    store.update_founder(blank)
+    n = FakeReviewNotifier()
+    n.fail_for = {ids[Channel.EMAIL]}
+    with caplog.at_level(logging.WARNING):
+        _approval(acts(cfg, env, store, notifier=n), company_id)
+    assert len(n.reviews) == len(Channel) - 1
+    assert all(r.founder_first_name == "there" for r in n.reviews)
