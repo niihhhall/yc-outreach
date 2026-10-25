@@ -25,10 +25,10 @@ Process rules:
 ## B. Slice B: one Slack message per draft, Approve and Reject
 
 - [x] B1 Each unsent draft that needs review gets its own Slack message (email, LinkedIn note, LinkedIn DM, X DM), showing channel, subject (email), body, gate result
-- [~] B2 Approve ticks `approved` and sets review_status approved, reviewed_by, reviewed_at in Airtable, and wakes the sequence
+- [x] B2 Approve ticks `approved` and sets review_status approved, reviewed_by, reviewed_at in Airtable, and wakes the sequence
 - [~] B3 The Slack message is edited after the click: "Approved by <name> at <time>", buttons gone
-- [~] B4 Reject opens a Slack form; an empty reason is refused
-- [~] B5 Reject stores review_status rejected, the reason, reviewer and time; approved stays false; the message shows "Rejected"
+- [x] B4 Reject opens a Slack form; an empty reason is refused
+- [x] B5 Reject stores review_status rejected, the reason, reviewer and time; approved stays false; the message shows "Rejected"
 - [ ] B6 A rejected draft is not sent, even if `approved` is ticked by hand in Airtable
 - [ ] B7 Stale button: if the draft text changed after the message was posted, the click is refused with a clear note
 - [ ] B8 A user not in SLACK_APPROVER_IDS gets 403 on Approve and on Reject
@@ -80,9 +80,10 @@ Process rules:
 | 4 | PR 23, Macroscope High: a concurrent Approve and Reject on one draft could overwrite each other | Fixed (30250d0): per-draft lock plus re-read before write, test with gather |
 | 5 | PR 23, Macroscope High: Approve signals the company-wide sequence, which can pass over drafts not yet approved (older behavior, not new) | Not fixed in B; pinned by a test; per-draft approval or revisit loop to be decided in Slice C, which changes the workflow anyway |
 | 6 | PR 23, Alex P2: Slack views HTTP client never closed; `_user_id` helper duplicated | Fixed (30250d0) |
-| 7 | Live test 2026-10-25: every click does 2 to 4 sequential Airtable reads before it answers. Measured 1.8 s (open form), 3.2 s (reject submit), 4.8 s (approve). Slack allows 3 s, so it shows an error or does nothing visible, and the operator clicks again | Open, fix first (slice B2: answer fast, work in the background) |
-| 8 | Reject form did not open on the first click: views.open ran after the reads, trigger id expired (expired_trigger_id at 3.4 s) | Open, B2: open the form first |
-| 9 | Reject submit stored the rejection (draft rejected, reason saved) but took 3.2 s, so Slack showed an error; two more submits were refused as already rejected | Open, B2: answer the form at once, store in the background |
-| 10 | Approve on one draft took 4.8 s: draft approved and the email sent, but Slack looked as if it failed | Open, B2 |
-| 11 | A successful click logs nothing, so 4 clicks on the first draft could not be traced afterward | Open, B2: log every click outcome (ids only) |
+| 7 | Live test 2026-10-25: every click does 2 to 4 sequential Airtable reads before it answers. Measured 1.8 s (open form), 3.2 s (reject submit), 4.8 s (approve). Slack allows 3 s, so it shows an error or does nothing visible, and the operator clicks again | Fixed (PR 24, 2e31060): retest 2026-10-25 answered every click in 1 to 308 ms |
+| 8 | Reject form did not open on the first click: views.open ran after the reads, trigger id expired (expired_trigger_id at 3.4 s) | Fixed (PR 24): both forms opened on the first click |
+| 9 | Reject submit stored the rejection (draft rejected, reason saved) but took 3.2 s, so Slack showed an error; two more submits were refused as already rejected | Fixed (PR 24): submits answered in 1 ms, rejection stored about 3 s later |
+| 10 | Approve on one draft took 4.8 s: draft approved and the email sent, but Slack looked as if it failed | Fixed (PR 24): answered in 5 ms, approved and sent in the background |
+| 11 | A successful click logs nothing, so 4 clicks on the first draft could not be traced afterward | Fixed (PR 24): every click logs review_click with outcome and duration |
 | 12 | Operator request: after a reject there should be a way to give feedback that leads to a redraft | Fold into Slice C (Request changes) |
+| 13 | Retest 2026-10-25 not yet seen in Slack by the agent: the message edits (Working, Approved by, Rejected by) are confirmed only by the operator | Open: operator to confirm |
