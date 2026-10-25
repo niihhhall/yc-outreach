@@ -425,6 +425,7 @@ class FounderSequence:
                 self._state.blocked[founder_id] = ["review_timeout"]
                 self._log("review_timeout", founder_id)
                 self._state.next_index += 1
+                deferrals = lock_waits = 0  # the counters are per founder
                 continue
             self._state.approved = True
             self._state.status = "sending"

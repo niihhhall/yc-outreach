@@ -40,6 +40,7 @@ from outreach.workflows.contract import (
     ACT_SELECT_BATCH,
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
+    LOCK_RETRY_MAX,
     PIPELINE_STAGES,
     SOCIAL_QUEUE,
     AlertInput,
@@ -913,3 +914,19 @@ async def test_lock_retry_rechecks_before_send(wf_env: WorkflowEnvironment) -> N
     assert fakes.sends() == ["f1", *FOUNDERS]
     assert _f1_reviews_before_sends(fakes) == [["approved"], ["recheck_failed", "approved"]]
     assert result.status == "completed"
+
+
+async def test_review_timeout_resets_the_lock_waits_for_the_next_founder(
+    wf_env: WorkflowEnvironment,
+) -> None:
+    """Review (Macroscope): f1 used one lock wait, then timed out in review; f2 must get the
+    full LOCK_RETRY_MAX waits of its own, not inherit f1's count and fail the sequence."""
+    fakes = Fakes(lock_held=1 + LOCK_RETRY_MAX)  # 1 for f1, LOCK_RETRY_MAX for f2
+    fakes.review_script = {"f1": [READY, WAIT]}  # after the lock wait f1 is under review
+    fakes.ready.update({"f2", "f3"})
+    async with running(wf_env, fakes) as queue:
+        handle = await start(wf_env, queue)
+        result = await handle.result()
+    assert result.status == "completed"
+    assert result.blocked == {"f1": ["review_timeout"]}
+    assert fakes.sends() == ["f1", *["f2"] * (LOCK_RETRY_MAX + 1), "f3"]
