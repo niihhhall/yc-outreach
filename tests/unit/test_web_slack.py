@@ -1,4 +1,4 @@
-"""POST /webhooks/slack: signing secret, approver allowlist, approve signal."""
+"""POST /webhooks/slack: signing secret, approver allowlist, the retired company button."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import httpx
 import pytest
 
 from outreach.config import AppConfig, EnvSettings, load_config
-from outreach.web.signals import SignalError, SignalResult
 from tests.conftest import REPO_CONFIG
 from tests.unit.web_helpers import APPROVER, UNIX, Web, sign_slack, web_env
 
@@ -48,11 +47,15 @@ def post(web: Web, body: bytes, *, ts: int = UNIX, sig: str | None = None,
     return web.client.post("/webhooks/slack", content=body, headers=headers)
 
 
-def test_allowed_click_sends_approve(web: Web) -> None:
+RETIRED = "This button is retired. Use the per-draft messages below it."
+
+
+def test_retired_company_button_signals_nothing(web: Web) -> None:
+    """Slice C: the company "Approve sends" button is gone; an old one in the channel no longer
+    signals anything (the per-draft messages approve), it only says it is retired."""
     resp = post(web, click())
     assert (resp.status_code, resp.json()) == (200, {"ok": True})
-    assert web.signaler.calls == [(f"founder-sequence-{COMPANY}", "approve", None)]
-    assert web.signaler.timeouts == [2.5]
+    assert web.signaler.calls == []
 
 
 BODY = click()
@@ -106,54 +109,22 @@ def test_signed_but_unusable_body_is_400(web: Web, body: bytes) -> None:
     assert post(web, body).status_code == 400
 
 
-def test_signal_failure_is_503(web: Web) -> None:
-    web.signaler.error = SignalError("TimeoutError")
-    assert post(web, click()).status_code == 503
-
-
-def test_closed_sequence_is_200(web: Web) -> None:
-    web.signaler.result = SignalResult.NO_WORKFLOW
-    assert post(web, click()).status_code == 200
-
-
 def test_body_over_limit_is_413(web: Web) -> None:
     big = b"payload=" + b"x" * 65_537
     assert post(web, big).status_code == 413
 
 
-# ---- MARKEYE-87: the alert is edited after a click ----
+# ---- the retired button edits its own message (best-effort, after the 200) ----
 
 
-def test_click_replaces_the_button_with_who_and_when(web: Web) -> None:
+def test_retired_click_replaces_the_button_with_the_retired_note(web: Web) -> None:
     resp = post(web, click())
     assert (resp.status_code, resp.json()) == (200, {"ok": True})
     ((url, body),) = web.slack_update.calls
     assert url == RESPONSE_URL
     assert body["replace_original"] is True
-    blocks = body["blocks"]
-    # the original text stays; the button (an "actions" block) is gone
-    assert blocks[0]["text"]["text"] == ALERT
-    assert all(b["type"] != "actions" for b in blocks)
-    note = blocks[-1]["elements"][0]["text"]
-    assert f"Approved by <@{APPROVER}>" in note
-    assert f"<!date^{UNIX}^{{time}}|" in note
-    assert "Only drafts approved in Airtable are sent" in note
-
-
-def test_closed_sequence_says_nothing_was_approved(web: Web) -> None:
-    web.signaler.result = SignalResult.NO_WORKFLOW
-    assert post(web, click()).status_code == 200
-    ((_, body),) = web.slack_update.calls
-    note = body["blocks"][-1]["elements"][0]["text"]
-    assert "Nothing was approved" in note
-    assert "Approved by" not in note
     assert all(b["type"] != "actions" for b in body["blocks"])
-
-
-def test_failed_signal_does_not_edit_the_message(web: Web) -> None:
-    web.signaler.error = SignalError("TimeoutError")
-    assert post(web, click()).status_code == 503
-    assert web.slack_update.calls == []  # the button stays so the operator can press again
+    assert RETIRED in json.dumps(body["blocks"])
 
 
 def test_disallowed_user_does_not_edit_the_message(web: Web) -> None:
@@ -175,35 +146,23 @@ def test_disallowed_user_does_not_edit_the_message(web: Web) -> None:
 )
 def test_only_slack_response_urls_are_used(web: Web, url: str) -> None:
     resp = post(web, click(response_url=url))
-    assert resp.status_code == 200  # the approval still goes through
-    assert web.signaler.calls == [(f"founder-sequence-{COMPANY}", "approve", None)]
+    assert resp.status_code == 200
+    assert web.signaler.calls == []
     assert web.slack_update.calls == []
 
 
-def test_missing_response_url_still_approves(web: Web) -> None:
+def test_missing_response_url_is_still_200(web: Web) -> None:
     assert post(web, click(response_url=None)).status_code == 200
-    assert len(web.signaler.calls) == 1
     assert web.slack_update.calls == []
 
 
-def test_a_failing_edit_never_fails_the_approval(
-    web: Web, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_failing_edit_never_fails_the_click(web: Web, caplog: pytest.LogCaptureFixture) -> None:
     web.slack_update.error = RuntimeError("slack down")
     with caplog.at_level(logging.WARNING):
         resp = post(web, click())
     assert (resp.status_code, resp.json()) == (200, {"ok": True})
-    assert len(web.signaler.calls) == 1
     assert "slack_update_failed" in caplog.text
     assert RESPONSE_URL not in caplog.text  # the one-time URL is never logged
-
-
-def test_approved_blocks_are_plain_data() -> None:
-    from outreach.services.notify import approved_blocks
-
-    blocks = approved_blocks("alert", APPROVER, 1_700_000_000, approved=True)
-    assert blocks[0] == {"type": "section", "text": {"type": "plain_text", "text": "alert"}}
-    assert blocks[-1]["type"] == "context"
 
 
 def test_real_updater_posts_json_without_following_redirects(
@@ -313,23 +272,21 @@ def test_the_200_is_sent_before_the_alert_is_edited(web: Web) -> None:
     asyncio.run(web.app(scope, receive, send))  # type: ignore[arg-type]
     assert statuses == [200]
     assert order == ["response_complete", "edit_started"]
-    assert web.signaler.calls == [(f"founder-sequence-{COMPANY}", "approve", None)]
+    assert web.signaler.calls == []
 
 
-def test_an_error_building_the_edit_never_fails_the_approval(
+def test_an_error_building_the_edit_never_fails_the_click(
     web: Web, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The whole edit is best-effort, including building its body. If that raises, the approval
-    that already went through must still answer 200."""
+    """The whole edit is best-effort, including building its body: the click still answers 200."""
     from outreach.web import slack as slack_route
 
     def boom(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         raise ValueError("bad blocks")
 
-    monkeypatch.setattr(slack_route, "approved_blocks", boom)
+    monkeypatch.setattr(slack_route, "retired_blocks", boom)
     with caplog.at_level(logging.WARNING):
         resp = post(web, click())
     assert (resp.status_code, resp.json()) == (200, {"ok": True})
-    assert len(web.signaler.calls) == 1
     assert web.slack_update.calls == []
     assert "slack_update_failed" in caplog.text

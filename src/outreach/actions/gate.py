@@ -87,6 +87,11 @@ class Gate:
         """Company numbers the copy may use beyond the facts (team size, batch)."""
         return [x for x in (str(company.founder_count or ""), company.batch or "") if x]
 
+    def check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
+        """The rule codes `gate_draft` would find, with no LLM call, no Jev call and no store
+        write. Used by the approval re-check before sending (a hand edit is caught here)."""
+        return self._check(d, company, founder)
+
     def _check(self, d: Draft, company: Company, founder: Founder) -> tuple[str, ...]:
         extra = " ".join(self._extra_numbers(company))
         # Only THIS founder's offer/proof numbers are allowed (no leaking another role's proof).
@@ -147,6 +152,15 @@ class Gate:
     def gate_draft(
         self, d: Draft, company: Company, founder: Founder
     ) -> tuple[GateResult, tuple[str, ...], bool]:
+        out = self.evaluate(d, company, founder)
+        self._store.update_draft(d)
+        return out
+
+    def evaluate(
+        self, d: Draft, company: Company, founder: Founder
+    ) -> tuple[GateResult, tuple[str, ...], bool]:
+        """`gate_draft` without the store write: `d` gets the gate result (and a rewrite).
+        The caller persists it (the Reviser checks for an edit made meanwhile first)."""
         reasons = self._check(d, company, founder)
         rewritten = False
         if reasons and not set(reasons) <= NOT_REWRITABLE:
@@ -170,7 +184,6 @@ class Gate:
             # review rules never see approved=False with an approved status.
             d.review_status, d.reviewed_by, d.reviewed_at = None, None, None
         d.approved = False  # the gate never approves
-        self._store.update_draft(d)
         return d.gate_result, reasons, rewritten
 
     def gate_founder(self, founder_id: str) -> StageResult:

@@ -14,20 +14,21 @@ import re
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from outreach.actions.brief import BriefAndPlan
-from outreach.actions.draft import Drafter, first_name
+from outreach.actions.draft import Drafter, channels_for, first_name
 from outreach.actions.email_waterfall import EmailWaterfall
 from outreach.actions.gate import Gate
 from outreach.actions.research import Research
+from outreach.actions.revise import Reviser
 from outreach.actions.send import Sender
 from outreach.adapters.llm import LLM
 from outreach.adapters.mailer import (
-    ApprovalNotifier,
     DraftReview,
     DraftReviewNotifier,
     Notifier,
@@ -35,9 +36,21 @@ from outreach.adapters.mailer import (
 from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings
-from outreach.domain.enums import Stage
-from outreach.domain.models import StageResult
-from outreach.domain.review import content_hash, needs_review
+from outreach.domain.enums import Channel, ReviewStatus, Stage
+from outreach.domain.models import Company, Draft, Founder, StageResult
+from outreach.domain.review import (
+    MAX_CHANGE_ROUNDS,
+    RECHECK_BLOCKING,
+    REVISE_FAILED,
+    content_hash,
+    draft_value,
+    founder_readiness,
+    gate_codes,
+    is_sent,
+    needs_review,
+    recheck_update,
+    revise_failed_text,
+)
 from outreach.domain.stages import is_done
 from outreach.errors import ConfigError, OutreachError
 from outreach.log import log_context
@@ -53,6 +66,9 @@ from outreach.workflows.contract import (
     ACT_LOAD_SETTINGS,
     ACT_PLAN,
     ACT_RESEARCH,
+    ACT_REVIEW_STATE,
+    ACT_REVISE_DRAFT,
+    ACT_REVISE_FAILED,
     ACT_SELECT_BATCH,
     ACT_SEND_EMAIL,
     ACT_SOCIAL_STEP,
@@ -66,6 +82,10 @@ from outreach.workflows.contract import (
     RETRY_POLICY,
     AlertInput,
     BatchPlan,
+    ReviewState,
+    ReviewStateInput,
+    ReviseInput,
+    ReviseOutcome,
     SendInput,
     SendOutcome,
     SequenceSettings,
@@ -112,6 +132,14 @@ def _company_outcome(stage: str, company_id: str, res: StageResult) -> StageOutc
     out = StageOutcome(stage=stage)
     (out.skipped if res.data.get("skipped") else out.ok).append(company_id)
     return out
+
+
+def _attempt() -> int:
+    """The activity's attempt number (1 outside an activity: plain unit tests)."""
+    try:
+        return activity.info().attempt
+    except RuntimeError:
+        return 1
 
 
 def _last_attempt() -> bool:
@@ -172,6 +200,7 @@ class PipelineActivities:
         gate: Callable[[Store], Gate] | None = None,
         sender: Callable[[Store], Sender] | None = None,
         notifier: Notifier | None = None,
+        reviser: Callable[[Store], Reviser] | None = None,
     ) -> None:
         self._cfg = cfg
         self._env = env
@@ -183,6 +212,7 @@ class PipelineActivities:
         self._drafter = drafter or self._build_drafter
         self._gate = gate or self._build_gate
         self._sender = sender or self._build_sender
+        self._reviser = reviser or self._build_reviser
         self._notifier = notifier
 
     # ---------- builders (same wiring as cli.get_*) ----------
@@ -238,6 +268,12 @@ class PipelineActivities:
         return Gate(store, llm, cfg.settings.copy_, cfg.playbook,
                     judge=factory.build_judge(cfg, self._env),
                     jev_threshold=cfg.settings.jev.gate_threshold)  # fmt: skip
+
+    def _build_reviser(self, store: Store) -> Reviser:
+        """Same LLM wiring as the Drafter; the gate is the one the `gate` activity uses."""
+        cfg = self._cfg
+        return Reviser(store, factory.build_llm(cfg, self._env), cfg.settings.copy_,
+                       cfg.playbook, self._gate(store), now=lambda: datetime.now(UTC))  # fmt: skip
 
     def _build_sender(self, store: Store) -> Sender:
         """A real send always needs the verifier (ConfigError when its key is missing)."""
@@ -373,12 +409,164 @@ class PipelineActivities:
                 parts.append(inp.detail)
             text = " | ".join(parts)
             notifier = self.notifier()
-            if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, ApprovalNotifier):
-                notifier.post_approval(text, inp.company_id)  # Slack: Approve sends button
-            else:
-                notifier.post(text)
+            notifier.post(text)  # a plain line: the per-draft messages carry the buttons
             if inp.kind == ALERT_APPROVAL_NEEDED and isinstance(notifier, DraftReviewNotifier):
                 self._post_draft_reviews(notifier, inp.company_id)
+
+    @activity.defn(name=ACT_REVIEW_STATE)
+    def review_state(self, inp: ReviewStateInput) -> ReviewState:
+        """Is this founder's email ready to send, still under review, or closed? Read from the
+        store on every call (Slack and Airtable decisions both count). Before `ready`, every
+        approved unsent email draft is re-checked with the gate rules: a hand edit or a removed
+        offer that adds a new blocking code voids the approval and posts the draft again."""
+        with _context(ACT_REVIEW_STATE, inp.company_id, inp.founder_id):
+            store = self.store()
+            founder = store.get_founder(inp.founder_id)
+            suppressed = store.is_suppressed(
+                email=founder.email, founder_id=founder.id,
+                linkedin_url=founder.linkedin_url, x_handle=founder.x_handle,
+            )  # fmt: skip
+            emails = [d for d in store.list_drafts(founder_id=inp.founder_id)
+                      if d.channel is Channel.EMAIL]  # fmt: skip
+            state, rule = founder_readiness(
+                emails, suppressed=suppressed,
+                email_expected=Channel.EMAIL in channels_for(founder),
+            )  # fmt: skip
+            if rule == "no_draft":
+                ids = {"company_id": inp.company_id, "founder_id": inp.founder_id}
+                log.warning("review_state_no_draft", extra=ids)
+            if state == "ready":
+                approved = [d for d in emails if d.approved is True and not is_sent(d)]
+                if self._recheck(store, founder, approved):
+                    return ReviewState("waiting", "recheck_failed")
+            return ReviewState(state, rule)
+
+    def _recheck(self, store: Store, founder: Founder, drafts: list[Draft]) -> bool:
+        """Void every approved draft whose text now fails a blocking gate rule it did not fail
+        when the operator saw it. Write first, then post (a post failure is logged; the
+        workflow's review_blocked alert is the backup). True when any approval was voided."""
+        if not drafts:
+            return False
+        company = store.get_company(founder.company_id)
+        gate = self._gate(store)
+        voided_any = False
+        for d in drafts:
+            reasons = gate.check(d, company, founder)
+            known = set(gate_codes(d))
+            new = [r for r in reasons if r in RECHECK_BLOCKING and r not in known]
+            if not new:
+                continue
+            voided = store.update_draft(recheck_update(d, reasons))
+            voided_any = True
+            log.warning("review_recheck_failed", extra={
+                "company_id": company.id, "founder_id": founder.id, "draft_id": d.id,
+                "reasons": sorted(set(new)),
+            })  # fmt: skip
+            notifier = self.notifier()
+            if isinstance(notifier, DraftReviewNotifier):
+                try:
+                    notifier.post_draft_review(self._review_for(voided, founder, company))
+                except Exception as exc:  # the alert in the workflow says so too
+                    log.warning("review_post_failed", extra={
+                        "company_id": company.id, "draft_id": d.id,
+                        "error": type(exc).__name__})  # fmt: skip
+        return voided_any
+
+    @activity.defn(name=ACT_REVISE_DRAFT)
+    def revise_draft(self, inp: ReviseInput) -> ReviseOutcome:
+        """Redraft one draft with the stored change request, then post it for review.
+        A failed post is returned as `failed:ReviewPostFailed` (never raised: a retry would
+        not redraft again, the Reviser skips). A retry that finds a revision written by an
+        earlier attempt (crash before the post) posts it."""
+        with _context(ACT_REVISE_DRAFT, inp.company_id):
+            store = self.store()
+            res = self._reviser(store).revise(inp.draft_id, company_id=inp.company_id)
+            result, draft = res.outcome, res.draft
+            if result == "skipped:not_requested" and _attempt() > 1:
+                again = store.get_draft(inp.draft_id)
+                fresh = again.review_round > 0 and not again.approved
+                if fresh and needs_review(again, suppressed=False):
+                    log.info("revise_repost", extra={"draft_id": inp.draft_id,
+                                                     "attempt": _attempt()})  # fmt: skip
+                    result, draft = "revised", again
+            if result in ("revised", "human_queue") and draft is not None:
+                result = self._post_revision(store, inp.company_id, draft, result)
+            return ReviseOutcome(
+                draft_id=inp.draft_id, result=result,
+                round=draft.review_round if draft is not None else 0,
+                gate_result=draft.gate_result.value if draft and draft.gate_result else None,
+            )  # fmt: skip
+
+    def _post_revision(self, store: Store, company_id: str, draft: Draft, result: str) -> str:
+        gate = draft.gate_result.value if draft.gate_result else None
+        if not needs_review(draft, suppressed=False):  # unchecked (Jev on): not for review
+            log.info("review_not_posted", extra={"draft_id": draft.id, "gate_result": gate})
+            return result
+        notifier = self.notifier()
+        if not isinstance(notifier, DraftReviewNotifier):
+            log.info("review_not_posted", extra={"draft_id": draft.id, "gate_result": gate})
+            return result
+        try:
+            founder = store.get_founder(draft.founder_id)
+            company = store.get_company(company_id)
+        except Exception as exc:  # same result as a failed post: the revision is saved
+            log.warning("review_load_failed", extra={"company_id": company_id,
+                                                     "draft_id": draft.id,
+                                                     "error": type(exc).__name__})  # fmt: skip
+            return "failed:ReviewPostFailed"
+        try:
+            notifier.post_draft_review(self._review_for(draft, founder, company))
+        except Exception as exc:  # the revision is saved; the workflow alerts the operator
+            log.warning("review_post_failed", extra={"company_id": company_id,
+                                                     "draft_id": draft.id,
+                                                     "error": type(exc).__name__})  # fmt: skip
+            return "failed:ReviewPostFailed"
+        return result
+
+    @activity.defn(name=ACT_REVISE_FAILED)
+    def revise_failed(self, inp: ReviseInput) -> None:
+        """A redraft that did not happen: mark the draft (human queue) and tell Slack once.
+        Writes only an unsent changes_requested draft without the marker; posts only when it
+        wrote, so a retried call or a draft that changed meanwhile never double-posts."""
+        with _context(ACT_REVISE_FAILED, inp.company_id):
+            store = self.store()
+            d = store.get_draft(inp.draft_id)
+            founder = store.get_founder(d.founder_id)
+            writable = (
+                founder.company_id == inp.company_id
+                and not is_sent(d)
+                and d.review_status is ReviewStatus.CHANGES_REQUESTED
+                and REVISE_FAILED not in gate_codes(d)
+            )
+            log.info("revise_failed_marked", extra={"draft_id": inp.draft_id,
+                                                    "written": writable})  # fmt: skip
+            if not writable:
+                return
+            notes = ", ".join(x for x in (d.gate_notes, REVISE_FAILED) if x)
+            marked = store.update_draft(d.model_copy(update={"gate_notes": notes}))
+            notifier = self.notifier()
+            value = draft_value(inp.company_id, inp.draft_id, content_hash(marked))
+            can_retry = marked.review_round < MAX_CHANGE_ROUNDS
+            try:
+                if isinstance(notifier, DraftReviewNotifier):
+                    notifier.post_revise_failed(inp.company_id, inp.draft_id, value, can_retry)
+                else:
+                    notifier.post(revise_failed_text(inp.company_id, inp.draft_id))
+            except Exception as exc:  # the workflow's stage_failed alert still goes out
+                log.warning("review_post_failed", extra={"company_id": inp.company_id,
+                                                         "draft_id": inp.draft_id,
+                                                         "error": type(exc).__name__})  # fmt: skip
+
+    @staticmethod
+    def _review_for(draft: Draft, founder: Founder, company: Company) -> DraftReview:
+        """The Slack review of one draft (text goes only to the private channel)."""
+        return DraftReview(
+            company_id=company.id or "", company_name=company.name,
+            founder_first_name=first_name(founder.name).strip() or "there",
+            draft_id=draft.id or "", channel=draft.channel, subject=draft.subject,
+            body=draft.body, gate_result=draft.gate_result, gate_notes=draft.gate_notes,
+            content_hash=content_hash(draft), round=draft.review_round,
+        )  # fmt: skip
 
     def _post_draft_reviews(self, notifier: DraftReviewNotifier, company_id: str) -> None:
         """One Slack message per draft that needs review. A failed post never stops the rest.
@@ -397,14 +585,7 @@ class PipelineActivities:
                 if draft.id is None or not needs_review(draft, suppressed=suppressed):
                     continue
                 try:  # building or posting one review must never hide the other drafts
-                    review = DraftReview(
-                        company_id=company_id, company_name=company.name,
-                        founder_first_name=first_name(founder.name).strip() or "there",
-                        draft_id=draft.id, channel=draft.channel, subject=draft.subject,
-                        body=draft.body, gate_result=draft.gate_result,
-                        gate_notes=draft.gate_notes, content_hash=content_hash(draft),
-                    )  # fmt: skip
-                    notifier.post_draft_review(review)
+                    notifier.post_draft_review(self._review_for(draft, founder, company))
                     posted += 1
                 except Exception as exc:  # one bad draft or Slack error: log ids only
                     failed += 1
@@ -416,7 +597,7 @@ class PipelineActivities:
         return [
             self.load_sequence_settings, self.select_batch, self.research, self.email_find,
             self.verify, self.brief, self.plan, self.draft, self.gate, self.send_email,
-            self.alert_operator,
+            self.alert_operator, self.review_state, self.revise_draft, self.revise_failed,
         ]  # fmt: skip
 
 

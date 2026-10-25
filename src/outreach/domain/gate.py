@@ -10,7 +10,7 @@ Codes:
   dash           em or en dash (strict operator rule)
   invented_number  a number that is not in the facts or settings.copy
   banned_phrase  flattery, filler or market claims not backed by facts
-  unsupported_claim  a promise or market claim (free, trial, guarantee, rarely, best, ...)
+  unsupported_claim  a promise or market claim (free, trial, pilot, price, guarantee, best, ...)
                  that no fact and no offer or proof text contains
 """
 
@@ -128,6 +128,8 @@ CLAIM_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
         "everyone": r"\beveryone\b",
         "nobody": r"\bnobody\b",
         "most": r"\bmost\b",
+        "pilot": r"\bpilots?\b",
+        "price": r"\bpric(e|es|ed|ing)\b",
     }.items()
 }
 
@@ -279,7 +281,8 @@ def describe(reasons: Iterable[str], channel: Channel) -> list[str]:
         "invented_number": "Remove every number that is not in the facts or the copy values.",
         "banned_phrase": "Remove flattery, filler, exclamation marks and claims about other "
         "tools, companies or the market.",
-        "unsupported_claim": "Remove every promise (free, trial, guarantee, discount, results) "
+        "unsupported_claim": "Remove every promise (free, trial, pilot, price, guarantee, "
+        "discount, results) "
         "and every claim about the market or about what is rare, usual, first or best, unless "
         "the facts or the copy values say it in the same words.",
     }

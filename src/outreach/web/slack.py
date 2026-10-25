@@ -1,16 +1,14 @@
-"""POST /webhooks/slack: Slack interactivity for the approval alert and the per-draft review.
-Per-draft Approve / Reject / reject form submission live in slack_review.py; the company-level
-Approve button below keeps working for old messages.
+"""POST /webhooks/slack: Slack interactivity for the per-draft review messages.
+
+Per-draft Approve and Reject (and the reject form) live in slack_review.py; Request changes,
+Redraft with a note (on a rejected message), the changes form and Retry redraft live in
+slack_changes.py. Forms are told apart by their callback_id.
 
 Verified with the signing secret (v0 HMAC over the raw body, 5 minute window) before the
-body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may approve (403 otherwise).
-The click sends the `approve` signal to the company's founder_sequence; drafts.approved in
-Airtable is still required by the Sender, so the button never sends anything on its own.
-After the signal the 200 is sent, and only then is the alert edited through the click's
-response_url (button gone, "Approved by @user at <time>") as a background task: best-effort,
-only for https://hooks.slack.com/actions/ addresses, never on the 3 second answer path.
-Slack does not retry interactivity: a failed signal answers 503 and the operator presses
-again (`approve` is idempotent).
+body is parsed. Only Slack member ids in SLACK_APPROVER_IDS may click or submit (403
+otherwise). The old company-level "Approve sends" button is retired: a click on an old
+message sends no signal; after the 200 the message is edited through the click's response_url
+to a "retired" note (best-effort, only for https://hooks.slack.com/actions/ addresses).
 """
 
 from __future__ import annotations
@@ -29,16 +27,24 @@ from starlette.responses import JSONResponse
 from outreach.adapters.mailer import (
     APPROVE_ACTION_ID,
     APPROVE_DRAFT_ACTION_ID,
+    REDRAFT_ACTION_ID,
     REJECT_DRAFT_ACTION_ID,
+    REQUEST_CHANGES_ACTION_ID,
+    RETRY_REDRAFT_ACTION_ID,
 )
 from outreach.log import log_context
-from outreach.services.notify import approved_blocks
+from outreach.services.notify import retired_blocks
 from outreach.web.body import read_limited_body
 from outreach.web.deps import WebDeps, get_deps
 from outreach.web.responses import reply
-from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
-from outreach.web.signals import SignalError, SignalResult
+from outreach.web.settings import BODY_LIMITS
 from outreach.web.signing import verify_slack
+from outreach.web.slack_changes import (
+    CHANGES_CALLBACK_ID,
+    changes_submission,
+    open_changes_form,
+    retry_redraft,
+)
 from outreach.web.slack_review import (
     approve_draft,
     open_reject_form,
@@ -46,14 +52,16 @@ from outreach.web.slack_review import (
     user_id_of,
 )
 from outreach.web.slack_update import is_slack_response_url
-from outreach.workflows.contract import SIGNAL_APPROVE, founder_sequence_id
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SLOW_RESPONSE_MS: Final = 500.0  # warn when the handler alone takes longer than this
-ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID)
+RETIRED_NOTE: Final = "This button is retired. Use the per-draft messages below it."
+ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID,
+                     REQUEST_CHANGES_ACTION_ID, REDRAFT_ACTION_ID,
+                     RETRY_REDRAFT_ACTION_ID)  # fmt: skip
 
 
 def _first_action(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -105,7 +113,12 @@ async def _handle(request: Request, started: float) -> JSONResponse:
     action = _first_action(data)
     if kind == "view_submission":
         log.info("slack_review_submit", extra={"approver_allowed": allowed})  # never the user id
-        return await reject_submission(deps, data, started) if allowed else reply(403)
+        if not allowed:
+            return reply(403)
+        view = data.get("view")
+        if isinstance(view, dict) and view.get("callback_id") == CHANGES_CALLBACK_ID:
+            return await changes_submission(deps, data, started)
+        return await reject_submission(deps, data, started)
     if kind != "block_actions" or action is None:
         log.info("webhook_ignored", extra={"source": "slack"})
         return reply(200)
@@ -117,49 +130,36 @@ async def _handle(request: Request, started: float) -> JSONResponse:
         return await approve_draft(deps, data, action.get("value"), started)
     if action_id == REJECT_DRAFT_ACTION_ID:
         return await open_reject_form(deps, data, action.get("value"), started)
+    if action_id == REQUEST_CHANGES_ACTION_ID:
+        return await open_changes_form(deps, data, action.get("value"), started)
+    if action_id == REDRAFT_ACTION_ID:
+        return await open_changes_form(deps, data, action.get("value"), started, mode="redraft")
+    if action_id == RETRY_REDRAFT_ACTION_ID:
+        return await retry_redraft(deps, data, action.get("value"), started)
     company_id = action.get("value")
     if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
         log.warning("webhook_bad_payload", extra={"source": "slack"})
         return reply(400)
-    workflow_id = founder_sequence_id(company_id)
-    with log_context(company_id=company_id, stage="approve", workflow_id=workflow_id):
-        try:
-            result = await deps.signaler.signal(workflow_id, SIGNAL_APPROVE, None,
-                                                timeout=SLACK_SIGNAL_TIMEOUT)  # fmt: skip
-        except SignalError as exc:
-            log.error("signal_failed", extra={"signal": SIGNAL_APPROVE, "error": str(exc)})
-            return reply(503)
-        approved = result is not SignalResult.NO_WORKFLOW
-        if approved:
-            log.info("signal_sent", extra={"signal": SIGNAL_APPROVE})
-        else:
-            log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
+    with log_context(company_id=company_id, stage="review"):
+        log.info("retired_button_click")  # no signal: the per-draft messages approve
     response = reply(200)
     # The edit is a best-effort extra call: it runs after the 200 is sent, so a slow Slack never
     # pushes the answer past Slack's 3 second window (the operator would see a failed click).
-    response.background = BackgroundTask(_show_outcome, deps, data, str(user_id), approved=approved)
+    response.background = BackgroundTask(_show_retired, deps, data)
     return response
 
 
-async def _show_outcome(deps: WebDeps, data: dict[str, Any], user_id: str, *,
-                        approved: bool) -> None:  # fmt: skip
-    """Replace the alert (button gone, who and when) via the click's response_url.
-    Best-effort: a missing or foreign URL or a Slack error never undoes the approval."""
+async def _show_retired(deps: WebDeps, data: dict[str, Any]) -> None:
+    """Replace the old alert with the retired note via the click's response_url.
+    Best-effort: a missing or foreign URL or a Slack error is logged only."""
     url = data.get("response_url")
     if not is_slack_response_url(url):
         if url is not None:
             log.warning("slack_update_skipped", extra={"reason": "foreign_response_url"})
         return
-    message = data.get("message")
-    text = message.get("text") if isinstance(message, dict) else None
-    if not isinstance(text, str) or not text:
-        text = "Approval alert"
     try:  # building the body is part of the best-effort edit too
-        body = {
-            "replace_original": True,
-            "text": text,
-            "blocks": approved_blocks(text, user_id, deps.unix(), approved=approved),
-        }
+        body = {"replace_original": True, "text": RETIRED_NOTE,
+                "blocks": retired_blocks(RETIRED_NOTE)}  # fmt: skip
         await deps.slack_update(str(url), body)
     except Exception as exc:  # best-effort; never the URL, never a traceback
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})

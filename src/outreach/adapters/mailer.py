@@ -40,15 +40,9 @@ class Notifier(Protocol):
     def post(self, text: str) -> None: ...
 
 
-# Slack button on the approval alert; outreach.web sends the `approve` signal on a click.
+# The retired company "Approve sends" button (slice C): old messages in the channel still
+# carry it; outreach.web answers a click with a "retired" note and sends no signal.
 APPROVE_ACTION_ID: Final = "approve_sequence"
-
-
-@runtime_checkable
-class ApprovalNotifier(Notifier, Protocol):
-    """A notifier that can post the approval alert with an Approve button."""
-
-    def post_approval(self, text: str, company_id: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -104,15 +98,24 @@ class DraftReview:
     gate_notes: str | None
     content_hash: str
     banner: str = ""  # e.g. "[SANDBOX] ", set by the sandbox notifier
+    round: int = 0  # change rounds already redrafted (review_round); 0 = first draft
 
 
 # Slack buttons on a per-draft review message; outreach.web handles the clicks.
 APPROVE_DRAFT_ACTION_ID: Final = "approve_draft"
 REJECT_DRAFT_ACTION_ID: Final = "reject_draft"
+REQUEST_CHANGES_ACTION_ID: Final = "request_changes_draft"
+REDRAFT_ACTION_ID: Final = "redraft_draft"  # on a rejected message
+RETRY_REDRAFT_ACTION_ID: Final = "retry_redraft"  # after a redraft that could not run
 
 
 @runtime_checkable
 class DraftReviewNotifier(Notifier, Protocol):
-    """A notifier that can post one message per draft with Approve and Reject buttons."""
+    """A notifier that can post one message per draft (Approve, Request changes, Reject) and
+    the Redraft failed message (with Retry redraft while rounds are left)."""
 
     def post_draft_review(self, review: DraftReview) -> None: ...
+
+    def post_revise_failed(
+        self, company_id: str, draft_id: str, value: str, can_retry: bool, *, banner: str = ""
+    ) -> None: ...

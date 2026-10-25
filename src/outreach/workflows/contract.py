@@ -21,7 +21,9 @@ WORKFLOW_DAILY_BATCH: Final = "daily_batch"
 SCHEDULE_ID: Final = "daily-batch"
 DAILY_BATCH_WORKFLOW_ID: Final = "daily-batch"  # the Schedule appends the fire time
 
-SIGNAL_APPROVE: Final = "approve"
+SIGNAL_APPROVE: Final = "approve"  # wake-up only (no argument); drafts.approved decides
+SIGNAL_REVIEW: Final = "review"  # draft id: a review decision was stored, re-read the store
+SIGNAL_REVISE: Final = "revise"  # draft id: redraft it with the stored change request
 SIGNAL_REPLY: Final = "reply"
 QUERY_STATE: Final = "state"
 
@@ -38,12 +40,16 @@ ACT_GATE: Final = "gate"
 ACT_SEND_EMAIL: Final = "send_email"
 ACT_SOCIAL_STEP: Final = "social_step"
 ACT_ALERT: Final = "alert_operator"
+ACT_REVIEW_STATE: Final = "review_state"
+ACT_REVISE_DRAFT: Final = "revise_draft"
+ACT_REVISE_FAILED: Final = "revise_failed"
 
 PIPELINE_STAGES: Final = (
     ACT_RESEARCH, ACT_EMAIL_FIND, ACT_VERIFY, ACT_BRIEF, ACT_PLAN, ACT_DRAFT, ACT_GATE,
 )  # fmt: skip
 PIPELINE_ACTIVITIES: Final = (
     ACT_LOAD_SETTINGS, ACT_SELECT_BATCH, *PIPELINE_STAGES, ACT_SEND_EMAIL, ACT_ALERT,
+    ACT_REVIEW_STATE, ACT_REVISE_DRAFT, ACT_REVISE_FAILED,
 )  # fmt: skip
 SOCIAL_ACTIVITIES: Final = (ACT_SOCIAL_STEP,)
 
@@ -75,12 +81,20 @@ LOCK_RETRY_MAX: Final = 6
 # select_batch returns at most this many intake candidates (ids only, keeps history small);
 # daily_batch walks them in order until `limit` new sequences started.
 BATCH_CANDIDATE_WINDOW: Final = 1000
+# Per-founder review wait: re-read the store at least this often (an Airtable tick needs no
+# signal), and give up on one founder after REVIEW_WAIT_MAX (it is blocked, the next goes).
+REVIEW_POLL: Final = timedelta(hours=6)
+REVIEW_WAIT_MAX: Final = timedelta(days=14)
+# revise_draft: worst case of one attempt is two LLM calls (redraft + gate rewrite), each a
+# parse retry over the primary and fallback chains (test_revise_timeout_covers_worst_llm_case).
+REVISE_TIMEOUT: Final = timedelta(minutes=40)
 
 # Alert kinds (AlertInput.kind).
 ALERT_APPROVAL_NEEDED: Final = "approval_needed"
 ALERT_REPLY: Final = "reply"
 ALERT_STAGE_FAILED: Final = "stage_failed"
 ALERT_SEND_STOPPED: Final = "send_stopped"
+ALERT_REVIEW_BLOCKED: Final = "review_blocked"
 
 
 def founder_sequence_id(company_id: str) -> str:
@@ -160,10 +174,40 @@ class SocialInput:
 
 @dataclass(frozen=True)
 class AlertInput:
-    kind: str  # approval_needed | reply | stage_failed | send_stopped
+    kind: str  # approval_needed | reply | stage_failed | send_stopped | review_blocked
     company_id: str
     founder_id: str | None = None
     detail: str = ""  # ids, stage names, reason codes or error types only
+
+
+@dataclass(frozen=True)
+class ReviewStateInput:
+    company_id: str
+    founder_id: str
+
+
+@dataclass(frozen=True)
+class ReviewState:
+    """One founder's review readiness: `ready`, `waiting` or `closed`, and the rule code."""
+
+    state: str
+    rule: str
+
+
+@dataclass(frozen=True)
+class ReviseInput:
+    company_id: str
+    draft_id: str
+
+
+@dataclass(frozen=True)
+class ReviseOutcome:
+    """`result`: revised | human_queue | skipped:<code> | failed:<ErrorType>."""
+
+    draft_id: str
+    result: str
+    round: int = 0
+    gate_result: str | None = None
 
 
 @dataclass
@@ -182,3 +226,4 @@ class SequenceState:
     stop_reason: str | None = None
     paused_until: str | None = None  # ISO
     last_reply_class: str | None = None
+    waiting_for: str | None = None  # founder id whose email review the sequence waits for

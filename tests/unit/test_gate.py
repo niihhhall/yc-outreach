@@ -318,3 +318,41 @@ def test_words_inside_a_link_are_not_claims() -> None:
     assert "unsupported_claim" in check(GOOD.replace("Slack.", "Slack. The best way."))
     # and a claim next to a link is still found
     assert "unsupported_claim" in check(body.replace("A short piece", "A free short piece"))
+
+
+# ---------- slice C: pilot and price claims, public Gate.check ----------
+
+
+def test_pilot_and_price_need_a_source() -> None:
+    pilot = GOOD.replace("A short piece", "We can run a short pilot. A short piece")
+    price = GOOD.replace("A short piece", "Our price is fair. A short piece")
+    assert "unsupported_claim" in check(pilot)
+    assert "unsupported_claim" in check(price)
+    with_offer = check_draft(Channel.EMAIL, "Example Co idea", pilot, FACTS,
+                             copy_text="A short pilot for your team").reasons  # fmt: skip
+    assert "unsupported_claim" not in with_offer
+    with_fact = check_draft(Channel.EMAIL, "Example Co idea", price,
+                            [*FACTS, *_fact("Example Co lists the price on its site")],
+                            copy_text="").reasons  # fmt: skip
+    assert "unsupported_claim" not in with_fact
+    seven = GOOD.replace("A short piece", "Try a 7-day pilot. A short piece")
+    reasons = check_draft(Channel.EMAIL, "Example Co idea", seven, FACTS,
+                          copy_text="A pilot for your team").reasons  # fmt: skip
+    assert "invented_number" in reasons
+
+
+def test_gate_check_matches_gate_draft_reasons_without_writes() -> None:
+    llm = FakeLLM({"subject": "Example Co idea", "body": GOOD})
+    bad = GOOD.replace("200+", "500+")
+    g, store, fid, did = _setup(bad, llm)
+    writes: list[Draft] = []
+    real = store.update_draft
+    store.update_draft = lambda d: (writes.append(d), real(d))[1]  # type: ignore[method-assign]
+    d = store.get_draft(did)
+    f = store.get_founder(fid)
+    c = store.get_company(f.company_id)
+    reasons = g.check(d, c, f)
+    assert "invented_number" in reasons
+    assert writes == []
+    assert llm.calls == []
+    assert reasons == g._check(d, c, f)

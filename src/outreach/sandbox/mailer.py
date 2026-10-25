@@ -13,13 +13,13 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from outreach.adapters.mailer import (
-    ApprovalNotifier,
     DraftReview,
     DraftReviewNotifier,
     Mailer,
     Notifier,
     SentMessage,
 )
+from outreach.domain.review import revise_failed_text
 from outreach.domain.sandbox import (
     SANDBOX_PREFIX,
     intent_line,
@@ -98,12 +98,6 @@ class SandboxNotifier:
     def post(self, text: str) -> None:
         self._inner.post(_prefixed(text))
 
-    def post_approval(self, text: str, company_id: str) -> None:
-        if isinstance(self._inner, ApprovalNotifier):
-            self._inner.post_approval(_prefixed(text), company_id)
-        else:
-            self._inner.post(_prefixed(text))
-
     def post_draft_review(self, review: DraftReview) -> None:
         if isinstance(self._inner, DraftReviewNotifier):
             banner = review.banner or SANDBOX_PREFIX
@@ -112,6 +106,14 @@ class SandboxNotifier:
             self._inner.post(
                 _prefixed(f"[review] company {review.company_id} draft {review.draft_id}")
             )
+
+    def post_revise_failed(self, company_id: str, draft_id: str, value: str, can_retry: bool,
+                           *, banner: str = "") -> None:  # fmt: skip
+        if isinstance(self._inner, DraftReviewNotifier):
+            self._inner.post_revise_failed(company_id, draft_id, value, can_retry,
+                                           banner=banner or SANDBOX_PREFIX)  # fmt: skip
+        else:
+            self._inner.post(_prefixed(revise_failed_text(company_id, draft_id)))
 
 
 def _prefixed(text: str) -> str:

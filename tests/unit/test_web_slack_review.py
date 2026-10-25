@@ -115,7 +115,7 @@ def test_approve_happy_path(web: Web) -> None:
     d = seed.draft
     assert (d.approved, d.review_status, d.reviewed_by, d.reviewed_at) == (
         True, ReviewStatus.APPROVED, APPROVER, NOW)  # fmt: skip
-    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "approve", None)]
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     ((url, body),) = web.slack_update.calls
     assert url == RESPONSE_URL
     assert body["replace_original"] is True
@@ -246,6 +246,41 @@ def test_approve_logs_carry_no_draft_text_or_user(
     assert RESPONSE_URL not in caplog.text
 
 
+def _not_edited(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.message == "review_message_not_edited"]
+
+
+def test_skip_log_has_url_true_for_foreign_url(web: Web, caplog: pytest.LogCaptureFixture) -> None:
+    seed = Seed(web)
+    payload = json.loads(urlencode_payload(click_body("approve_draft", seed.value)))
+    payload["response_url"] = "https://evil.example.com/hook"
+    with caplog.at_level(logging.WARNING):
+        assert post(web, form(payload)).status_code == 200
+    assert any(getattr(r, "reason", None) == "foreign_response_url" for r in caplog.records)
+    records = _not_edited(caplog)
+    assert records
+    assert all(getattr(r, "has_url", None) is True for r in records)
+
+
+def test_skip_log_has_url_false_when_missing(web: Web, caplog: pytest.LogCaptureFixture) -> None:
+    seed = Seed(web)
+    payload = json.loads(urlencode_payload(click_body("approve_draft", seed.value)))
+    del payload["response_url"]
+    with caplog.at_level(logging.WARNING):
+        assert post(web, form(payload)).status_code == 200
+    records = _not_edited(caplog)
+    assert records
+    assert all(getattr(r, "has_url", None) is False for r in records)
+
+
+def urlencode_payload(body: bytes) -> str:
+    """The JSON payload inside a form body built by `form`."""
+    from urllib.parse import parse_qs
+
+    (raw,) = parse_qs(body.decode())["payload"]
+    return raw
+
+
 # ---------- Reject click ----------
 
 
@@ -281,6 +316,21 @@ def test_reject_missing_bot_token_says_so(web: Web, caplog: pytest.LogCaptureFix
     assert "SLACK_BOT_TOKEN is not set on the web service" in body["text"]
     assert "slack_bot_token_missing" in caplog.text
     assert_untouched(seed, web)
+
+
+def _click_outcomes(caplog: pytest.LogCaptureFixture, action: str) -> list[str]:
+    return [str(getattr(r, "outcome", "")) for r in caplog.records
+            if r.message == "review_click" and getattr(r, "action", None) == action]  # fmt: skip
+
+
+def test_reject_click_without_bot_token_logs_no_bot_token(
+    web: Web, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed = Seed(web)
+    web.app.state.deps.slack_views = None
+    with caplog.at_level(logging.INFO):
+        assert post(web, click_body("reject_draft", seed.value)).status_code == 200
+    assert _click_outcomes(caplog, "reject_open") == ["no_bot_token"]
 
 
 def test_reject_views_open_failure_answers_200(web: Web) -> None:
@@ -342,7 +392,8 @@ def test_valid_reason_stores_the_rejection(web: Web, caplog: pytest.LogCaptureFi
     assert (d.review_status, d.review_note, d.approved) == (
         ReviewStatus.REJECTED, REASON, False)  # fmt: skip
     assert (d.reviewed_by, d.reviewed_at) == (APPROVER, NOW)
-    assert web.signaler.calls == []  # never wakes the workflow
+    # wakes the sequence with the draft id (it re-reads the store); never approves anything
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     assert other.id is not None
     assert web.store.get_draft(other.id).review_status is None  # other drafts untouched
     suppressed = web.store.is_suppressed(email="ada@example.com", founder_id=seed.founder_id)
@@ -350,7 +401,9 @@ def test_valid_reason_stores_the_rejection(web: Web, caplog: pytest.LogCaptureFi
     ((channel, ts, text, blocks),) = web.slack_views.updates
     assert (channel, ts) == ("C0ALERT01", "1700000000.000100")
     assert f"Rejected by <@{APPROVER}>: {REASON}" in json.dumps(blocks)
-    assert all(b["type"] != "actions" for b in blocks)
+    # the only button left on a rejected message is Redraft with a note (slice C)
+    buttons = [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
+    assert buttons == ["redraft_draft"]
     assert text
     assert REASON not in caplog.text
     assert APPROVER not in caplog.text
@@ -447,6 +500,46 @@ def test_submission_store_failure_is_reported_privately(web: Web) -> None:
     assert "open the form again" in web.slack_views.ephemerals[-1][2]
 
 
+def _task_failed_phases(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [str(getattr(r, "phase", "")) for r in caplog.records
+            if r.message == "review_task_failed"]  # fmt: skip
+
+
+def test_reject_lock_failure_logs_lock_failed(
+    web: Web, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed = Seed(web)
+
+    def broken_hold(_draft_id: str) -> Any:
+        raise RuntimeError("lock broke")
+
+    monkeypatch.setattr(web.app.state.deps.review_locks, "hold", broken_hold)
+    with caplog.at_level(logging.INFO):
+        resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert _click_outcomes(caplog, "reject_submit") == ["lock_failed"]
+    assert _task_failed_phases(caplog) == ["lock"]
+    assert seed.draft.review_status is None
+
+
+def test_reject_work_failure_inside_the_lock_logs_save_failed(
+    web: Web, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outreach.web import slack_review
+
+    seed = Seed(web)
+
+    async def boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("bug inside the lock")
+
+    monkeypatch.setattr(slack_review, "_reject_locked", boom)
+    with caplog.at_level(logging.INFO):
+        resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert _click_outcomes(caplog, "reject_submit") == ["save_failed"]
+    assert _task_failed_phases(caplog) == ["work"]
+
+
 def test_message_edit_failure_does_not_undo_the_rejection(web: Web) -> None:
     seed = Seed(web)
     web.slack_views.update_ok = False
@@ -469,7 +562,8 @@ def test_rejected_draft_cannot_be_approved_afterwards(web: Web) -> None:
     assert post(web, click_body("approve_draft", value)).status_code == 200
     assert seed.draft.review_status is ReviewStatus.REJECTED
     assert seed.draft.approved is False
-    assert web.signaler.calls == []
+    # only the rejection woke the sequence; the refused Approve sent nothing
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
 
 
 # ---------- concurrent review clicks (one final state) ----------
@@ -516,7 +610,7 @@ def test_concurrent_approve_and_reject_end_in_one_consistent_state(
     d = seed.draft
     if d.review_status is ReviewStatus.REJECTED:
         assert d.approved is False
-        assert web.signaler.calls == []  # the refused Approve never wakes the workflow
+        assert len(web.signaler.calls) == 1  # the rejection's wake-up; the refused Approve none
     else:
         assert d.review_status is ReviewStatus.APPROVED
         assert d.approved is True
@@ -546,7 +640,7 @@ def test_approve_queued_behind_a_reject_does_not_overwrite_the_rejection(web: We
     ((_, note),) = web.slack_update.calls
     assert note["response_type"] == "ephemeral"
     assert "rejected" in note["text"]
-    assert web.signaler.calls == []
+    assert len(web.signaler.calls) == 1  # the rejection's wake-up; the queued Approve none
 
 
 def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
@@ -577,6 +671,21 @@ def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
     assert web.signaler.calls == []
 
 
+def test_approve_on_original_message_after_recheck_void_is_stale(web: Web) -> None:
+    """The gate line is part of what the operator approves: an approval voided by the re-check
+    (same text, new gate codes) cannot be re-approved from the message that showed the old line."""
+    from outreach.domain.review import recheck_update
+
+    seed = Seed(web, approved=True)  # ticked in Airtable
+    original = seed.value
+    web.store.update_draft(recheck_update(seed.draft, ("invented_number",)))
+    assert post(web, click_body("approve_draft", original)).status_code == 200
+    d = seed.draft
+    assert (d.approved, d.review_status) == (False, None)
+    assert web.signaler.calls == []
+    assert "changed after" in web.slack_update.calls[-1][1]["text"]
+
+
 def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -> None:
     """Contract: Approve ticks only its own draft; a repeat click does not signal again."""
     seed = Seed(web)
@@ -584,9 +693,53 @@ def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -
         id=None, founder_id=seed.founder_id, channel=Channel.LI_NOTE,
         subject=None, approved=False))  # fmt: skip
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
-    assert len(web.signaler.calls) == 1
+    assert web.signaler.calls == [(f"founder-sequence-{seed.company_id}", "review", seed.draft_id)]
     assert other.id is not None
     untouched = web.store.get_draft(other.id)
     assert (untouched.approved, untouched.review_status) == (False, None)
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
     assert len(web.signaler.calls) == 1  # was 2: a repeat click on a signalled draft is a no-op
+
+
+def test_reject_sends_review_signal_and_a_signal_failure_keeps_the_rejection(web: Web) -> None:
+    seed = Seed(web)
+    web.signaler.error = SignalError("temporal down")
+    resp = post(web, submission_body(metadata(seed), REASON))
+    assert resp.json() == {"response_action": "clear"}
+    assert seed.draft.review_status is ReviewStatus.REJECTED  # stored; the poll is the fallback
+    assert len(web.slack_views.updates) == 1  # and the message still shows it
+
+
+def test_fresh_refuses_when_round_changed(web: Web) -> None:
+    """A redraft round written by the worker between the read and the write is refused."""
+    seed = Seed(web)
+    deps = web.app.state.deps
+    value = seed.value
+    real = web.store.get_draft
+    reads: list[int] = []
+
+    def round_bumped_after_first_read(draft_id: str) -> Draft:
+        draft = real(draft_id)
+        reads.append(1)
+        if len(reads) == 2:
+            web.store.update_draft(draft.model_copy(update={"review_round": 1}))
+            return real(draft_id)
+        return draft
+
+    web.store.get_draft = round_bumped_after_first_read  # type: ignore[method-assign]
+
+    async def click() -> None:
+        await approve_draft(deps, _approve_data(), value)
+        await deps.tasks.drain()
+
+    asyncio.run(click())
+    assert seed.draft.approved is False
+    assert web.signaler.calls == []
+
+
+def test_round_limit_note_names_the_domain_limit() -> None:
+    """Review (Alex P2): the round-limit note is built from MAX_CHANGE_ROUNDS, not a literal."""
+    from outreach.domain.review import MAX_CHANGE_ROUNDS
+    from outreach.web.slack_review import NOTES
+
+    assert NOTES["round_limit"].startswith(f"This draft reached {MAX_CHANGE_ROUNDS} change rounds.")

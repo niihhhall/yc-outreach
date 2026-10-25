@@ -683,26 +683,20 @@ def test_google_doh_txt() -> None:
     assert rec.requests[0].url.params["type"] == "TXT"
 
 
-def test_slack_post_approval_has_button() -> None:
+def test_slack_notifier_has_no_company_approval_button() -> None:
+    """Slice C: the company "Approve sends" button is gone; the alert is a plain post."""
     rec = Recorder(httpx.Response(200, json={"ok": True}))
-    client = httpx.Client(transport=httpx.MockTransport(rec))
-    SlackNotifier("xoxb-test", "C123", client=client).post_approval("[approval_needed] x", "recC1")
-    body = rec.body()
-    assert body["channel"] == "C123"
-    assert body["text"] == "[approval_needed] x"
-    section, actions = body["blocks"]
-    assert section["type"] == "section"
-    (button,) = actions["elements"]
-    assert (button["action_id"], button["value"], button["style"]) == (
-        "approve_sequence", "recC1", "primary")  # fmt: skip
-    assert {"title", "text", "confirm", "deny"} <= button["confirm"].keys()
+    n = SlackNotifier("xoxb-test", "C123", client=httpx.Client(transport=httpx.MockTransport(rec)))
+    assert not hasattr(n, "post_approval")
+    n.post("[approval_needed] x")
+    assert rec.body() == {"channel": "C123", "text": "[approval_needed] x"}
 
 
-def test_slack_post_approval_maps_errors() -> None:
+def test_slack_post_maps_auth_errors() -> None:
     rec = Recorder(httpx.Response(200, json={"ok": False, "error": "invalid_auth"}))
     client = httpx.Client(transport=httpx.MockTransport(rec))
     with pytest.raises(AuthError):
-        SlackNotifier("xoxb-test", "C123", client=client).post_approval("t", "recC1")
+        SlackNotifier("xoxb-test", "C123", client=client).post("t")
 
 
 @pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.CHANGES_REQUESTED])
