@@ -1,0 +1,24 @@
+{
+  "action": "completed",
+  "check_run": {
+    "id": 121137851314,
+    "name": "Macroscope - Approvability Check",
+    "status": "completed",
+    "conclusion": "neutral",
+    "head_sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+    "app": {
+      "slug": "macroscopeapp"
+    },
+    "pull_requests": [
+      {
+        "number": 24,
+        "head": {
+          "sha": "98bbab7b03d90cd8dfe669915eda6771e7836162"
+        }
+      }
+    ]
+  },
+  "repository": {
+    "full_name": "niihhhall/yc-outreach"
+  }
+}

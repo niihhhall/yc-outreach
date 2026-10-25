@@ -1,0 +1,20 @@
+{
+  "action": "closed",
+  "number": 23,
+  "pull_request": {
+    "number": 23,
+    "state": "closed",
+    "title": "MARKEYE-92 B: Slack Approve and Reject buttons",
+    "html_url": "https://github.com/niihhhall/yc-outreach/pull/23",
+    "draft": false,
+    "merged": false,
+    "merge_commit_sha": "834ba0822e9bd8d0b91a2480e6ad612296044382",
+    "body": "Fixes MARKEYE-92",
+    "head": {
+      "ref": "markeye-92-b-slack-review",
+      "sha": "5a1c3e7f9b2d4e6a8c0b1d3f5e7a9c2b4d6f8e0a",
+      "repo": {"full_name": "niihhhall/yc-outreach"}
+    }
+  },
+  "repository": {"full_name": "niihhhall/yc-outreach", "default_branch": "main"}
+}

@@ -1,0 +1,20 @@
+{
+  "action": "opened",
+  "number": 24,
+  "pull_request": {
+    "number": 24,
+    "state": "open",
+    "title": "MARKEYE-92 B2: fast, reliable Slack Approve and Reject",
+    "html_url": "https://github.com/niihhhall/yc-outreach/pull/24",
+    "draft": false,
+    "merged": false,
+    "merge_commit_sha": null,
+    "body": "Refs MARKEYE-92",
+    "head": {
+      "ref": "markeye-92-b2-fast-clicks",
+      "sha": "98bbab7b03d90cd8dfe669915eda6771e7836162",
+      "repo": {"full_name": "niihhhall/yc-outreach"}
+    }
+  },
+  "repository": {"full_name": "niihhhall/yc-outreach", "default_branch": "main"}
+}

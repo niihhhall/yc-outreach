@@ -1,0 +1,33 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "id": 121088332240,
+      "name": "Macroscope - Approvability Check",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "ca12aa770971862162a68f447747b6ae37ad47cb",
+      "app": {
+        "slug": "macroscopeapp"
+      },
+      "output": {
+        "title": "Approved"
+      },
+      "pull_requests": []
+    },
+    {
+      "id": 121088334073,
+      "name": "Macroscope - Correctness Check",
+      "status": "completed",
+      "conclusion": "skipped",
+      "head_sha": "ca12aa770971862162a68f447747b6ae37ad47cb",
+      "app": {
+        "slug": "macroscopeapp"
+      },
+      "output": {
+        "title": "All code in this push has already been reviewed."
+      },
+      "pull_requests": []
+    }
+  ]
+}

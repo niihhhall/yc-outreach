@@ -1,18 +1,34 @@
-# Posts Greptile and Alex review results onto the Linear issues a PR names
-# (branch, title, and Fixes/Refs/Closes/Part of lines), and keeps the review-low label in sync.
-# issue_comment and workflow_dispatch run the copy of this file on the default branch,
-# so those triggers go live after merge. Manual re-sync:
+# Posts PR lifecycle alerts to the Linear issues a PR names (branch, title, and
+# Fixes/Refs/Closes/Part of lines): PR opened / reopened / ready for review, each Alex or
+# Greptile review, each Macroscope verdict, each review-loop round, and PR merged. Keeps
+# the review-low label in sync. Alerts are written by the Markeye Bot (LINEAR_BOT_TOKEN,
+# or LINEAR_BOT_CLIENT_ID/SECRET) and mention LINEAR_ALERT_USER_ID, so they reach the
+# operator's Linear inbox; without a bot secret they fall back to LINEAR_API_KEY.
+# Every trigger checks out and runs the script from the default branch (never PR code).
+# For pull_request and pull_request_review, GitHub reads THIS workflow file from the PR
+# merge commit, so a same-repo PR could edit it; that needs write access, which can
+# already reach these secrets through any push-triggered workflow, and fork PRs get no
+# secrets on these events. Manual re-sync:
 #   gh workflow run review-to-linear.yml -f pr_number=<n>
-# No check_run trigger: Alex reports through the commit status API ("Alex review" status by
-# alexreview-ai[bot]) and never creates a check run, so a check_run named "Alex review" could
-# only be a spoof. Alex's score arrives in its <!-- alex-summary --> comment, which the
-# issue_comment trigger already handles (gated on the bot login).
+# pull_request, not pull_request_target: GitHub never gives secrets to fork PR runs, and
+# the job also requires the PR head to be this repo.
+# check_run only for the macroscopeapp app slug (Macroscope's Approvability and
+# Correctness checks). An app slug cannot be spoofed; a check-run name can, which is why
+# there is still no "Alex review" check_run trigger (Alex reports through the commit
+# status API and its <!-- alex-summary --> comment). When check_run.pull_requests names a
+# PR, its head repo must be this repo (by id). When GitHub leaves the list empty, the job
+# still runs and the script finds the PR by the check run's head_sha, skipping fork PRs, so
+# a Macroscope verdict is never dropped silently.
 name: review-to-linear
 on:
   issue_comment:
     types: [created, edited]
   pull_request_review:
     types: [submitted]
+  pull_request:
+    types: [opened, reopened, ready_for_review, closed]
+  check_run:
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -23,8 +39,9 @@ permissions:
   contents: read
   pull-requests: read
   issues: read
+  checks: read
 concurrency:
-  group: review-to-linear-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  group: review-to-linear-${{ github.event.issue.number || github.event.pull_request.number || github.event.check_run.pull_requests[0].number || github.event.check_run.head_sha || inputs.pr_number || github.run_id }}
   cancel-in-progress: false
 jobs:
   sync:
@@ -33,14 +50,23 @@ jobs:
     if: >-
       (github.event_name == 'issue_comment'
         && github.event.issue.pull_request
-        && contains(fromJSON('["greptile-apps[bot]","alexreview-ai[bot]"]'), github.event.comment.user.login))
+        && (contains(fromJSON('["greptile-apps[bot]","alexreview-ai[bot]","macroscopeapp[bot]"]'), github.event.comment.user.login)
+          || (contains(github.event.comment.body, '<!-- review-loop:')
+            && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
       || (github.event_name == 'pull_request_review'
         && contains(fromJSON('["greptile-apps[bot]","alexreview-ai[bot]"]'), github.event.review.user.login)
         && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && (github.event.action != 'closed' || github.event.pull_request.merged))
+      || (github.event_name == 'check_run'
+        && github.event.check_run.app.slug == 'macroscopeapp'
+        && (!github.event.check_run.pull_requests[0]
+          || github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id))
       || github.event_name == 'workflow_dispatch'
     steps:
       # Every trigger checks out the default branch, never PR code, because this job
-      # holds LINEAR_API_KEY. The script reads the PR only through the REST API.
+      # holds the Linear secrets. The script reads the PR only through the REST API.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -50,11 +76,16 @@ jobs:
           python-version: "3.12"
       # No-op until the script exists on the default branch. --no-project and --no-config
       # skip pyproject and uv config; python -I ignores PYTHON* env vars, user site and the
-      # script dir on sys.path.
-      - name: Sync reviews to Linear
+      # script dir on sys.path (the script loads linear_graphql.py by path).
+      - name: Sync PR alerts to Linear
         if: hashFiles('scripts/review_to_linear.py') != ''
         run: uv run --no-project --no-config python -I scripts/review_to_linear.py
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_BOT_TOKEN: ${{ secrets.LINEAR_BOT_TOKEN }}
+          LINEAR_BOT_CLIENT_ID: ${{ secrets.LINEAR_BOT_CLIENT_ID }}
+          LINEAR_BOT_CLIENT_SECRET: ${{ secrets.LINEAR_BOT_CLIENT_SECRET }}
+          LINEAR_ALERT_USER_ID: ${{ secrets.LINEAR_ALERT_USER_ID }}
+          LINEAR_ALERT_USER_EMAIL: ${{ secrets.LINEAR_ALERT_USER_EMAIL }}
           PR_NUMBER: ${{ inputs.pr_number }}

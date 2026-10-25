@@ -208,7 +208,7 @@ def test_resolve_pr_number(
 
 # Posted text
 
-EXPECTED_PR4 = """Greptile review on PR #4: 2/5, 3 P1, 3 P2
+EXPECTED_PR4 = """Greptile on PR #4 (6326e86): 2/5, P1 3, P2 3
 
 P1 findings:
 - Failed runs can resend emails
@@ -236,6 +236,7 @@ def test_key_without_commit_uses_comment_id() -> None:
     assert rtl.sync_key(r, 9) == "review-to-linear: greptile pr-9 c42 r0"
     body = rtl.build_body(r, 9, "t", "https://github.com/x/y/pull/9", REPO)
     assert "Reviewed commit" not in body
+    assert body.startswith("Greptile on PR #9: 4/5, P1 0, P2 0\n")
     assert "No P1 findings." in body
 
 
@@ -304,6 +305,11 @@ class FakeGitHub:
         self.open_pulls_calls += 1
         return self.open_pulls
 
+    check_runs: list[dict[str, Any]] = []  # noqa: RUF012 (tests replace it per instance)
+
+    def list_check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return self.check_runs
+
 
 @dataclass
 class FakeLinear:
@@ -334,6 +340,10 @@ class FakeLinear:
         k = self._by_id(issue_id)
         i = self.issues[k]
         self.issues[k] = replace(i, labels={**i.labels, rtl.LABEL_NAME: label_id})
+
+    def find_user_url(self, user_id: str | None = None, email: str | None = None) -> str | None:
+        self.calls.append(("find_user_url",))
+        return None
 
     def remove_label(self, issue_id: str, label_id: str) -> None:
         self.calls.append(("remove_label", issue_id, label_id))
@@ -368,8 +378,8 @@ def test_sync_posts_once_per_bot_and_is_idempotent() -> None:
     assert ("add_label", "uuid-MARKEYE-34", "lbl-1") in lin.calls
     assert ("add_label", "uuid-MARKEYE-21", "lbl-1") in lin.calls
     bodies = lin.issues["MARKEYE-34"].comment_bodies
-    assert any(b.startswith("Greptile review on PR #6: 0/5, 8 P1, 1 P2") for b in bodies)
-    assert any(b.startswith("Alex review on PR #6: 3/5, 1 P1, 2 P2") for b in bodies)
+    assert any(b.startswith("Greptile on PR #6 (fe15a9f): 0/5, P1 8, P2 1") for b in bodies)
+    assert any(b.startswith("Alex on PR #6 (fe15a9f): 3/5, P1 1, P2 2") for b in bodies)
 
     lin.calls.clear()
     assert rtl.sync(6, gh, lin, REPO) == 0
@@ -513,7 +523,7 @@ def test_dry_run_makes_no_linear_calls(capsys: pytest.CaptureFixture[str]) -> No
     assert rtl.sync(6, FakeGitHub(pr6(), pr6_comments()), lin, REPO, dry_run=True) == 0
     assert lin.calls == []
     out = capsys.readouterr().out
-    assert "Alex review on PR #6: 3/5, 1 P1, 2 P2" in out
+    assert "Alex on PR #6 (fe15a9f): 3/5, P1 1, P2 2" in out
     assert "label: add" in out
 
 
@@ -543,6 +553,8 @@ class Opener:
             return io.BytesIO(json.dumps(batch).encode())
         if url.endswith("/pulls/6"):
             return io.BytesIO(json.dumps(pr6()).encode())
+        if "/check-runs" in url:
+            return io.BytesIO(json.dumps({"total_count": 0, "check_runs": []}).encode())
         if "/issues/6/comments" in url:
             return io.BytesIO(json.dumps(pr6_comments()).encode())
         raise AssertionError(url)
@@ -588,7 +600,10 @@ def test_linear_sends_raw_authorization_header() -> None:
     assert client.get_issue("MARKEYE-1") is None
     req = opener.requests[0]
     assert req.get_header("Authorization") == KEY
-    assert json.loads(req.data or b"{}")["variables"] == {"id": "MARKEYE-1"}  # type: ignore[arg-type]
+    assert json.loads(req.data or b"{}")["variables"] == {  # type: ignore[arg-type]
+        "id": "MARKEYE-1",
+        "label": rtl.LABEL_NAME,  # the issue query asks for the review-low label by name
+    }
 
 
 def test_linear_get_issue_parses_nodes() -> None:
