@@ -17,7 +17,7 @@ from outreach.domain import Channel, Draft, GateResult, ReviewStatus, Suppressio
 from outreach.domain.models import suppression_for
 from outreach.domain.review import content_hash, draft_value
 from outreach.errors import VendorError
-from outreach.web.signals import SignalError
+from outreach.web.signals import SignalError, SignalResult
 from outreach.web.slack_review import approve_draft, reject_submission
 from tests.conftest import REPO_CONFIG, make_company, make_draft, make_founder
 from tests.unit.web_helpers import APPROVER, NOW, UNIX, Web, sign_slack, web_env
@@ -221,6 +221,18 @@ def test_signal_failure_is_reported_and_second_press_finishes(web: Web) -> None:
     web.signaler.error = None
     assert post(web, click_body("approve_draft", seed.value)).status_code == 200
     assert len(web.signaler.calls) == 1
+
+
+def test_no_workflow_is_not_cached_so_a_later_click_signals(web: Web) -> None:
+    seed = Seed(web)
+    web.signaler.result = SignalResult.NO_WORKFLOW
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 1  # tried, nobody was waiting
+    web.signaler.result = SignalResult.SENT  # the workflow exists now
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 2
+    assert post(web, click_body("approve_draft", seed.value)).status_code == 200
+    assert len(web.signaler.calls) == 2  # delivered once: now cached
 
 
 def test_approve_logs_carry_no_draft_text_or_user(

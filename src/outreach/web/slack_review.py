@@ -285,7 +285,8 @@ async def _approve_locked(
             return "signal_failed", SAVE_APPROVE_NOTE, None
         if result is SignalResult.NO_WORKFLOW:
             log.warning("sequence_not_found", extra={"signal": SIGNAL_APPROVE})
-        _mark_signalled(deps, ref.draft_id)
+        else:  # only a delivered signal is cached; a later click retries otherwise
+            _mark_signalled(deps, ref.draft_id)
     return ("already_approved" if already else "approved"), None, (by, at)
 
 
