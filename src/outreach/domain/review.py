@@ -1,7 +1,8 @@
 """Operator review of one draft (Slack Approve / Reject): pure rules, no I/O.
 
 The Slack button value is `<company_id>|<draft_id>|<content_hash>`. The hash covers channel,
-subject and body, so a button for text that changed afterwards is refused (stale).
+subject, body and the gate line, so a button for text or gate codes that changed afterwards is
+refused (stale).
 """
 
 from __future__ import annotations
@@ -42,8 +43,11 @@ class DraftRef:
 
 
 def content_hash(draft: Draft) -> str:
-    """First 12 hex chars of sha256 over channel, subject and body."""
-    raw = json.dumps([draft.channel.value, draft.subject, draft.body], ensure_ascii=True)
+    """First 12 hex chars of sha256 over channel, subject, body and the gate line (result and
+    notes): the gate line is part of what the operator approves in Slack."""
+    gate = draft.gate_result.value if draft.gate_result is not None else None
+    raw = json.dumps([draft.channel.value, draft.subject, draft.body, gate, draft.gate_notes],
+                     ensure_ascii=True)  # fmt: skip
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:HASH_LENGTH]
 
 

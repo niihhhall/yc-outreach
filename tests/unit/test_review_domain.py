@@ -53,6 +53,14 @@ def test_content_hash_is_stable_short_hex_and_tracks_content() -> None:
     assert content_hash(draft(channel=Channel.LI_DM, subject=None)) != h
 
 
+def test_content_hash_changes_with_gate_line() -> None:
+    human = GateResult.HUMAN
+    d = draft(gate_result=human, gate_notes="no_fact")
+    assert content_hash(d) != content_hash(draft(gate_result=human, gate_notes="no_fact, dash"))
+    assert content_hash(d) != content_hash(draft(gate_result=GateResult.PASS, gate_notes="no_fact"))
+    assert content_hash(d) == content_hash(draft(gate_result=human, gate_notes="no_fact"))
+
+
 def test_parse_draft_value_roundtrip_and_rejections() -> None:
     ref = parse_draft_value(f"{CO}|recDRAFT000000001|abcdef012345")
     assert ref is not None

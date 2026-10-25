@@ -667,6 +667,21 @@ def test_a_change_between_the_read_and_the_write_is_refused(web: Web) -> None:
     assert web.signaler.calls == []
 
 
+def test_approve_on_original_message_after_recheck_void_is_stale(web: Web) -> None:
+    """The gate line is part of what the operator approves: an approval voided by the re-check
+    (same text, new gate codes) cannot be re-approved from the message that showed the old line."""
+    from outreach.domain.review import recheck_update
+
+    seed = Seed(web, approved=True)  # ticked in Airtable
+    original = seed.value
+    web.store.update_draft(recheck_update(seed.draft, ("invented_number",)))
+    assert post(web, click_body("approve_draft", original)).status_code == 200
+    d = seed.draft
+    assert (d.approved, d.review_status) == (False, None)
+    assert web.signaler.calls == []
+    assert "changed after" in web.slack_update.calls[-1][1]["text"]
+
+
 def test_each_approve_click_signals_once_and_approves_no_other_draft(web: Web) -> None:
     """Contract: Approve ticks only its own draft; a repeat click does not signal again."""
     seed = Seed(web)
