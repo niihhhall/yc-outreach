@@ -12,7 +12,8 @@ Run by the `revise_draft` activity after a `revise` signal. Steps:
   5. sanitize dashes;
   6. re-read the draft and skip when it changed meanwhile (Airtable has no conditional
      update and the web lock is in another process, so this read is the guard);
-  7. apply the revision and gate it: `Gate.gate_draft` is the only store write.
+  7. apply the revision and gate it (`Gate.evaluate`, no write), read the draft once more
+     (the gate may call the LLM) and skip when it changed; then the one store write.
 The gate checks facts and the offer/proof only; it never sees the note, so the note cannot
 add a claim, a number or an offer term. Logs carry ids, codes and token counts only.
 """
@@ -119,7 +120,11 @@ class Reviser:
         if _seen(again) != _seen(d) or is_sent(again):
             return self._skip(again, "stale", draft_id)
         revised = revised_update(again, subject, body)
-        result, _reasons, _rewritten = self._gate.gate_draft(revised, company, founder)
+        result, _reasons, _rewritten = self._gate.evaluate(revised, company, founder)
+        latest = self._store.get_draft(draft_id)  # the gate may call the LLM: read again
+        if _seen(latest) != _seen(d) or is_sent(latest):
+            return self._skip(latest, "stale", draft_id)
+        self._store.update_draft(revised)
         outcome = "human_queue" if result is GateResult.HUMAN else "revised"
         log.info("revise_done", extra={
             "company_id": company_id, "founder_id": founder.id, "draft_id": draft_id,

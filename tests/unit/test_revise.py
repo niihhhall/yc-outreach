@@ -137,8 +137,8 @@ def test_happy_path_changes_only_the_target_draft() -> None:
     w = World()
     before = w.store.get_draft(w.other_id)
     gates: list[str] = []
-    real = w.gate.gate_draft
-    w.gate.gate_draft = lambda d, c, f: (gates.append(d.id or ""), real(d, c, f))[1]  # type: ignore[method-assign]
+    real = w.gate.evaluate
+    w.gate.evaluate = lambda d, c, f: (gates.append(d.id or ""), real(d, c, f))[1]  # type: ignore[method-assign]
     result = w.revise()
     assert result.outcome == "revised"
     d = w.draft
@@ -213,6 +213,27 @@ def test_stale_between_reads_is_skipped() -> None:
     w.store.get_draft = edited_on_second_read  # type: ignore[method-assign]
     assert w.revise().outcome == "skipped:stale"
     assert w.store.writes == []
+
+
+def test_edit_during_the_gate_is_kept_and_the_redraft_is_stale() -> None:
+    """Review (Macroscope): the gate can call the LLM again before it writes; an Airtable edit
+    made meanwhile must survive (the stale check guards the write itself)."""
+    w = World()
+    real_check = w.gate._check
+    edited: list[int] = []
+
+    def check_with_operator_edit(d: Draft, company: Company, founder: Any) -> tuple[str, ...]:
+        if not edited:
+            edited.append(1)
+            now = w.store.get_draft(w.draft_id)
+            InMemoryStore.update_draft(w.store, now.model_copy(
+                update={"body": "Edited in Airtable meanwhile."}))  # fmt: skip
+        return real_check(d, company, founder)
+
+    w.gate._check = check_with_operator_edit  # type: ignore[method-assign]
+    assert w.revise().outcome == "skipped:stale"
+    assert w.store.writes == []
+    assert w.draft.body == "Edited in Airtable meanwhile."
 
 
 def test_note_edited_during_the_llm_call_is_stale() -> None:

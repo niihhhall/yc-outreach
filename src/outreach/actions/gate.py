@@ -152,6 +152,15 @@ class Gate:
     def gate_draft(
         self, d: Draft, company: Company, founder: Founder
     ) -> tuple[GateResult, tuple[str, ...], bool]:
+        out = self.evaluate(d, company, founder)
+        self._store.update_draft(d)
+        return out
+
+    def evaluate(
+        self, d: Draft, company: Company, founder: Founder
+    ) -> tuple[GateResult, tuple[str, ...], bool]:
+        """`gate_draft` without the store write: `d` gets the gate result (and a rewrite).
+        The caller persists it (the Reviser checks for an edit made meanwhile first)."""
         reasons = self._check(d, company, founder)
         rewritten = False
         if reasons and not set(reasons) <= NOT_REWRITABLE:
@@ -175,7 +184,6 @@ class Gate:
             # review rules never see approved=False with an approved status.
             d.review_status, d.reviewed_by, d.reviewed_at = None, None, None
         d.approved = False  # the gate never approves
-        self._store.update_draft(d)
         return d.gate_result, reasons, rewritten
 
     def gate_founder(self, founder_id: str) -> StageResult:
