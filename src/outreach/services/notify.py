@@ -156,12 +156,17 @@ def approval_blocks(text: str, company_id: str) -> list[dict[str, Any]]:
     ]  # fmt: skip
 
 
+def slack_when(unix: float) -> str:
+    """Slack mrkdwn date: Slack shows the local time, with a UTC fallback."""
+    return f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
+
+
 def approved_blocks(
     text: str, user_id: str, unix: float, *, approved: bool
 ) -> list[dict[str, Any]]:
     """The alert after a click: same text, no button, one line saying what happened.
     `<@id>` and `<!date^...>` are Slack mrkdwn: Slack renders the name and the local time."""
-    when = f"<!date^{int(unix)}^{{time}}|{datetime.fromtimestamp(unix, UTC):%H:%M} UTC>"
+    when = slack_when(unix)
     note = (
         f"Approved by <@{user_id}> at {when}. Only drafts approved in Airtable are sent."
         if approved
