@@ -173,7 +173,7 @@ def _header(data: dict[str, Any]) -> str:
     return text if isinstance(text, str) and text else "Draft review"
 
 
-async def _note_only(deps: WebDeps, data: dict[str, Any], note: str) -> None:
+async def note_only(deps: WebDeps, data: dict[str, Any], note: str) -> None:
     """A private note to the clicker; the review message keeps its buttons."""
     await post_to_response_url(deps, data, {"response_type": "ephemeral",
                                              "replace_original": False, "text": note},
@@ -207,7 +207,7 @@ async def _restore(deps: WebDeps, data: dict[str, Any], note: str) -> None:
     """Put the original message back with `note` on top; without its blocks, a private note."""
     blocks = _original_blocks(data)
     if blocks is None:
-        await _note_only(deps, data, note)
+        await note_only(deps, data, note)
         return
     top = {"type": "context", "block_id": NOTE_BLOCK_ID,
            "elements": [{"type": "mrkdwn", "text": note}]}  # fmt: skip
@@ -271,7 +271,7 @@ async def _approve_flow(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
     elif outcome in TERMINAL_REFUSALS and progress.working:
         await _show_terminal(deps, data, ref, outcome, note or SAVE_APPROVE_NOTE)
     elif outcome in TERMINAL_REFUSALS:  # the message already shows the final state
-        await _note_only(deps, data, note or SAVE_APPROVE_NOTE)
+        await note_only(deps, data, note or SAVE_APPROVE_NOTE)
     else:
         await _restore(deps, data, note or SAVE_APPROVE_NOTE)
     return outcome
@@ -457,7 +457,7 @@ async def _show_approved(deps: WebDeps, data: dict[str, Any], by: str, at: datet
     await post_to_response_url(deps, data, body, "approve_final")
 
 
-def _slack_id(value: object) -> str:
+def slack_id(value: object) -> str:
     return value if isinstance(value, str) and SLACK_ID.match(value) else ""
 
 
@@ -466,12 +466,12 @@ def where(data: dict[str, Any]) -> tuple[str, str]:
     container = data.get("container")
     channel_obj = data.get("channel")
     message = data.get("message")
-    channel = _slack_id(container.get("channel_id")) if isinstance(container, dict) else ""
+    channel = slack_id(container.get("channel_id")) if isinstance(container, dict) else ""
     if not channel and isinstance(channel_obj, dict):
-        channel = _slack_id(channel_obj.get("id"))
-    ts = _slack_id(container.get("message_ts")) if isinstance(container, dict) else ""
+        channel = slack_id(channel_obj.get("id"))
+    ts = slack_id(container.get("message_ts")) if isinstance(container, dict) else ""
     if not ts and isinstance(message, dict):
-        ts = _slack_id(message.get("ts"))
+        ts = slack_id(message.get("ts"))
     return channel, ts
 
 
@@ -527,30 +527,30 @@ async def _reject_open_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef,
     """After views.open: report a failed open, or run the checks (the submit re-checks)."""
     with log_context(company_id=ref.company_id, stage="review"):
         if opened is None:
-            await _note_only(deps, data, NO_BOT_NOTE)
+            await note_only(deps, data, NO_BOT_NOTE)
             outcome = "no_bot_token"
         elif not opened:
             log.warning("reject_form_failed", extra={"draft_id": ref.draft_id})
-            await _note_only(deps, data, FORM_FAILED_NOTE)
+            await note_only(deps, data, FORM_FAILED_NOTE)
             outcome = "form_failed"
         else:
             try:
                 checked = await check(deps, ref, action="reject")
                 if checked is None:
-                    await _note_only(deps, data, LOAD_FAILED_NOTE)
+                    await note_only(deps, data, LOAD_FAILED_NOTE)
                     outcome = "load_failed"
                 elif checked[1] is not None:
                     code = checked[1]
                     log.warning("review_refused", extra={"draft_id": ref.draft_id,
                                                          "reason": code,
                                                          "action": "reject"})  # fmt: skip
-                    await _note_only(deps, data, NOTES.get(code, NOTES["missing"]))
+                    await note_only(deps, data, NOTES.get(code, NOTES["missing"]))
                     outcome = f"refused:{code}"
                 else:
                     outcome = "form_opened"
             except Exception as exc:  # the clicker still gets a note and the click a log line
                 log.error("review_task_failed", extra={"error": type(exc).__name__})
-                await _note_only(deps, data, LOAD_FAILED_NOTE)
+                await note_only(deps, data, LOAD_FAILED_NOTE)
                 outcome = "load_failed"
         log_click("reject_open", ref.draft_id, outcome, started)
 
@@ -580,7 +580,7 @@ def _metadata(view: dict[str, Any]) -> tuple[DraftRef, str, str] | None:
     )
     if ref is None:
         return None
-    return ref, _slack_id(meta.get("channel")), _slack_id(meta.get("ts"))
+    return ref, slack_id(meta.get("channel")), slack_id(meta.get("ts"))
 
 
 async def reject_submission(deps: WebDeps, data: dict[str, Any],

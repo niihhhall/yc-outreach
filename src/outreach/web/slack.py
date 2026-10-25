@@ -30,6 +30,7 @@ from outreach.adapters.mailer import (
     APPROVE_ACTION_ID,
     APPROVE_DRAFT_ACTION_ID,
     REJECT_DRAFT_ACTION_ID,
+    REQUEST_CHANGES_ACTION_ID,
 )
 from outreach.log import log_context
 from outreach.services.notify import approved_blocks
@@ -39,6 +40,11 @@ from outreach.web.responses import reply
 from outreach.web.settings import BODY_LIMITS, SLACK_SIGNAL_TIMEOUT
 from outreach.web.signals import SignalError, SignalResult
 from outreach.web.signing import verify_slack
+from outreach.web.slack_changes import (
+    CHANGES_CALLBACK_ID,
+    changes_submission,
+    open_changes_form,
+)
 from outreach.web.slack_review import (
     approve_draft,
     open_reject_form,
@@ -53,7 +59,8 @@ router = APIRouter()
 
 RECORD_ID: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SLOW_RESPONSE_MS: Final = 500.0  # warn when the handler alone takes longer than this
-ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID)
+ACTION_IDS: Final = (APPROVE_ACTION_ID, APPROVE_DRAFT_ACTION_ID, REJECT_DRAFT_ACTION_ID,
+                     REQUEST_CHANGES_ACTION_ID)  # fmt: skip
 
 
 def _first_action(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -105,7 +112,12 @@ async def _handle(request: Request, started: float) -> JSONResponse:
     action = _first_action(data)
     if kind == "view_submission":
         log.info("slack_review_submit", extra={"approver_allowed": allowed})  # never the user id
-        return await reject_submission(deps, data, started) if allowed else reply(403)
+        if not allowed:
+            return reply(403)
+        view = data.get("view")
+        if isinstance(view, dict) and view.get("callback_id") == CHANGES_CALLBACK_ID:
+            return await changes_submission(deps, data, started)
+        return await reject_submission(deps, data, started)
     if kind != "block_actions" or action is None:
         log.info("webhook_ignored", extra={"source": "slack"})
         return reply(200)
@@ -117,6 +129,8 @@ async def _handle(request: Request, started: float) -> JSONResponse:
         return await approve_draft(deps, data, action.get("value"), started)
     if action_id == REJECT_DRAFT_ACTION_ID:
         return await open_reject_form(deps, data, action.get("value"), started)
+    if action_id == REQUEST_CHANGES_ACTION_ID:
+        return await open_changes_form(deps, data, action.get("value"), started)
     company_id = action.get("value")
     if not isinstance(company_id, str) or not RECORD_ID.match(company_id):
         log.warning("webhook_bad_payload", extra={"source": "slack"})
