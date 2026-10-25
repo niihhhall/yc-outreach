@@ -242,6 +242,30 @@ def test_real_updater_posts_json_without_following_redirects(
         asyncio.run(slack_update.post_to_response_url(RESPONSE_URL, {}))
 
 
+@pytest.mark.parametrize("error", ["invalid_blocks", "expired_url"])
+def test_a_slack_refusal_with_status_200_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    """Slack can answer a response_url POST with HTTP 200 and {"ok": false, ...}: that edit
+    did not happen and must not pass silently."""
+    import asyncio
+
+    from outreach.web import slack_update
+
+    real = httpx.AsyncClient
+
+    def refusing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": False, "error": error})
+
+    monkeypatch.setattr(
+        slack_update.httpx, "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(refusing), **kw),
+    )  # fmt: skip
+    with pytest.raises(slack_update.SlackEditError) as info:
+        asyncio.run(slack_update.post_to_response_url(RESPONSE_URL, {}))
+    assert info.value.code == error
+
+
 def test_the_200_is_sent_before_the_alert_is_edited(web: Web) -> None:
     """Slack gives interactivity 3 seconds. The edit is a best-effort extra call that can be
     slow, so the reply must be complete first and the edit must run after it."""
