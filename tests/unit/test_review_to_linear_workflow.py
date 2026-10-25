@@ -81,8 +81,7 @@ def test_fork_guard() -> None:
     assert "github.event.check_run.pull_requests[0]" in cond
     # explicit same-repo guard on the check_run branch too, not only GitHub's listing rule
     assert (
-        "github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id"
-        in cond
+        "github.event.check_run.pull_requests[0].head.repo.id == github.event.repository.id" in cond
     )
 
 
