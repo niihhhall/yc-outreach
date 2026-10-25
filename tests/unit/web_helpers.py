@@ -88,6 +88,26 @@ class FakeSlackUpdate:
         self.calls.append((url, body))
 
 
+class FakeSlackViews:
+    """Records modals and message edits the Slack route asks for; answers are settable."""
+
+    def __init__(self) -> None:
+        self.modals: list[tuple[str, dict[str, Any]]] = []
+        self.updates: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+        self.open_ok = True
+        self.update_ok = True
+
+    async def open_modal(self, trigger_id: str, view: dict[str, Any]) -> bool:
+        self.modals.append((trigger_id, view))
+        return self.open_ok
+
+    async def update_message(
+        self, channel: str, ts: str, text: str, blocks: list[dict[str, Any]]
+    ) -> bool:
+        self.updates.append((channel, ts, text, blocks))
+        return self.update_ok
+
+
 class FakeInbox:
     """InboxReader for the webhook: get_message only (bodies by message id)."""
 
@@ -145,9 +165,11 @@ class Web:
         self.signaler = FakeSignaler()
         self.inbox = FakeInbox()
         self.slack_update = FakeSlackUpdate()
+        self.slack_views = FakeSlackViews()
         self.app = create_app(cfg, env, store=self.store, signaler=self.signaler,
                               inbox=self.inbox, state=self.state, now=now,
-                              slack_update=self.slack_update)  # fmt: skip
+                              slack_update=self.slack_update,
+                              slack_views=self.slack_views)  # fmt: skip
         self.client = TestClient(self.app, raise_server_exceptions=False)
 
 

@@ -52,6 +52,7 @@ class WebSettings:
     dashboard_user: SecretStr
     dashboard_password: SecretStr
     inbox: str  # AGENTMAIL_INBOX, lowercase
+    slack_bot_token: SecretStr | None = None  # optional: the Reject form needs it
 
     @property
     def agentmail_key_bytes(self) -> bytes:
@@ -92,4 +93,5 @@ class WebSettings:
             dashboard_user=SecretStr(env.value("DASHBOARD_USER") or ""),
             dashboard_password=SecretStr(env.value("DASHBOARD_PASSWORD") or ""),
             inbox=inbox,
+            slack_bot_token=SecretStr(token) if (token := env.value("SLACK_BOT_TOKEN")) else None,
         )

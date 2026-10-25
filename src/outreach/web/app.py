@@ -32,6 +32,7 @@ from outreach.web.deps import WebDeps
 from outreach.web.responses import reply
 from outreach.web.settings import WebSettings
 from outreach.web.signals import Signaler, TemporalSignaler
+from outreach.web.slack_api import HttpxSlackViews, SlackViews
 from outreach.web.slack_update import SlackUpdate, post_to_response_url
 from outreach.workers.client import TemporalSettings
 
@@ -42,6 +43,11 @@ WEBHOOK_ALERT_CLASSES = ("human",)
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _views(settings: WebSettings) -> SlackViews | None:
+    token = settings.slack_bot_token
+    return HttpxSlackViews(token.get_secret_value()) if token else None
 
 
 def create_app(
@@ -56,6 +62,7 @@ def create_app(
     classifier: ReplyClassifier | None = None,
     notifier: Notifier | None = None,
     slack_update: SlackUpdate | None = None,
+    slack_views: SlackViews | None = None,
 ) -> FastAPI:
     env = env or EnvSettings()
     cfg = cfg or load_config(env.OUTREACH_CONFIG_DIR)
@@ -84,6 +91,7 @@ def create_app(
         dedupe_agentmail=ProcessedEvents(state, "webhook_dedupe_agentmail", unix),
         dedupe_contextdev=ProcessedEvents(state, "webhook_dedupe_contextdev", unix),
         slack_update=slack_update or post_to_response_url,
+        slack_views=slack_views or _views(settings),
     )  # fmt: skip
 
     app = FastAPI(title="outreach", docs_url=None, redoc_url=None, openapi_url=None)
