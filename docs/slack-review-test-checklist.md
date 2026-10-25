@@ -36,8 +36,8 @@ Process rules:
 - [ ] B10 A draft with no gate result, a sent draft, or a suppressed founder cannot be approved
 - [ ] B11 Pressing Approve twice changes nothing the second time
 - [ ] B12 Only the operator's private channel receives draft text; logs and alerts hold ids only
-- [ ] B13 SLACK_BOT_TOKEN set on outreach-web (secret, set through the dashboard or API, never in render.yaml)
-- [ ] B14 Deployed to Render web and worker, both live, no startup errors
+- [x] B13 SLACK_BOT_TOKEN set on outreach-web (secret, set through the Render API, name checked against render.yaml: 0 missing)
+- [x] B14 Deployed 834ba08 to Render web and worker, both live, /healthz 200, no startup errors (PR 23 merged)
 
 ## C. Slice C: Request changes
 
@@ -75,8 +75,8 @@ Process rules:
 | # | Finding | Status |
 |---|---|---|
 | 1 | Alex P1 on PR 22: review status approved was accepted while `approved` was false | Fixed (commit 1bedaa3), test added, gate and redraft clear the review state first |
-| 2 | Slice B needs SLACK_BOT_TOKEN on outreach-web (the Reject form is a Slack modal); earlier note said it was only for Slice C | Open until B13: token must be set on Render before B is deployed |
-| 3 | PR 23, Macroscope High: a whitespace-only founder name broke the whole approval alert (IndexError) | Fix in progress (workflow markeye-92-slice-b-review-fixes), test first |
-| 4 | PR 23, Macroscope High: a concurrent Approve and Reject on one draft could overwrite each other | Fix in progress: per-draft lock plus re-read before write, test with gather |
+| 2 | Slice B needs SLACK_BOT_TOKEN on outreach-web (the Reject form is a Slack modal); earlier note said it was only for Slice C | Fixed: token set on Render before the deploy |
+| 3 | PR 23, Macroscope High: a whitespace-only founder name broke the whole approval alert (IndexError) | Fixed (30250d0), test added |
+| 4 | PR 23, Macroscope High: a concurrent Approve and Reject on one draft could overwrite each other | Fixed (30250d0): per-draft lock plus re-read before write, test with gather |
 | 5 | PR 23, Macroscope High: Approve signals the company-wide sequence, which can pass over drafts not yet approved (older behavior, not new) | Not fixed in B; pinned by a test; per-draft approval or revisit loop to be decided in Slice C, which changes the workflow anyway |
-| 6 | PR 23, Alex P2: Slack views HTTP client never closed; `_user_id` helper duplicated | Fix in progress |
+| 6 | PR 23, Alex P2: Slack views HTTP client never closed; `_user_id` helper duplicated | Fixed (30250d0) |
