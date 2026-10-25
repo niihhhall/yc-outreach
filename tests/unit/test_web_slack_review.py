@@ -401,7 +401,9 @@ def test_valid_reason_stores_the_rejection(web: Web, caplog: pytest.LogCaptureFi
     ((channel, ts, text, blocks),) = web.slack_views.updates
     assert (channel, ts) == ("C0ALERT01", "1700000000.000100")
     assert f"Rejected by <@{APPROVER}>: {REASON}" in json.dumps(blocks)
-    assert all(b["type"] != "actions" for b in blocks)
+    # the only button left on a rejected message is Redraft with a note (slice C)
+    buttons = [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
+    assert buttons == ["redraft_draft"]
     assert text
     assert REASON not in caplog.text
     assert APPROVER not in caplog.text

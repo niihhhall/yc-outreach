@@ -227,7 +227,7 @@ def test_changes_lock_failure_logs_lock_failed(
 # ---------- approver, signature, company ----------
 
 
-@pytest.mark.parametrize("action", ["request_changes_draft"])
+@pytest.mark.parametrize("action", ["request_changes_draft", "redraft_draft"])
 def test_new_clicks_need_an_approver_and_a_signature(web: Web, action: str) -> None:
     seed = Seed(web)
     assert post(web, click_body(action, seed.value, user="U9999EVIL")).status_code == 403
@@ -262,3 +262,56 @@ def test_reject_reason_is_not_used_as_a_changes_note(web: Web) -> None:
     resp = post(web, submission_body(metadata(seed), REASON))
     assert resp.json() == {"response_action": "clear"}
     assert seed.draft.review_status is ReviewStatus.REJECTED
+
+
+# ---------- Redraft with a note (rejected drafts) ----------
+
+
+@pytest.mark.parametrize(("rnd", "button"), [(0, True), (2, True), (3, False)])
+def test_rejected_message_offers_redraft_below_the_limit(web: Web, rnd: int, button: bool) -> None:
+    seed = Seed(web, review_round=rnd)
+    post(web, submission_body(metadata(seed), REASON))
+    ((_c, _t, _text, blocks),) = web.slack_views.updates
+    shown = json.dumps(blocks)
+    assert f"Rejected by <@{APPROVER}>: {REASON}" in shown
+    actions = [b for b in blocks if b["type"] == "actions"]
+    if button:
+        ((b,),) = [a["elements"] for a in actions]
+        assert (b["action_id"], b["text"]["text"]) == ("redraft_draft", "Redraft with a note")
+        assert b["value"] == seed.value
+    else:
+        assert actions == []
+        assert "Change limit reached, edit it in Airtable." in shown
+
+
+def test_redraft_click_opens_the_form_in_redraft_mode(web: Web) -> None:
+    seed = rejected_seed(web)
+    assert post(web, click_body("redraft_draft", seed.value)).status_code == 200
+    ((_t, view),) = web.slack_views.modals
+    assert json.loads(view["private_metadata"])["mode"] == "redraft"
+    assert web.slack_update.calls == []  # no refusal note
+
+
+def test_redraft_click_on_a_pending_draft_is_refused(web: Web) -> None:
+    seed = Seed(web)
+    assert post(web, click_body("redraft_draft", seed.value)).status_code == 200
+    assert "not rejected" in web.slack_update.calls[-1][1]["text"]
+
+
+def test_redraft_submit_replaces_the_reject_reason(web: Web) -> None:
+    seed = rejected_seed(web, review_round=1)
+    resp = post(web, changes_body(seed, NOTE, mode="redraft"))
+    assert resp.json() == {"response_action": "clear"}
+    d = seed.draft
+    assert (d.review_status, d.review_note, d.approved) == (
+        ReviewStatus.CHANGES_REQUESTED, NOTE, False)  # fmt: skip
+    assert web.signaler.calls == [(wf(seed), "revise", seed.draft_id)]
+    assert "(change round 2 of 3)" in json.dumps(web.slack_views.updates[-1][3])
+
+
+def test_redraft_submit_at_the_limit_is_refused(web: Web) -> None:
+    seed = rejected_seed(web, review_round=3)
+    post(web, changes_body(seed, NOTE, mode="redraft"))
+    assert "reached 3 change rounds" in web.slack_views.ephemerals[-1][2]
+    assert seed.draft.review_status is ReviewStatus.REJECTED
+    assert web.signaler.calls == []

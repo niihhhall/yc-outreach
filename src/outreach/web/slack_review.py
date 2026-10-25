@@ -36,17 +36,19 @@ from starlette.responses import JSONResponse
 from outreach.domain.enums import ReviewStatus
 from outreach.domain.models import Draft, Founder
 from outreach.domain.review import (
+    MAX_CHANGE_ROUNDS,
     DraftRef,
     ReviewAction,
     approved_update,
     content_hash,
+    draft_value,
     parse_draft_value,
     refusal,
     rejected_update,
 )
 from outreach.errors import NotFoundError, OutreachError
 from outreach.log import log_context
-from outreach.services.notify import CHANNEL_LABELS, reviewed_blocks, slack_when
+from outreach.services.notify import CHANNEL_LABELS, rejected_blocks, reviewed_blocks, slack_when
 from outreach.web.deps import WebDeps
 from outreach.web.responses import reply
 from outreach.web.settings import SLACK_SIGNAL_TIMEOUT
@@ -97,6 +99,15 @@ LOAD_FAILED_NOTE: Final = "Could not read that draft, try again."
 TERMINAL_REFUSALS: Final = frozenset(
     {"refused:rejected", "refused:sent", "refused:already_reviewed"}
 )
+
+
+@dataclass(frozen=True)
+class Rejected:
+    """What the rejected message shows: the channel label and the Redraft button."""
+
+    label: str
+    value: str  # button value of the redraft (company|draft|hash)
+    can_redraft: bool
 
 
 @dataclass(frozen=True)
@@ -610,7 +621,7 @@ async def _reject_task(deps: WebDeps, data: dict[str, Any], ref: DraftRef, reaso
                        channel: str, ts: str, started: float) -> None:  # fmt: skip
     user_id = user_id_of(data)
     with log_context(company_id=ref.company_id, stage="review"):
-        label: str | None = None
+        label: Rejected | None = None
         progress = Progress()
         outcome: str = "lock_failed"  # only the lock can fail before _reject_locked sets it
         note: str | None = SAVE_REJECT_NOTE
@@ -652,8 +663,8 @@ async def _reject_cancelled(deps: WebDeps, progress: Progress, channel: str, ts:
 
 async def _reject_locked(
     deps: WebDeps, data: dict[str, Any], ref: DraftRef, reason: str, progress: Progress
-) -> tuple[str, str | None, str | None]:
-    """(outcome, note for a failure, channel label when rejected). Holds the draft's lock."""
+) -> tuple[str, str | None, Rejected | None]:
+    """(outcome, note for a failure, what the rejected message shows). Holds the draft's lock."""
     checked = await check(deps, ref, action="reject")
     if checked is None:
         return "load_failed", LOAD_FAILED_NOTE, None
@@ -677,7 +688,7 @@ async def _reject_locked(
 
 async def _commit_rejection(
     deps: WebDeps, data: dict[str, Any], ref: DraftRef, draft: Draft, reason: str
-) -> tuple[str, str | None, str | None]:
+) -> tuple[str, str | None, Rejected | None]:
     """The critical section of Reject: the store write."""
     try:
         updated = rejected_update(draft, user_id_of(data), deps.now(), reason)
@@ -688,7 +699,9 @@ async def _commit_rejection(
         return "save_failed", SAVE_REJECT_NOTE, None
     log.info("draft_rejected", extra={"draft_id": ref.draft_id})
     await wake(deps, ref)
-    return "rejected", None, CHANNEL_LABELS[draft.channel]
+    value = draft_value(ref.company_id, ref.draft_id, content_hash(updated))
+    return "rejected", None, Rejected(CHANNEL_LABELS[draft.channel], value,
+                                      updated.review_round < MAX_CHANGE_ROUNDS)  # fmt: skip
 
 
 async def wake(deps: WebDeps, ref: DraftRef) -> None:
@@ -716,9 +729,10 @@ async def tell(deps: WebDeps, channel: str, user_id: str, note: str) -> None:
 
 
 async def _show_rejected(
-    deps: WebDeps, channel: str, ts: str, user_id: str, reason: str, label: str
+    deps: WebDeps, channel: str, ts: str, user_id: str, reason: str, rejected: Rejected
 ) -> None:
-    """chat.update of the original review message (best-effort, but never silent)."""
+    """chat.update of the original review message: who and why, and Redraft with a note while
+    change rounds are left (best-effort, but never silent)."""
     if deps.slack_views is None or not channel or not ts:
         log.warning("review_message_not_edited", extra={
             "action": "reject", "has_channel": bool(channel), "has_ts": bool(ts),
@@ -727,10 +741,10 @@ async def _show_rejected(
         return
     try:
         shown = escape(reason[:REASON_SHOWN])
-        header = f"{label} draft"
+        header = f"{rejected.label} draft"
         note = f"Rejected by <@{user_id}>: {shown}"
-        ok = await deps.slack_views.update_message(channel, ts, f"{header}: rejected",
-                                                   reviewed_blocks(header, note))  # fmt: skip
+        blocks = rejected_blocks(header, note, rejected.value, can_redraft=rejected.can_redraft)
+        ok = await deps.slack_views.update_message(channel, ts, f"{header}: rejected", blocks)
     except Exception as exc:  # the rejection is stored; the edit is an extra
         log.warning("slack_update_failed", extra={"error": type(exc).__name__})
         _log_edit("reject", False, type(exc).__name__)
