@@ -410,6 +410,16 @@ def _sha(value: Any) -> str | None:
     return value if isinstance(value, str) and _SHA40.fullmatch(value) else None
 
 
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def _occurrence(value: Any) -> str | None:
+    """A GitHub event timestamp as a compact token (20261025T100000Z), or None."""
+    if isinstance(value, str) and _ISO_TIME.fullmatch(value):
+        return value.replace("-", "").replace(":", "")
+    return None
+
+
 def lifecycle_alert(
     event: str, payload: dict[str, Any], pr: dict[str, Any], pr_number: int, ident: str
 ) -> Alert | None:
@@ -418,12 +428,18 @@ def lifecycle_alert(
         return None
     if _to_int((payload.get("pull_request") or {}).get("number")) != pr_number:
         return None
-    word, verb = LIFECYCLE[str(payload["action"])]
-    head = _sha((pr.get("head") or {}).get("sha")) or "nohead"
+    action = str(payload["action"])
+    word, verb = LIFECYCLE[action]
+    # The key names this event occurrence, from the event itself, never the live PR: a re-run
+    # of an old event after a new push finds its earlier alert, and a second reopen on the
+    # same head (a new occurrence, new updated_at) gets its own alert.
+    event_pr = payload.get("pull_request") or {}
+    head = _sha((event_pr.get("head") or {}).get("sha")) or "nohead"
+    when = _occurrence(event_pr.get("updated_at")) if action != "opened" else None
     url = str(pr.get("html_url") or "")
     title = short_title(str(pr.get("title") or ""))
     return Alert(
-        f"review-to-linear: pr-{pr_number} {word} {head} r1",
+        f"review-to-linear: pr-{pr_number} {word} {head}{f' {when}' if when else ''} r1",
         f"PR #{pr_number} {verb} for {ident}: {title}",
         (f"PR: {url}",),
         f"PR {word}",

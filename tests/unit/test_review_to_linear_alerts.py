@@ -646,6 +646,36 @@ def test_reopened_and_ready_alert_texts(action: str, headline: str, key: str) ->
     assert body.splitlines()[-1] == f"review-to-linear: pr-24 {key} {HEAD24} r1"
 
 
+def _reopen(updated_at: str) -> dict[str, Any]:
+    event = event_with("pr24_opened_event.json", "reopened")
+    event["pull_request"]["updated_at"] = updated_at
+    return event
+
+
+def test_two_reopens_on_the_same_head_both_alert() -> None:
+    """Each reopen is its own occurrence (the event's updated_at), not the live PR head."""
+    lin = m92()
+    lifecycle_sync(_reopen("2026-10-25T10:00:00Z"), lin)
+    lifecycle_sync(_reopen("2026-10-25T11:30:00Z"), lin)
+    bodies = posted(lin, "MARKEYE-92")
+    assert len(bodies) == 2
+    assert bodies[0].splitlines()[-1] != bodies[1].splitlines()[-1]
+
+
+def test_a_replayed_event_after_a_new_push_does_not_duplicate() -> None:
+    """The key comes from the event payload: a re-run of an older event, after the PR head
+    moved on, finds its earlier alert and posts nothing."""
+    lin = m92()
+    event = _reopen("2026-10-25T10:00:00Z")
+    lifecycle_sync(event, lin)
+    moved = json.loads(json.dumps(event["pull_request"]))
+    moved["head"]["sha"] = "f" * 40  # the live PR is on a newer commit now
+    gh = FakeGitHub(moved, [])
+    rtl.sync(24, gh, lin, REPO, event="pull_request", payload=event, mention=MENTION)
+    assert len(posted(lin, "MARKEYE-92")) == 1
+    assert f"reopened {HEAD24} " in posted(lin, "MARKEYE-92")[0].splitlines()[-1]
+
+
 def test_lifecycle_alert_names_each_issue() -> None:
     event = fxj("pr24_opened_event.json")
     event["pull_request"]["body"] = "Refs MARKEYE-92\nRefs MARKEYE-93"
