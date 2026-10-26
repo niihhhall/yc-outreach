@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from outreach.domain.failures import FAILURE_KINDS, FIX_HINTS, error_classes, failure_text
 from outreach.domain.text import find_dashes
+from outreach.sandbox.mailer import SandboxNotifier
+from outreach.services.factory import build_error_notifier
+from outreach.services.notify import SlackNotifier
+from tests.unit.test_temporal_contract import env_with
 
 WF = "founder-sequence-recC"
 NS = "yc-outreach.ujpgd"
@@ -63,36 +69,32 @@ def test_failure_text_has_no_dashes() -> None:
 
 
 # ---------- factory.build_error_notifier ----------
+# Built through env_with: every setting is cleared from the process env first, so a
+# developer's own SLACK_* exports never change these results (CodeRabbit, PR 28).
 
 
-def _env(**values: str) -> object:
-    from outreach.config import EnvSettings
-
-    return EnvSettings(_env_file=None, **values)  # type: ignore[call-arg]
-
-
-def test_error_notifier_needs_token_and_channel() -> None:
-    from outreach.services.factory import build_error_notifier
-
-    assert build_error_notifier(_env()) is None  # type: ignore[arg-type]
-    assert build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1")) is None  # type: ignore[arg-type]
-    assert build_error_notifier(_env(SLACK_ERROR_CHANNEL="C1")) is None  # type: ignore[arg-type]
+def test_error_notifier_ignores_the_developers_own_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-dev")
+    monkeypatch.setenv("SLACK_ERROR_CHANNEL", "CDEV")
+    assert build_error_notifier(env_with(monkeypatch)) is None
 
 
-def test_error_notifier_posts_to_the_error_channel() -> None:
-    from outreach.services.factory import build_error_notifier
-    from outreach.services.notify import SlackNotifier
+def test_error_notifier_needs_token_and_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build_error_notifier(env_with(monkeypatch)) is None
+    assert build_error_notifier(env_with(monkeypatch, SLACK_BOT_TOKEN="xoxb-1")) is None
+    assert build_error_notifier(env_with(monkeypatch, SLACK_ERROR_CHANNEL="C1")) is None
 
-    n = build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1", SLACK_ERROR_CHANNEL="C9",
-                                  SLACK_APPROVAL_CHANNEL="C1"))  # type: ignore[arg-type]  # fmt: skip
+
+def test_error_notifier_posts_to_the_error_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_ERROR_CHANNEL": "C9",
+              "SLACK_APPROVAL_CHANNEL": "C1"}  # fmt: skip
+    n = build_error_notifier(env_with(monkeypatch, **values))
     assert isinstance(n, SlackNotifier)
     assert n._channel == "C9"
 
 
-def test_error_notifier_is_prefixed_in_sandbox() -> None:
-    from outreach.sandbox.mailer import SandboxNotifier
-    from outreach.services.factory import build_error_notifier
-
-    n = build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1", SLACK_ERROR_CHANNEL="C9",
-                                  SANDBOX_EMAIL="op@example.com"))  # type: ignore[arg-type]  # fmt: skip
+def test_error_notifier_is_prefixed_in_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_ERROR_CHANNEL": "C9",
+              "SANDBOX_EMAIL": "op@example.com"}  # fmt: skip
+    n = build_error_notifier(env_with(monkeypatch, **values))
     assert isinstance(n, SandboxNotifier)
