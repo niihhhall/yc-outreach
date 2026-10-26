@@ -393,3 +393,23 @@ def test_concurrent_records_create_one_company_and_person() -> None:
     for t in threads:
         t.join()
     assert (len(fake.companies), len(fake.people), len(fake.entries)) == (1, 1, 1)
+
+
+def test_worker_preflight_needs_the_attio_key_only_when_the_crm_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CodeRabbit on PR 31: a missing key stops the worker at start, not at the first send."""
+    from outreach.config import load_config
+    from outreach.workers.preflight import required_worker_env
+    from outreach.workflows.contract import PIPELINE_QUEUE
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    base = load_config(REPO_CONFIG)
+    assert "ATTIO_API_KEY" not in required_worker_env(PIPELINE_QUEUE, base, env_with(monkeypatch))
+    providers = base.settings.providers.model_copy(update={"crm": "attio"})
+    cfg = base.model_copy(update={"settings": base.settings.model_copy(
+        update={"providers": providers})})  # fmt: skip
+    assert "ATTIO_API_KEY" in required_worker_env(PIPELINE_QUEUE, cfg, env_with(monkeypatch))
+    ledgered = env_with(monkeypatch, SANDBOX_EMAIL="op@example.com")
+    assert "ATTIO_API_KEY" not in required_worker_env(PIPELINE_QUEUE, cfg, ledgered)
