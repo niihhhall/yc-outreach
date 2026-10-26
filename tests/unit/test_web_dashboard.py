@@ -101,3 +101,42 @@ def test_compare_digest_is_used(web: Web, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(auth.secrets, "compare_digest", spy)
     web.client.get("/dashboard", headers={"Authorization": basic("x", "y")})
     assert len(calls) == 2  # user and password, both always compared
+
+
+def test_collect_rows_is_bounded_and_reads_only_shown_companies() -> None:
+    """MARKEYE-82 item 2: no full-table reads; drafts capped at MAX_ROWS by the store."""
+    from zoneinfo import ZoneInfo
+
+    from outreach.web import dashboard
+
+    store = seeded()
+    calls: dict[str, list[Any]] = {"limits": [], "companies": [], "list_companies": []}
+    real_list, real_get = store.list_drafts, store.get_company
+
+    def list_drafts(**kw: Any) -> Any:
+        calls["limits"].append(kw.get("limit"))
+        return real_list(**kw)
+
+    def get_company(cid: str) -> Any:
+        calls["companies"].append(cid)
+        return real_get(cid)
+
+    store.list_drafts = list_drafts  # type: ignore[method-assign]
+    store.get_company = get_company  # type: ignore[method-assign]
+    store.list_companies = lambda *a, **k: calls["list_companies"].append(1)  # type: ignore[method-assign, assignment, func-returns-value]
+    rows = dashboard.collect_rows(store, ZoneInfo("Asia/Kolkata"), NOW)
+    assert rows
+    assert calls["list_companies"] == []
+    assert calls["limits"]
+    assert all(n is not None and n <= dashboard.MAX_ROWS for n in calls["limits"])
+    assert len(calls["companies"]) == len(set(calls["companies"]))  # one read per company
+
+
+def test_memory_store_list_drafts_honours_limit() -> None:
+    store = InMemoryStore()
+    f = store.create_founder(make_founder(id=None))
+    for ch in (Channel.EMAIL, Channel.LI_NOTE, Channel.LI_DM):
+        subject = "Hello" if ch is Channel.EMAIL else None
+        store.create_draft(make_draft(id=None, founder_id=f.id, channel=ch, subject=subject))
+    assert len(store.list_drafts(limit=2)) == 2
+    assert len(store.list_drafts()) == 3

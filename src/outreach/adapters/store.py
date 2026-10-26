@@ -35,6 +35,7 @@ class Store(Protocol):
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,  # at most this many rows (Airtable maxRecords)
     ) -> list[Draft]: ...
     def update_draft(self, d: Draft) -> Draft: ...
     # webhook lookups (one targeted query each, never a full table scan)

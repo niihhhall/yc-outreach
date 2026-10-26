@@ -701,3 +701,9 @@ def test_add_event_without_payload_ref_still_creates() -> None:
     store_with(rec).add_event(e)
     assert rec.requests[0].method == "POST"
     assert "performUpsert" not in rec.body()
+
+
+def test_list_drafts_limit_sends_max_records() -> None:
+    rec = Recorder(ok({"records": []}))
+    store_with(rec).list_drafts(sent=False, limit=300)
+    assert rec.param("maxRecords") == "300"

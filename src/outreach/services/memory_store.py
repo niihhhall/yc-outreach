@@ -158,6 +158,7 @@ class InMemoryStore:
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,
     ) -> list[Draft]:
         out: list[Draft] = []
         for d in self._drafts.values():
@@ -170,7 +171,7 @@ class InMemoryStore:
             if sent_since is not None and (d.sent_at is None or d.sent_at <= sent_since):
                 continue
             out.append(d.model_copy(deep=True))
-        return out
+        return out if limit is None else out[: max(1, limit)]
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(self._drafts, "draft", d)

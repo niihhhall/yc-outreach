@@ -65,10 +65,12 @@ class Row:
 def collect_rows(store: Store, tz: ZoneInfo, now: datetime) -> list[Row]:
     """Blocking Store reads (run in a worker thread). Orphan drafts are skipped."""
     midnight = datetime.combine(now.astimezone(tz).date(), time(0), tzinfo=tz)
-    drafts: list[Draft] = store.list_drafts(sent=False)
-    drafts += store.list_drafts(sent=True, sent_since=midnight)
-    drafts = drafts[:MAX_ROWS]
-    names = {c.id: c.name for c in store.list_companies() if c.id}
+    # Bounded reads (MARKEYE-82): the store stops at MAX_ROWS, companies are read one by one
+    # for the founders shown, never the whole table.
+    drafts: list[Draft] = store.list_drafts(sent=False, limit=MAX_ROWS)
+    if len(drafts) < MAX_ROWS:
+        drafts += store.list_drafts(sent=True, sent_since=midnight, limit=MAX_ROWS - len(drafts))
+    names: dict[str, str] = {}
     founders: dict[str, Founder | None] = {}
     rows: list[Row] = []
     for d in drafts:
@@ -81,6 +83,11 @@ def collect_rows(store: Store, tz: ZoneInfo, now: datetime) -> list[Row]:
         f = founders[d.founder_id]
         if f is None:
             continue
+        if f.company_id not in names:
+            try:
+                names[f.company_id] = store.get_company(f.company_id).name
+            except NotFoundError:
+                names[f.company_id] = f.company_id
         rows.append(Row(
             company=names.get(f.company_id, f.company_id), founder=f.name,
             email=mask_email(f.email), channel=d.channel.value,

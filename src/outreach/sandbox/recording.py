@@ -147,9 +147,10 @@ class RecordingStore:
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,
     ) -> list[Draft]:
         return self._inner.list_drafts(founder_id=founder_id, approved=approved, sent=sent,
-                                       sent_since=sent_since)  # fmt: skip
+                                       sent_since=sent_since, limit=limit)  # fmt: skip
 
     def update_draft(self, d: Draft) -> Draft:
         inner = self._inner

@@ -277,10 +277,14 @@ class AirtableStore:
         # Bodies are not logged/raised verbatim: they can echo personal data.
         raise VendorError(VENDOR, status, f"{table}: {err_type}", retryable=False)
 
-    def _list(self, table: str, formula: str | None) -> Iterator[dict[str, Any]]:
+    def _list(
+        self, table: str, formula: str | None, *, limit: int | None = None
+    ) -> Iterator[dict[str, Any]]:
         params: dict[str, str] = {"pageSize": str(PAGE_SIZE)}
         if formula:
             params["filterByFormula"] = formula
+        if limit is not None:  # Airtable stops paging after maxRecords
+            params["maxRecords"] = str(max(1, limit))
         while True:
             body = self._request("GET", table, params=params)
             yield from body.get("records", [])
@@ -423,11 +427,12 @@ class AirtableStore:
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,
     ) -> list[Draft]:
         formula = self.drafts_formula(
             founder_id=founder_id, approved=approved, sent=sent, sent_since=sent_since
         )
-        return self._parse_rows(Draft, self._list("drafts", formula))
+        return self._parse_rows(Draft, self._list("drafts", formula, limit=limit))
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(d)
