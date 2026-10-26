@@ -78,6 +78,12 @@ def test_short_reason_masks_quotes_that_hold_a_url() -> None:
     assert short_reason('got "Ada at https://x.example/p" back') == "got [text] back"
 
 
+def test_short_reason_masks_single_quotes_holding_an_apostrophe() -> None:
+    """CodeRabbit on PR 29: 'Please don't send this' is one quoted span."""
+    assert short_reason("got 'Please don't send this draft' back") == "got [text] back"
+    assert short_reason("couldn't find it") == "couldn't find it"
+
+
 def test_reason_model_limit_matches_the_cap() -> None:
     """Alex P2 on PR 29: the model bound and the domain cap are one number."""
     assert RunRecord.model_fields["reason"].metadata[0].max_length == REASON_MAX

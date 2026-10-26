@@ -25,7 +25,7 @@ _EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
 _URL = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
 # Quoted text can be draft or vendor content. A single quote counts only at a word edge, so
 # contractions and possessives (couldn't, vendor's) stay.
-_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"")
+_QUOTED = re.compile(r"(?<!\w)'.*?'(?!\w)|\"[^\"]*\"")  # inner apostrophes stay inside
 _LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
 
 
