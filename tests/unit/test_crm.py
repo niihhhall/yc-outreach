@@ -191,3 +191,106 @@ def test_a_blank_token_is_a_config_error() -> None:
 
     with pytest.raises(ConfigError, match="ATTIO_API_KEY"):
         AttioCRM("  ", sandbox=False)
+
+
+# ---------- hooks: send, reply and bounce reach the CRM (best-effort) ----------
+
+
+class FakeCRM:
+    def __init__(self, fail: bool = False) -> None:
+        self.calls: list[tuple[str, str, CrmUpdate]] = []
+        self.fail = fail
+
+    def record(self, company: Any, founder: Any, update: CrmUpdate) -> None:
+        if self.fail:
+            raise VendorError("attio", 503, "down", retryable=True)
+        self.calls.append((company.id, founder.id, update))
+
+
+def test_a_send_records_contacted(gcfg: Any) -> None:
+    from outreach.actions.send import Sender
+    from tests.unit.test_send import GOOD_DNS, NOW, FakeLock, FakeMailer, FakeVerifier, setup
+
+    store, (did,) = setup(gcfg)
+    crm_ = FakeCRM()
+    s = Sender(store, FakeMailer(), gcfg, sender_name="Sam", verifier=FakeVerifier(),
+               dns=GOOD_DNS, lock=FakeLock(), now=lambda: NOW, crm=crm_)  # fmt: skip
+    assert s.run().sent == [did]
+    ((cid, fid, update),) = crm_.calls
+    assert fid == store.get_draft(did).founder_id
+    assert cid == store.get_founder(fid).company_id
+    assert update == contacted_update(Channel.EMAIL, NOW)
+    s.run(dry_run=True)
+    assert len(crm_.calls) == 1  # a dry run never writes
+
+
+def test_a_crm_failure_never_stops_a_send(gcfg: Any, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from outreach.actions.send import Sender
+    from tests.unit.test_send import GOOD_DNS, NOW, FakeLock, FakeMailer, FakeVerifier, setup
+
+    store, (did,) = setup(gcfg)
+    s = Sender(store, FakeMailer(), gcfg, sender_name="Sam", verifier=FakeVerifier(),
+               dns=GOOD_DNS, lock=FakeLock(), now=lambda: NOW, crm=FakeCRM(fail=True))  # fmt: skip
+    with caplog.at_level(logging.WARNING):
+        report = s.run()
+    assert report.sent == [did]
+    assert report.error is None
+    assert any(r.getMessage() == "crm_write_failed" for r in caplog.records)
+
+
+def test_a_reply_and_a_bounce_reach_the_crm(gcfg: Any) -> None:
+    from outreach.actions.track import Tracker
+    from tests.unit.test_track import SENT_AT, FakeInbox, msg, setup
+
+    store, (ceo, cto) = setup()
+    crm_ = FakeCRM()
+    inbox = FakeInbox([
+        msg("in-1", "ada0@example.com", "Sounds great, let's talk", in_reply_to="sent-0"),
+        msg("in-9", "Mail Delivery Subsystem <mailer-daemon@example.net>",
+            "Address not found", subject="Delivery Status Notification", in_reply_to="sent-1"),
+    ])  # fmt: skip
+    from datetime import timedelta
+
+    Tracker(store, inbox, gcfg, sender_address="ada@send.example.com",
+            now=lambda: SENT_AT + timedelta(days=3), crm=crm_).sync()  # fmt: skip
+    by_founder = {fid: u for _, fid, u in crm_.calls}
+    assert by_founder[ceo].status == "Interested"
+    assert by_founder[cto].status == "Bounced"
+
+
+def test_no_crm_without_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outreach.config import load_config
+    from outreach.services.factory import build_crm
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    cfg = load_config(REPO_CONFIG)
+    assert cfg.settings.providers.crm == "none"
+    assert build_crm(cfg, env_with(monkeypatch, ATTIO_API_KEY="k")) is None
+
+
+def test_attio_provider_needs_the_key_and_is_off_with_the_sandbox_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from outreach.config import load_config
+    from outreach.errors import ConfigError
+    from outreach.services.factory import build_crm
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    base = load_config(REPO_CONFIG)
+    providers = base.settings.providers.model_copy(update={"crm": "attio"})
+    cfg = base.model_copy(update={"settings": base.settings.model_copy(
+        update={"providers": providers})})  # fmt: skip
+    with pytest.raises(ConfigError, match="ATTIO_API_KEY"):
+        build_crm(cfg, env_with(monkeypatch))
+    assert isinstance(build_crm(cfg, env_with(monkeypatch, ATTIO_API_KEY="k")), AttioCRM)
+    demo = env_with(monkeypatch, ATTIO_API_KEY="k", SANDBOX_EMAIL="op@example.com",
+                    SANDBOX_LEDGER="false")  # fmt: skip
+    built = build_crm(cfg, demo)
+    assert isinstance(built, AttioCRM)
+    assert built._sandbox is True
+    ledgered = env_with(monkeypatch, ATTIO_API_KEY="k", SANDBOX_EMAIL="op@example.com")
+    assert build_crm(cfg, ledgered) is None  # writes the undo ledger could not undo
