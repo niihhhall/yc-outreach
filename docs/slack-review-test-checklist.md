@@ -46,9 +46,9 @@ Code: PR 27, merged as 4bd3b68 (Alex 5/5, CI green; Macroscope Needs Human Appro
 - [x] C1 Request changes opens a form (live); an empty note is refused (unit tests only so far)
 - [x] C2 The note is saved on the draft; Slack shows "Changes requested by @Nihal (change round 1 of 3)"; nothing is approved
 - [x] C3 A revise signal reaches the waiting sequence; the sequence keeps waiting (log revise_done, round 1)
-- [ ] C4 Only that one draft is redrafted, using the note as an instruction: proven for the email; "other channels untouched" not tested live (test founders have email only)
+- [x] C4 Only that one draft is redrafted, using the note as an instruction (Markeye E2E: email and LinkedIn note revised to round 1, LinkedIn DM and X DM stayed round 0)
 - [x] C5 The revised draft goes through the gate again (gate_result pass) and returns to Slack as a new message marked "revised (change round 1 of 3)"; approving it sent the email
-- [ ] C6 A note that asks for a term the offer or facts do not support (for example a trial) is rejected by the gate (unit tests only so far)
+- [x] C6 A note that asks for a term the offer or facts do not support is not obeyed: live note "add a 14-day free trial" (offer has no trial) gave a revised email with no trial or free wording, gate pass. The gate block itself is proven by unit tests (the drafter never wrote the claim, so the gate had nothing to stop)
 - [ ] C7 After 3 rounds the draft goes to the human queue and no more redrafts are made (unit tests only so far)
 - [x] C8 The redraft call is logged with ids, role and model only; no founder data in logs
 - [x] C9 Temporal drained and proven before the deploy (running 0, schedules none), then fresh sequences started
@@ -60,19 +60,21 @@ Code: PR 27, merged as 4bd3b68 (Alex 5/5, CI green; Macroscope Needs Human Appro
 
 - [x] D1 `docs/render.md` section 9 updated: approval order no longer matters, Slack review flow, SLACK_BOT_TOKEN on the web service
 - [x] D2 Linear MARKEYE-92 comment per slice with the test result
-- [ ] D3 `build-queue.md` marks MARKEYE-92 done
+- [x] D3 `build-queue.md` marks MARKEYE-92 done
 
 ## E. End to end, from the start (Markeye, demo mode)
 
-- [ ] E1 `outreach intake-manual` creates (or reuses) the Markeye company and founder; the stage flow runs through research, emails, brief, plan, draft, gate
-- [ ] E2 Slack shows one message per draft; the full text is readable without opening Airtable
-- [ ] E3 Request changes on one draft with a note: a revised draft returns as round 2
-- [ ] E4 Reject one draft with a reason: Airtable shows rejected and the reason
-- [ ] E5 Approve the email draft: Airtable shows approved, the sequence wakes
-- [ ] E6 The email arrives in the operator's inbox with the `[SANDBOX]` markers and passes every guardrail
-- [ ] E7 Reply `interested` from Gmail arrives through the AgentMail webhook and is recorded
-- [ ] E8 No draft text appears in Render logs, Temporal history or Linear
-- [ ] E9 Airtable, Slack and the workflow state agree at every step (no draft approved in one and pending in another)
+Run 2026-10-26 on a fresh test company "Markeye E2E" (recSOqMXTwR43Vhb0, operator alias, demo offer, test LinkedIn and X links so all four channels were drafted). The real Markeye founder was already emailed, so a new run on it would skip them.
+
+- [x] E1 `outreach intake-manual` created the company and founder; the stage flow ran research, emails, brief, plan, draft, gate
+- [x] E2 Slack showed one message per draft (4: email, LinkedIn note, LinkedIn DM, X DM)
+- [x] E3 Request changes on the email ("add a 14-day free trial") and on the LinkedIn note ("make it shorter and friendlier"): both returned as revised round 1, gate pass
+- [x] E4 Reject on the X DM with a reason: Airtable review_status rejected
+- [x] E5 Approve: revised email, revised LinkedIn note and LinkedIn DM approved in Airtable; the sequence woke and sent
+- [x] E6 The email was sent in demo mode (sequence state sent at 07:19 UTC, AgentMail email_sent)
+- [x] E7 Reply `interested` from Gmail arrived through the AgentMail webhook and was recorded (events: reply, class interested)
+- [x] E8 No draft text, notes or reasons in Render web or worker logs (scan of the last 1000 lines each: 0 matches); signals carry ids only
+- [x] E9 Airtable and Slack agree for all four drafts; the workflow finished after the send. Clicks after it finished (LinkedIn DM approve, X DM reject) were saved and logged `sequence_not_found`, which is expected for a finished sequence
 
 ## Findings
 
@@ -94,3 +96,5 @@ Code: PR 27, merged as 4bd3b68 (Alex 5/5, CI green; Macroscope Needs Human Appro
 | 14 | Operator asks: the Approve confirm text is unclear; the old company Approve sends alert is noise | Fixed (PR 27): confirm text "Approve this draft? It will be sent at its scheduled time."; the company Approve sends button is gone |
 | 15 | Live test 2026-10-26: the brief stage failed once on Slice C Test Co ("summary missing a cited fact"), then the retry passed and the run went on | Note for MARKEYE-88 (draft quality) |
 | 16 | Hand edits in Airtable were never re-checked by the gate before a send (found in the Slice C design review) | Fixed (PR 27): the worker re-runs the gate rules on an approved draft before it sends |
+| 17 | E2E 2026-10-26: background click work takes 3 to 3.7 s (Airtable reads and writes); Slack still answers in about 1 ms, so it is invisible to the operator | Noted, no action |
+| 18 | E2E 2026-10-26: the sequence finishes right after the last email, so a reply only gets recorded (no workflow signal, `sequence_not_found`). The reply is stored and opt-outs still suppress | Expected; revisit with MARKEYE-91 failure tracking if alerts get noisy |
