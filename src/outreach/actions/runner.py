@@ -66,18 +66,20 @@ def run_stage(
     started = time.monotonic()
     with log_context(**ctx):
         key = idempotency_key(record_id, stage)
-        if is_done(store.get_stage(kind, record_id), stage):
+        try:  # the stage lookup, the work and the stage write all count as the run
+            done = is_done(store.get_stage(kind, record_id), stage)
+            result = None if done else fn()
+            if result is not None and result.ok:
+                store.mark_stage(kind, record_id, stage)
+        except Exception as exc:  # class only: exception text comes from vendors and models
+            _record(store, record_id, stage, ids, started, RunStatus.FAILED,
+                    error_class=type(exc).__name__)  # fmt: skip
+            raise
+        if result is None:
             log.info("stage_skipped", extra={"idempotency_key": key})
             _record(store, record_id, stage, ids, started, RunStatus.SKIPPED)
             return StageResult(ok=True, data={"skipped": True})
-        try:
-            result = fn()
-        except Exception as exc:
-            _record(store, record_id, stage, ids, started, RunStatus.FAILED,
-                    error_class=type(exc).__name__, reason=str(exc))  # fmt: skip
-            raise
         if result.ok:
-            store.mark_stage(kind, record_id, stage)
             log.info("stage_done", extra={"idempotency_key": key, "cost_usd": result.cost})
             _record(store, record_id, stage, ids, started, RunStatus.OK)
         else:
