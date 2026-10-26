@@ -64,8 +64,9 @@ def short_reason(text: str | None) -> str | None:
     REASON_MAX characters. Only for reasons the pipeline wrote; exception text is never kept."""
     if text is None or not text.strip():
         return None
-    clean = _URL.sub("[url]", " ".join(text.split()))
-    clean = _EMAIL.sub(EMAIL_MASK, _QUOTED.sub("[text]", clean))
+    # Quotes first: a URL's greedy match would swallow the closing quote.
+    clean = _QUOTED.sub("[text]", " ".join(text.split()))
+    clean = _EMAIL.sub(EMAIL_MASK, _URL.sub("[url]", clean))
     return sanitize_dashes(clean)[:REASON_MAX]
 
 

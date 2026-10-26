@@ -72,6 +72,12 @@ def test_short_reason_keeps_contractions_and_possessives() -> None:
     assert short_reason("it's 'Hi Ada' here") == "it's [text] here"
 
 
+def test_short_reason_masks_quotes_that_hold_a_url() -> None:
+    """Alex P1 on PR 29: a URL inside quotes must not hide the closing quote."""
+    assert short_reason("'Hi Ada, see https://x.example/path'") == "[text]"
+    assert short_reason('got "Ada at https://x.example/p" back') == "got [text] back"
+
+
 def test_reason_model_limit_matches_the_cap() -> None:
     """Alex P2 on PR 29: the model bound and the domain cap are one number."""
     assert RunRecord.model_fields["reason"].metadata[0].max_length == REASON_MAX
