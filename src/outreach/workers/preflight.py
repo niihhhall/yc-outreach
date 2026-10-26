@@ -5,6 +5,7 @@ degrade without them and the notifier falls back to stdout."""
 from __future__ import annotations
 
 from outreach.config import AppConfig, EnvSettings
+from outreach.sandbox.policy import sandbox_ledger_on, sandbox_target
 from outreach.workers.client import required_temporal_env
 from outreach.workflows.contract import PIPELINE_QUEUE, SOCIAL_QUEUE
 
@@ -26,6 +27,10 @@ def required_worker_env(
     names.append("CF_AIG_TOKEN" if providers.llm == "ai_gateway" else "FIREWORKS_API_KEY")
     names.append("REOON_API_KEY")  # factory.build_verifier: email_find and send need it
     names += ["AGENTMAIL_API_KEY", "AGENTMAIL_INBOX"]  # factory.build_mailer / build_inbox
+    # factory.build_crm: on unless the local sandbox ledger turns it off
+    ledger_off = env is not None and sandbox_target(env) is not None and sandbox_ledger_on(env)
+    if providers.crm == "attio" and not ledger_off:
+        names.append("ATTIO_API_KEY")
     return tuple(names)
 
 
