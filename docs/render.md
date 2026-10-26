@@ -95,9 +95,24 @@ Checks after every deploy, because "live" only means the process started:
    (Socket Mode off). AgentMail: one webhook for the sending inbox pointing at
    `https://<web service>.onrender.com/webhooks/agentmail`, its secret in `AGENTMAIL_WEBHOOK_SECRET`.
 
-Approval order for a draft: tick `approved` on the draft in Airtable FIRST, then press Approve
-sends in Slack. The button only wakes the waiting workflow; a workflow that wakes with no approved
-draft finishes with `nothing_to_send` and sends nothing.
+Draft review happens in Slack (MARKEYE-92). The approval order no longer matters and the old
+company Approve sends button is gone. Each unsent draft (email, LinkedIn note, LinkedIn DM, X DM)
+gets its own message with three buttons:
+
+- Approve: sets `approved` and `review_status=approved` on that draft, then wakes the workflow.
+  The workflow re-reads each founder's drafts from the store, so approving one draft never passes
+  over another. Before a send the worker runs the gate rules again on the approved text, so a hand
+  edit in Airtable that adds an unsupported claim goes back to Slack for review instead of out.
+- Request changes: a form with a required note. Only that draft is redrafted in a worker activity,
+  gated again and posted as a new message marked with its change round. After 3 rounds it goes to
+  the human queue: fix the text in Airtable, clear `review_status` (leave it empty), then tick
+  `approved`, in that order.
+- Reject: a form with a required reason. That draft is dropped; the founder is not suppressed. The
+  rejected message offers Redraft with a note (same path and round limit as Request changes).
+
+The web service needs `SLACK_BOT_TOKEN` (the forms are Slack modals). A change to
+`founder_sequence` is not patched: drain Temporal first (no running `founder_sequence`), deploy web
+and worker, then start fresh sequences.
 
 Go-live is removing `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD` and `SANDBOX_LEDGER` from both services
 and redeploying.
