@@ -17,6 +17,7 @@ from outreach.domain.enums import (
     FactKind,
     GateResult,
     ReviewStatus,
+    RunStatus,
     Stage,
     SuppressionReason,
 )
@@ -141,6 +142,23 @@ class Draft(Record):
             raise ValueError(f"review_note is required when {status.value}")
         if self.approved:
             raise ValueError(f"approved must be false when {status.value}")
+
+
+class RunRecord(Record):
+    """One stage run (Airtable `runs`, MARKEYE-91). Ids and short codes only: never names,
+    emails or message text (`domain.runs.short_reason` cleans the reason)."""
+
+    run_key: str = Field(min_length=1, max_length=200)  # record_id:stage:time
+    stage: str = Field(min_length=1, max_length=40)
+    company_id: str | None = None
+    founder_id: str | None = None
+    status: RunStatus
+    error_class: str | None = Field(default=None, max_length=80)
+    reason: str | None = Field(default=None, max_length=300)
+    attempts: int = Field(default=1, ge=1)
+    duration_ms: int = Field(default=0, ge=0)
+    workflow_id: str | None = None
+    at: AwareDatetime
 
 
 class Event(Record):

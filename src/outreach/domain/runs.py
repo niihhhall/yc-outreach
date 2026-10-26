@@ -1,0 +1,77 @@
+"""Run record rules (MARKEYE-91 PR 2): keys, error classes, clean reasons, failure report.
+
+Pure: no I/O. A reason never carries an email address or a dash, and is capped short.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Final
+
+from outreach.domain.enums import RunStatus, Stage
+from outreach.domain.failures import FIX_HINTS, error_classes
+from outreach.domain.models import RunRecord
+from outreach.domain.text import sanitize_dashes
+
+REASON_MAX: Final = 200
+DEFAULT_CLASS: Final = "StageFailed"
+EMAIL_MASK: Final = "[email]"
+_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+")
+_LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
+
+
+def make_run_key(record_id: str, stage: Stage, at: datetime) -> str:
+    stamp = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return f"{record_id}:{stage.value}:{stamp}"
+
+
+def error_class_of(error: str | None) -> str:
+    """The error class a failed result names (`VendorError: ...`, `... (AuthError)`), else
+    StageFailed."""
+    text = (error or "").strip()
+    lead = _LEADING_CLASS.match(text)
+    if lead:
+        return lead.group(1)
+    known = error_classes(text)
+    return known[0] if known else DEFAULT_CLASS
+
+
+def short_reason(text: str | None) -> str | None:
+    """Email addresses masked, dashes replaced, one line, at most REASON_MAX characters."""
+    if text is None or not text.strip():
+        return None
+    clean = sanitize_dashes(_EMAIL.sub(EMAIL_MASK, " ".join(text.split())))
+    return clean[:REASON_MAX]
+
+
+@dataclass
+class FailureRow:
+    stage: str
+    error_class: str
+    count: int = 0
+    companies: list[str] = field(default_factory=list)
+    last_at: datetime | None = None
+    last_reason: str | None = None
+
+    @property
+    def fix(self) -> str | None:
+        return FIX_HINTS.get(self.error_class)
+
+
+def failure_report(runs: Iterable[RunRecord]) -> list[FailureRow]:
+    """Failed runs grouped by (stage, error class), first seen first."""
+    rows: dict[tuple[str, str], FailureRow] = {}
+    for r in runs:
+        if r.status is not RunStatus.FAILED:
+            continue
+        cls = r.error_class or DEFAULT_CLASS
+        row = rows.setdefault((r.stage, cls), FailureRow(r.stage, cls))
+        row.count += 1
+        if r.company_id and r.company_id not in row.companies:
+            row.companies.append(r.company_id)
+        if row.last_at is None or r.at >= row.last_at:
+            row.last_at, row.last_reason = r.at, r.reason
+    return list(rows.values())
