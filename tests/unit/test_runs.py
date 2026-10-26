@@ -63,25 +63,37 @@ def test_short_reason_masks_dotless_emails() -> None:
 def test_short_reason_masks_quoted_text_and_urls() -> None:
     """CodeRabbit on PR 29: free text inside quotes and URLs never reach Airtable."""
     out = short_reason("bad input 'Hi Ada, quick note' at https://x.example/p?q=1 \"Ada\"")
-    assert out == "bad input [text] at [url] [text]"
+    assert out == "bad input [text]"
+    assert short_reason("timeout at https://x.example/p?q=1 for ada@example.com") == (
+        "timeout at [url] for [email]")  # fmt: skip
 
 
 def test_short_reason_keeps_contractions_and_possessives() -> None:
     """Alex P1 on PR 29: apostrophes inside words are not quotes."""
     assert short_reason("couldn't find the vendor's record") == "couldn't find the vendor's record"
-    assert short_reason("it's 'Hi Ada' here") == "it's [text] here"
+    assert short_reason("it's 'Hi Ada' here") == "it's [text]"
 
 
 def test_short_reason_masks_quotes_that_hold_a_url() -> None:
     """Alex P1 on PR 29: a URL inside quotes must not hide the closing quote."""
     assert short_reason("'Hi Ada, see https://x.example/path'") == "[text]"
-    assert short_reason('got "Ada at https://x.example/p" back') == "got [text] back"
+    assert short_reason('got "Ada at https://x.example/p" back') == "got [text]"
 
 
 def test_short_reason_masks_single_quotes_holding_an_apostrophe() -> None:
     """CodeRabbit on PR 29: 'Please don't send this' is one quoted span."""
-    assert short_reason("got 'Please don't send this draft' back") == "got [text] back"
+    assert short_reason("got 'Please don't send this draft' back") == "got [text]"
     assert short_reason("couldn't find it") == "couldn't find it"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["x 'vendors' draft' tail", "x 'a' b 'c' d", 'x "unclosed draft text', "x 'unclosed"],
+)
+def test_nothing_after_an_opening_quote_survives(text: str) -> None:
+    """CodeRabbit on PR 29 (plural possessive ends a span early): everything from the first
+    opening quote is masked, so no quote shape can leak text."""
+    assert short_reason(text) == "x [text]"
 
 
 def test_reason_model_limit_matches_the_cap() -> None:

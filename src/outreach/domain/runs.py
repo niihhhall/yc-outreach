@@ -23,9 +23,10 @@ CLASS_MAX: Final = 80  # RunRecord.error_class max_length
 # Any local@domain, dotless domains too (user@localhost).
 _EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
 _URL = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
-# Quoted text can be draft or vendor content. A single quote counts only at a word edge, so
-# contractions and possessives (couldn't, vendor's) stay.
-_QUOTED = re.compile(r"(?<!\w)'.*?'(?!\w)|\"[^\"]*\"")  # inner apostrophes stay inside
+# Quoted text can be draft or vendor content. Matching quote pairs is fragile (possessives,
+# apostrophes inside, unclosed quotes), so everything from the first OPENING quote on is
+# masked. An opening single quote has no letter before it, so couldn't and vendor's stay.
+_OPEN_QUOTE = re.compile(r"(?<!\w)'|\"")
 _LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
 
 
@@ -60,12 +61,15 @@ def error_class_of(error: str | None) -> str:
 
 
 def short_reason(text: str | None) -> str | None:
-    """URLs, quoted text and email addresses masked, dashes replaced, one line, at most
-    REASON_MAX characters. Only for reasons the pipeline wrote; exception text is never kept."""
+    """Cut at the first opening quote, URLs and email addresses masked, dashes replaced, one
+    line, at most REASON_MAX characters. Only for reasons the pipeline wrote; exception text
+    is never kept."""
     if text is None or not text.strip():
         return None
-    # Quotes first: a URL's greedy match would swallow the closing quote.
-    clean = _QUOTED.sub("[text]", " ".join(text.split()))
+    clean = " ".join(text.split())
+    quote = _OPEN_QUOTE.search(clean)
+    if quote:
+        clean = clean[: quote.start()] + "[text]"
     clean = _EMAIL.sub(EMAIL_MASK, _URL.sub("[url]", clean))
     return sanitize_dashes(clean)[:REASON_MAX]
 
