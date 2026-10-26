@@ -22,7 +22,7 @@ from outreach.config import EnvSettings
 from outreach.sandbox.policy import sandbox_target
 
 EMAIL_MASK: Final = "[email]"
-_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+")
+_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")  # dotless domains too
 _DROP: Final = ("user", "extra", "breadcrumbs")
 _FRAME_TEXT: Final = ("context_line", "pre_context", "post_context")
 

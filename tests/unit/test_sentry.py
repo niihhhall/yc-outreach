@@ -123,6 +123,12 @@ def test_scrub_masks_formatted_logentry() -> None:
     assert out == {"logentry": {"message": "to %s", "formatted": f"to {EMAIL_MASK}"}}
 
 
+def test_scrub_masks_dotless_emails() -> None:
+    """Same gap Alex found in runs.py on PR 29: user@localhost is masked too."""
+    out = scrub_event({"message": "to root@localhost"}, {})  # type: ignore[arg-type]
+    assert out == {"message": f"to {EMAIL_MASK}"}
+
+
 def test_scrub_survives_odd_shapes() -> None:
     assert scrub_event({}, {}) == {}
     assert scrub_event({"exception": {"values": None}, "request": None}, {}) is not None
