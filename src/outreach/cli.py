@@ -792,6 +792,10 @@ def worker(
         check_worker_env(queue, cfg, env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
+    if not check:
+        from outreach.services import sentry
+
+        sentry.init_sentry(env, "worker")  # off without SENTRY_DSN
 
     async def main() -> str:
         client = await get_temporal_client(env)
@@ -841,6 +845,9 @@ def web(
         web_app = create_app(cfg, env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
+    from outreach.services import sentry
+
+    sentry.init_sentry(env, "web")  # off without SENTRY_DSN
     # Render routes public traffic to 0.0.0.0:$PORT; binding only localhost would refuse it.
     run_web_server(web_app, "0.0.0.0", port)  # noqa: S104
 

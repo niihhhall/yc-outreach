@@ -81,7 +81,9 @@ services:
         sync: false
       - key: SLACK_APPROVAL_CHANNEL
         sync: false
-      - key: SLACK_ERROR_CHANNEL
+      - key: SLACK_ERROR_CHANNEL  # failure alerts (MARKEYE-91)
+        sync: false
+      - key: SENTRY_DSN           # error tracker, off when empty
         sync: false
       - key: TYPESAFE_API_KEY
         sync: false
@@ -126,6 +128,8 @@ services:
       - key: SLACK_APPROVER_IDS
         sync: false
       - key: SLACK_BOT_TOKEN      # views.open and chat.update for the Reject form
+        sync: false
+      - key: SENTRY_DSN           # error tracker, off when empty
         sync: false
       - key: WEBHOOK_SECRET       # Context.dev monitor webhook secret
         sync: false

@@ -705,6 +705,37 @@ def test_web_runs_uvicorn_on_render_port(
     assert app.state.deps.settings.inbox == "ada@send.example.com"
 
 
+def _record_sentry(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from outreach.services import sentry
+
+    services: list[str] = []
+    monkeypatch.setattr(sentry, "init_sentry", lambda env, service: services.append(service))
+    return services
+
+
+def test_web_starts_sentry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _web_env(monkeypatch, tmp_path)
+    services = _record_sentry(monkeypatch)
+    monkeypatch.setattr(cli, "run_web_server", lambda *a: None)
+    result = runner.invoke(cli.app, ["web", *CFG])
+    assert result.exit_code == 0, result.output
+    assert services == ["web"]
+
+
+def test_worker_starts_sentry_but_check_does_not(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _worker_env(monkeypatch, tmp_path)
+    _fake_temporal_client(monkeypatch)
+    _fake_run_worker(monkeypatch)
+    services = _record_sentry(monkeypatch)
+    assert runner.invoke(cli.app, ["worker", "--queue", "pipeline", "--check", *CFG]).exit_code == 0
+    assert services == []
+    result = runner.invoke(cli.app, ["worker", "--queue", "pipeline", *CFG])
+    assert result.exit_code == 0, result.output
+    assert services == ["worker"]
+
+
 def test_status_and_notify_count_unchecked_drafts(
     mem_store: InMemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

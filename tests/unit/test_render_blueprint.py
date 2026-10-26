@@ -18,7 +18,7 @@ WEB_ONLY = {"AGENTMAIL_WEBHOOK_SECRET", "SLACK_SIGNING_SECRET", "SLACK_APPROVER_
             "DASHBOARD_USER", "DASHBOARD_PASSWORD", "WEBHOOK_SECRET"}  # fmt: skip
 WEB_SHARED = {"TEMPORAL_ADDRESS", "TEMPORAL_NAMESPACE", "TEMPORAL_API_KEY", "AIRTABLE_TOKEN",
               "AIRTABLE_BASE_ID", "AGENTMAIL_API_KEY", "AGENTMAIL_INBOX",
-              "SLACK_BOT_TOKEN"}  # fmt: skip
+              "SLACK_BOT_TOKEN", "SENTRY_DSN"}  # fmt: skip
 
 
 def _services() -> dict[str, dict[str, Any]]:
@@ -39,12 +39,20 @@ def _web() -> dict[str, Any]:
 # Never in render.yaml, so the Blueprint always describes production. In demo mode (docs/sandbox.md
 # section 10) they are set in the Render dashboard or API only, and removed at go-live.
 LOCAL_ONLY = {"SANDBOX_EMAIL", "SANDBOX_ALLOW_CLOUD", "SANDBOX_LEDGER"}
+# Operator laptop tools only (read Sentry from a local session); never a service setting.
+LAPTOP_ONLY = {"SENTRY_AUTH_TOKEN"}
 
 
 def _env_example_names() -> list[str]:
     text = (REPO / ".env.example").read_text("utf-8")
     names = re.findall(r"^([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE)
-    return [n for n in names if n not in LOCAL_ONLY]
+    return [n for n in names if n not in LOCAL_ONLY | LAPTOP_ONLY]
+
+
+def test_laptop_only_names_never_reach_render() -> None:
+    text = (REPO / "render.yaml").read_text("utf-8")
+    for name in LAPTOP_ONLY:
+        assert name not in text
 
 
 def test_render_yaml_never_sets_sandbox_email() -> None:
