@@ -245,7 +245,7 @@ def build_notifier(env: EnvSettings) -> Notifier:
         notifier = SlackNotifier(env.value("SLACK_BOT_TOKEN"), env.value("SLACK_APPROVAL_CHANNEL"))
     else:
         notifier = StdoutNotifier()
-    return SandboxNotifier(notifier) if sandbox_target(env) is not None else notifier
+    return _sandboxed(env, notifier)
 
 
 def build_error_notifier(env: EnvSettings) -> Notifier | None:
@@ -253,7 +253,11 @@ def build_error_notifier(env: EnvSettings) -> Notifier | None:
     token, channel = env.value("SLACK_BOT_TOKEN"), env.value("SLACK_ERROR_CHANNEL")
     if not (token and channel):
         return None
-    notifier: Notifier = SlackNotifier(token, channel)
+    return _sandboxed(env, SlackNotifier(token, channel))
+
+
+def _sandboxed(env: EnvSettings, notifier: Notifier) -> Notifier:
+    """One rule for every notifier: in sandbox mode each post starts with `[SANDBOX] `."""
     return SandboxNotifier(notifier) if sandbox_target(env) is not None else notifier
 
 
