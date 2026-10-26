@@ -44,11 +44,14 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
+from outreach.actions.crm_sync import sync_crm
+from outreach.adapters.crm import CRM
 from outreach.adapters.email import Verifier
 from outreach.adapters.lock import RunLock
 from outreach.adapters.mailer import DnsResolver, Mailer
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
+from outreach.domain.crm import contacted_update
 from outreach.domain.enums import Channel, EmailStatus, RecordKind, Stage
 from outreach.domain.models import Draft, Founder
 from outreach.domain.stages import idempotency_key
@@ -133,8 +136,10 @@ class Sender:
         lock: RunLock,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         warnings: Sequence[str] = (),
+        crm: CRM | None = None,
     ) -> None:
         self._setup_warnings = list(warnings)  # e.g. verifier setup notes, shown in each report
+        self._crm = crm  # MARKEYE-85: a write-only view, best-effort
         self._store = store
         self._mailer = mailer
         # sandbox relaxations are unlocked by the SandboxMailer type only, never by a flag
@@ -358,9 +363,11 @@ class Sender:
                     report.sent.append(did)  # the mailer accepted it
                     report.error = (f"sent {did} but could not record it "
                                     f"({type(exc).__name__}): set sent_at by hand")  # fmt: skip
+                    sync_crm(self._crm, self._store, founder, contacted_update(d.channel, now))
                     log.error("send_record_failed_stopping", extra={"error": type(exc).__name__})
                     return report  # the claim stays: the next run blocks this draft
                 if founder.id:
                     self._store.mark_stage(RecordKind.FOUNDER, founder.id, Stage.SEND)
                 report.sent.append(did)
+                sync_crm(self._crm, self._store, founder, contacted_update(d.channel, now))
         return report

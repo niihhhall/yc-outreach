@@ -64,6 +64,7 @@ class ProvidersConfig(_Strict):
     notifier: NonEmpty
     gate: Literal["rules", "jev"]
     replies: Literal["rules", "jev"] = "rules"  # reply triage: keyword rules, or rules + Jev
+    crm: Literal["none", "attio"] = "none"  # MARKEYE-85: write-only CRM view, off by default
     company_directory: Literal["yc_oss"] = "yc_oss"
 
 

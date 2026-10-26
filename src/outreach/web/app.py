@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, Response
 
 from outreach.actions.track import Tracker
+from outreach.adapters.crm import CRM
 from outreach.adapters.judge import ReplyClassifier
 from outreach.adapters.mailer import InboxReader, Notifier
 from outreach.adapters.state import StateStore
@@ -65,6 +66,7 @@ def create_app(
     notifier: Notifier | None = None,
     slack_update: SlackUpdate | None = None,
     slack_views: SlackViews | None = None,
+    crm: CRM | None = None,
 ) -> FastAPI:
     env = env or EnvSettings()
     cfg = cfg or load_config(env.OUTREACH_CONFIG_DIR)
@@ -81,7 +83,8 @@ def create_app(
     # Only `human` alerts here: founder_sequence already alerts on interested and referral.
     tracker = Tracker(store, inbox, cfg.guardrails, sender_address=settings.inbox, now=clock,
                       classifier=classifier, min_confidence=cfg.settings.jev.reply_min_confidence,
-                      notifier=notifier, alert_classes=WEBHOOK_ALERT_CLASSES)  # fmt: skip
+                      notifier=notifier, alert_classes=WEBHOOK_ALERT_CLASSES,
+                      crm=crm or factory.build_crm(cfg, env))  # fmt: skip
 
     def unix() -> float:
         return clock().timestamp()

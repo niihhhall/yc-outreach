@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import httpx
 
+from outreach.adapters.crm import CRM
 from outreach.adapters.email import EmailFinder, Verifier
 from outreach.adapters.judge import Judge, ReplyClassifier
 from outreach.adapters.llm import LLM
@@ -23,6 +25,7 @@ from outreach.sandbox.policy import sandbox_ledger_on, sandbox_target
 from outreach.sandbox.recording import RecordingStore
 from outreach.services.agentmail import AgentMailMailer
 from outreach.services.airtable import AirtableStore
+from outreach.services.attio import AttioCRM
 from outreach.services.brightdata import BrightDataSerp, BrightDataUnlocker
 from outreach.services.budget import DailyBudget
 from outreach.services.exa import ExaSearch
@@ -45,6 +48,8 @@ from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
 
 log = logging.getLogger(__name__)
+_CRM_CACHE: dict[tuple[str, bool], AttioCRM] = {}
+_CRM_LOCK = threading.Lock()
 
 
 def build_raw_store(cfg: AppConfig, env: EnvSettings) -> Store:
@@ -246,6 +251,24 @@ def build_notifier(env: EnvSettings) -> Notifier:
     else:
         notifier = StdoutNotifier()
     return _sandboxed(env, notifier)
+
+
+def build_crm(cfg: AppConfig, env: EnvSettings) -> CRM | None:
+    """providers.crm: attio -> the Attio view (ATTIO_API_KEY), else None. In sandbox mode every
+    entry is marked `sandbox`. With the local undo ledger on, the CRM is off: its writes could
+    not be undone by `outreach sandbox cleanup`."""
+    if cfg.settings.providers.crm != "attio":
+        return None
+    sandbox = sandbox_target(env) is not None
+    if sandbox and sandbox_ledger_on(env):  # off: the key is not needed
+        log.warning("crm_off_sandbox_ledger")
+        return None
+    env.require("ATTIO_API_KEY")
+    key = (env.value("ATTIO_API_KEY") or "", sandbox)
+    with _CRM_LOCK:  # one client (one connection pool) per process, reused by every run
+        if key not in _CRM_CACHE:
+            _CRM_CACHE[key] = AttioCRM(key[0], sandbox=sandbox)
+        return _CRM_CACHE[key]
 
 
 def build_error_notifier(env: EnvSettings) -> Notifier | None:

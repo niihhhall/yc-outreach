@@ -50,11 +50,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final, Literal
 
+from outreach.actions.crm_sync import sync_crm
+from outreach.adapters.crm import CRM
 from outreach.adapters.judge import ReplyClassifier
 from outreach.adapters.mailer import InboxMessage, InboxMessageBody, InboxReader, Notifier
 from outreach.adapters.state import StateStore
 from outreach.adapters.store import Store
 from outreach.config import GuardrailsConfig
+from outreach.domain.crm import bounce_update, reply_update
 from outreach.domain.enums import Channel, EmailStatus, EventType, SuppressionReason
 from outreach.domain.models import Draft, Event, Founder, identity_hashes, suppression_for
 from outreach.domain.pitch import role_group
@@ -169,6 +172,7 @@ class Tracker:
         min_confidence: float = 0.6,
         notifier: Notifier | None = None,
         alert_classes: Iterable[str] = (),
+        crm: CRM | None = None,
     ) -> None:
         """`classifier` (providers.replies: jev) refines the keyword class of a matched
         founder's reply (see merge_reply_class); a rules opt-out never reaches it.
@@ -183,6 +187,7 @@ class Tracker:
         self._min_confidence = max(min_confidence, MIN_CONFIDENCE)  # never looser
         self._notifier = notifier
         self._alert_classes = frozenset(alert_classes)
+        self._crm = crm  # MARKEYE-85: written after each new event, best-effort
 
     def _load_cursor(self) -> _Cursor | None:
         """The stored cursor for this inbox, or None (then the scan starts at the earliest
@@ -303,6 +308,7 @@ class Tracker:
                                     payload_ref=payload_ref, sent_message_id=cited,
                                     at=at))  # fmt: skip
         report.bounces += 1
+        sync_crm(self._crm, self._store, founder, bounce_update())
 
     def _process(
         self, m: InboxMessage, idx: _Index, report: SyncReport,
@@ -371,6 +377,7 @@ class Tracker:
         log.info("reply_recorded", extra={"reply_class": cls, "founder_id": founder.id,
                                           "stage": "triage"})  # fmt: skip
         self._alert(cls, founder)
+        sync_crm(self._crm, self._store, founder, reply_update(cls, at))
         return Triage("reply", founder.id, founder.company_id, cls, stop, retry_on)
 
     def _refine(self, rules_cls: str, text: str, founder: Founder) -> str:
