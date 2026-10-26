@@ -10,7 +10,7 @@ NS = "yc-outreach.ujpgd"
 
 
 def test_failure_kinds() -> None:
-    assert FAILURE_KINDS == frozenset({"stage_failed", "send_stopped"})
+    assert frozenset({"stage_failed", "send_stopped"}) == FAILURE_KINDS
 
 
 def test_error_classes_in_detail_order_without_duplicates() -> None:
@@ -24,9 +24,11 @@ def test_error_classes_ignore_unknown_words() -> None:
 
 
 def test_every_hint_is_one_plain_line() -> None:
-    assert "StageFailed" in FIX_HINTS and "AuthError" in FIX_HINTS
+    assert "StageFailed" in FIX_HINTS
+    assert "AuthError" in FIX_HINTS
     for name, hint in FIX_HINTS.items():
-        assert hint and "\n" not in hint, name
+        assert hint, name
+        assert "\n" not in hint, name
         assert find_dashes(hint) == [], name
 
 
