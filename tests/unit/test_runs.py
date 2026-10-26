@@ -228,3 +228,25 @@ def test_a_failing_run_write_never_breaks_the_stage(caplog: pytest.LogCaptureFix
                         lambda: StageResult(ok=True), company_id=cid)  # fmt: skip
     assert res.ok
     assert any(rec.getMessage() == "run_record_failed" for rec in caplog.records)
+
+
+# ---------- outreach failures --since ----------
+
+
+@pytest.mark.parametrize(
+    ("text", "delta"),
+    [("1d", timedelta(days=1)), ("12h", timedelta(hours=12)), ("30m", timedelta(minutes=30)),
+     ("2w", timedelta(weeks=2)), (" 3D ", timedelta(days=3))],
+)  # fmt: skip
+def test_parse_since(text: str, delta: timedelta) -> None:
+    from outreach.domain.runs import parse_since
+
+    assert parse_since(text) == delta
+
+
+@pytest.mark.parametrize("text", ["", "d", "1", "0d", "-1d", "1y", "99999d"])
+def test_parse_since_rejects(text: str) -> None:
+    from outreach.domain.runs import parse_since
+
+    with pytest.raises(ValueError, match="since"):
+        parse_since(text)

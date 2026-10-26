@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from outreach.domain.enums import RunStatus, Stage
@@ -21,6 +21,20 @@ DEFAULT_CLASS: Final = "StageFailed"
 EMAIL_MASK: Final = "[email]"
 _EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+")
 _LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
+
+
+_SINCE = re.compile(r"^(\d{1,4})([mhdw])$")
+_UNITS: Final = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+SINCE_MAX: Final = timedelta(days=366)
+
+
+def parse_since(text: str) -> timedelta:
+    """`30m`, `12h`, `1d`, `2w` -> timedelta (at most a year). ValueError names `since`."""
+    m = _SINCE.match(text.strip().lower())
+    delta = timedelta(**{_UNITS[m.group(2)]: int(m.group(1))}) if m else None
+    if delta is None or delta <= timedelta(0) or delta > SINCE_MAX:
+        raise ValueError(f"since must look like 30m, 12h, 1d or 2w (got {text!r})")
+    return delta
 
 
 def make_run_key(record_id: str, stage: Stage, at: datetime) -> str:
