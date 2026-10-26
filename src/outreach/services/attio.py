@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 API_URL: Final = "https://api.attio.com/v2"
 VENDOR: Final = "attio"
 LIST: Final = "founder_outreach"
+ENTRY_PAGE: Final = 500
 
 
 def _name_parts(name: str) -> dict[str, str]:
@@ -51,6 +52,9 @@ class AttioCRM:
         self._policy = policy or RetryPolicy()
         self._limiter = limiter or RateLimiter(rate=5.0)
         self._sleep = sleep
+
+    def close(self) -> None:
+        self._client.close()
 
     # ---------- transport ----------
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -121,14 +125,26 @@ class AttioCRM:
             values["twitter"] = f.x_handle
         return self._create("people", values)
 
+    def _existing_entry(self, person_id: str) -> str | None:
+        """The person's founder_outreach entry, read page by page (other lists too)."""
+        offset = 0
+        while True:
+            page = self._call("GET", f"/objects/people/records/{person_id}/entries"
+                              f"?limit={ENTRY_PAGE}&offset={offset}").get("data") or []  # fmt: skip
+            for e in page:
+                if e.get("list_api_slug") == LIST:
+                    return str(e["entry_id"])
+            if len(page) < ENTRY_PAGE:
+                return None
+            offset += ENTRY_PAGE
+
     def _entry(self, person_id: str, update: CrmUpdate) -> None:
         values = update.entry_values(sandbox=self._sandbox)
-        listed = self._call("GET", f"/objects/people/records/{person_id}/entries")
-        for e in listed.get("data") or []:
-            if e.get("list_api_slug") == LIST:
-                self._call("PATCH", f"/lists/{LIST}/entries/{e['entry_id']}",
-                           {"data": {"entry_values": values}})  # fmt: skip
-                return
+        entry_id = self._existing_entry(person_id)
+        if entry_id is not None:
+            self._call("PATCH", f"/lists/{LIST}/entries/{entry_id}",
+                       {"data": {"entry_values": values}})  # fmt: skip
+            return
         self._call("POST", f"/lists/{LIST}/entries", {"data": {
             "parent_record_id": person_id, "parent_object": "people", "entry_values": values,
         }})  # fmt: skip
