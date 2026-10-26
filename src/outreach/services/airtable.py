@@ -466,16 +466,30 @@ class AirtableStore:
         existing = self.find_event_by_payload_ref(e.payload_ref)
         if existing is not None:  # recorded already: returned untouched, nothing written
             return existing
-        # Only a row nobody has written yet; a racing writer is merged into one row.
+        return self.insert_event(e)[0]
+
+    def insert_event(self, e: Event) -> tuple[Event, bool]:
+        """Upsert on payload_ref; True when this call created the row (createdRecords).
+
+        Airtable has no unique constraint, so two writers that both missed the lookup above
+        both upsert: one row is kept, and the later writer's fields win on it. Both describe
+        the same inbox message (same founder, id and time), so only the class can differ; a
+        lost race is logged (`event_upsert_merged`) for the operator to check."""
+        if not e.payload_ref:
+            return self._create(e), True
         body = self._request("PATCH", TABLES[Event], json={
             "performUpsert": {"fieldsToMergeOn": ["payload_ref"]},
             "records": [{"fields": to_fields(e, for_update=False)}],
         })  # fmt: skip
-        return from_record(Event, body["records"][0])
+        saved = from_record(Event, body["records"][0])
+        created = saved.id in (body.get("createdRecords") or [])
+        if not created:
+            log.warning("event_upsert_merged", extra={"event_id": saved.id})
+        return saved, created
 
     def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
         """The event recorded for this inbox message or webhook event id (any founder)."""
-        if not payload_ref or len(payload_ref) > MAX_MESSAGE_ID:
+        if not payload_ref:
             return None
         rows = self._parse_rows(Event, self._list("events", f"{{payload_ref}}={q(payload_ref)}"))
         return rows[0] if rows else None

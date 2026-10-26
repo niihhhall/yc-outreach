@@ -50,8 +50,14 @@ class RecordingStore:
         create: Callable[[], R],
         delete: Callable[[str], None],
         match: dict[str, Any] | None = None,
+        *,
+        insert: Callable[[], tuple[R, bool]] | None = None,
     ) -> R:
         """Write-ahead create: pending entry, inner create, then the create entry.
+
+        `insert` (instead of `create`) also says whether this call created the row: a row
+        another writer created first is returned without a ledger entry, so cleanup never
+        deletes it (MARKEYE-82).
 
         The pending entry stays when the inner create fails or is interrupted (the row may
         exist without an id we know); cleanup resolves it. When the create entry cannot be
@@ -62,9 +68,12 @@ class RecordingStore:
         except Exception as exc:  # nothing was created
             log.error("sandbox_ledger_write_failed", extra={"error": type(exc).__name__})
             raise GuardrailError(("sandbox_ledger_write_failed",)) from exc
-        saved = create()
+        saved, created = insert() if insert is not None else (create(), True)
         if saved.id is None:  # never from a real store; the pending entry stays
             raise GuardrailError(("sandbox_record_without_id",))
+        if not created:  # another writer's row: not ours to undo
+            self._ledger.remove({pending.seq})
+            return saved
         try:
             self._ledger.replace(pending.seq, id=saved.id)
         except BaseException as exc:
@@ -169,7 +178,21 @@ class RecordingStore:
             existing = inner.find_event_by_payload_ref(e.payload_ref)
             if existing is not None:
                 return existing
-        return self._created("events", lambda: inner.add_event(e), inner.delete_event)
+        return self._created("events", lambda: inner.add_event(e), inner.delete_event,
+                             insert=lambda: inner.insert_event(e))  # fmt: skip
+
+    def insert_event(self, e: Event) -> tuple[Event, bool]:
+        inner = self._inner
+        holder: list[bool] = []
+
+        def insert() -> tuple[Event, bool]:
+            saved, created = inner.insert_event(e)
+            holder.append(created)
+            return saved, created
+
+        saved = self._created("events", lambda: inner.add_event(e), inner.delete_event,
+                              insert=insert)  # fmt: skip
+        return saved, bool(holder and holder[0])
 
     def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
         return self._inner.find_event_by_payload_ref(payload_ref)

@@ -732,3 +732,17 @@ def test_list_drafts_limit_zero_reads_nothing() -> None:
     rec = Recorder()
     assert store_with(rec).list_drafts(limit=0) == []
     assert rec.requests == []
+
+
+def test_insert_event_reads_created_from_the_upsert_answer() -> None:
+    """PR 30 round 2: the upsert says whether this call created the row."""
+
+    def lost(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}],
+                   "createdRecords": [], "updatedRecords": ["recEVENT000000001"]})  # fmt: skip
+
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    _, created = store_with(Recorder(lost)).insert_event(e)
+    assert created is False

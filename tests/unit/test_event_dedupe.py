@@ -92,3 +92,41 @@ def test_sandbox_never_writes_over_a_pre_existing_event() -> None:
     assert got == real
     assert raw.find_event_by_payload_ref("<m1@example.com>") == real
     assert ledger.entries() == []
+
+
+# ---------- review round 2 (PR 30): races on a brand-new payload_ref ----------
+
+
+def test_insert_event_reports_who_created_the_row() -> None:
+    store = InMemoryStore()
+    first, created = store.insert_event(reply())
+    again, created_again = store.insert_event(reply().model_copy(update={"reply_class": "x"}))
+    assert (created, created_again) == (True, False)
+    assert again == first
+
+
+def test_sandbox_never_ledgers_a_row_another_writer_created_first() -> None:
+    """Macroscope High / CodeRabbit Major: the lookup misses, another writer inserts, the
+    sandbox's insert loses: nothing is ledgered, so cleanup cannot delete the real row."""
+    raw = InMemoryStore()
+    ledger = SandboxLedger(InMemoryStateStore())
+    store = RecordingStore(raw, ledger)
+    real_insert = raw.insert_event
+
+    def racing_insert(e: Event) -> tuple[Event, bool]:
+        real_insert(e.model_copy(update={"founder_id": "recOTHERFOUNDER01"}))  # the other writer
+        return real_insert(e)
+
+    raw.find_event_by_payload_ref = lambda _ref: None  # type: ignore[method-assign]  # the miss
+    raw.insert_event = racing_insert  # type: ignore[method-assign]
+    got = store.add_event(reply())
+    assert got.founder_id == "recOTHERFOUNDER01"
+    assert ledger.entries() == []
+
+
+def test_long_payload_refs_are_still_found() -> None:
+    """CodeRabbit Minor: inbox message ids have no length limit here."""
+    store = InMemoryStore()
+    ref = "<" + "a" * 1200 + "@example.com>"
+    saved = store.add_event(reply(ref))
+    assert store.find_event_by_payload_ref(ref) == saved

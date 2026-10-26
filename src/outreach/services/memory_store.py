@@ -196,19 +196,24 @@ class InMemoryStore:
     def add_event(self, e: Event) -> Event:
         """Same rule as AirtableStore: one row per payload_ref, a known one is returned
         untouched (MARKEYE-82)."""
+        return self.insert_event(e)[0]
+
+    def insert_event(self, e: Event) -> tuple[Event, bool]:
+        """(event, True) when this call created the row; a known payload_ref is returned
+        untouched with False. Atomic under the store lock."""
         if not e.payload_ref:
-            return self._create(self._events, e)
+            return self._create(self._events, e), True
         with self._lock:
             for existing in self._events.values():
                 if existing.payload_ref == e.payload_ref:
-                    return existing.model_copy(deep=True)
+                    return existing.model_copy(deep=True), False
             rid = new_record_id()
             stored = e.model_copy(deep=True, update={"id": rid})
             self._events[rid] = stored
-            return stored.model_copy(deep=True)
+            return stored.model_copy(deep=True), True
 
     def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
-        if not payload_ref or len(payload_ref) > MAX_MESSAGE_ID:
+        if not payload_ref:
             return None
         for e in self._events.values():
             if e.payload_ref == payload_ref:
