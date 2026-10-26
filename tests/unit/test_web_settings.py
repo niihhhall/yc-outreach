@@ -137,6 +137,20 @@ def test_signal_failures_raise_signal_error(error: BaseException) -> None:
     assert str(info.value) == type(error).__name__
 
 
+def test_rpc_timeout_is_handled_by_its_own_clause() -> None:
+    """MARKEYE-82 item 4: a timeout or cancel is never read as a missing workflow, even if a
+    later SDK makes it an RPCError with status NOT_FOUND."""
+
+    class FutureTimeout(RPCTimeoutOrCancelledError, RPCError):  # type: ignore[misc]
+        def __init__(self) -> None:
+            RPCError.__init__(self, "timeout", RPCStatusCode.NOT_FOUND, b"")
+
+    assert not issubclass(RPCTimeoutOrCancelledError, RPCError)  # today: not a subclass
+    s = signaler(FakeClient(FutureTimeout()), [])
+    with pytest.raises(SignalError, match="FutureTimeout"):
+        asyncio.run(s.signal("wf", "reply", "x", timeout=1.0))
+
+
 def test_signal_times_out() -> None:
     class Slow(FakeClient):
         def get_workflow_handle(self, workflow_id: str) -> Any:

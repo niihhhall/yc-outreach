@@ -67,10 +67,12 @@ class TemporalSignaler:
                     await handle.signal(name, rpc_timeout=rpc_timeout)
                 else:
                     await handle.signal(name, arg, rpc_timeout=rpc_timeout)
+        # Timeouts first: in temporalio today RPCTimeoutOrCancelledError is not an RPCError,
+        # but this order stays correct if a later SDK makes it one (MARKEYE-82 item 4).
+        except (RPCTimeoutOrCancelledError, TimeoutError, TemporalConnectError) as exc:
+            raise SignalError(type(exc).__name__) from None
         except RPCError as exc:
             if exc.status == RPCStatusCode.NOT_FOUND:
                 return SignalResult.NO_WORKFLOW
-            raise SignalError(type(exc).__name__) from None
-        except (RPCTimeoutOrCancelledError, TimeoutError, TemporalConnectError) as exc:
             raise SignalError(type(exc).__name__) from None
         return SignalResult.SENT
