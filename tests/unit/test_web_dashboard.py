@@ -140,3 +140,36 @@ def test_memory_store_list_drafts_honours_limit() -> None:
         store.create_draft(make_draft(id=None, founder_id=f.id, channel=ch, subject=subject))
     assert len(store.list_drafts(limit=2)) == 2
     assert len(store.list_drafts()) == 3
+
+
+@pytest.mark.parametrize("error", [ValueError("bad id"), "validation"])
+def test_a_broken_company_row_never_fails_the_dashboard(error: Any) -> None:
+    """Alex P1 / CodeRabbit on PR 30: a blank or malformed company falls back to its id."""
+    from zoneinfo import ZoneInfo
+
+    from pydantic import ValidationError
+
+    from outreach.domain import Company
+    from outreach.web import dashboard
+
+    store = seeded()
+
+    def broken(_cid: str) -> Any:
+        if error == "validation":
+            try:
+                Company.model_validate({"name": ""})
+            except ValidationError as exc:
+                raise exc from None
+        raise error
+
+    store.get_company = broken  # type: ignore[method-assign]
+    rows = dashboard.collect_rows(store, ZoneInfo("Asia/Kolkata"), NOW)
+    assert rows
+    assert all(r.company.startswith("rec") for r in rows)
+
+
+def test_memory_store_limit_zero_is_empty() -> None:
+    store = InMemoryStore()
+    f = store.create_founder(make_founder(id=None))
+    store.create_draft(make_draft(id=None, founder_id=f.id))
+    assert store.list_drafts(limit=0) == []

@@ -86,7 +86,9 @@ def collect_rows(store: Store, tz: ZoneInfo, now: datetime) -> list[Row]:
         if f.company_id not in names:
             try:
                 names[f.company_id] = store.get_company(f.company_id).name
-            except NotFoundError:
+            except (NotFoundError, ValueError) as exc:  # ValidationError is a ValueError
+                # A missing, blank or malformed company row shows its id, never a 500.
+                log.warning("dashboard_company_unreadable", extra={"error": type(exc).__name__})
                 names[f.company_id] = f.company_id
         rows.append(Row(
             company=names.get(f.company_id, f.company_id), founder=f.name,
