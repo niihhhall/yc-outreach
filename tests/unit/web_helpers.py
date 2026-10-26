@@ -185,6 +185,7 @@ class Web:
         store: InMemoryStore | None = None,
         state: InMemoryStateStore | None = None,
         now: Callable[[], datetime] = lambda: NOW,
+        crm: Any = None,
     ) -> None:
         self.store = store or InMemoryStore()
         self.state = state or InMemoryStateStore()
@@ -195,7 +196,7 @@ class Web:
         self.app = create_app(cfg, env, store=self.store, signaler=self.signaler,
                               inbox=self.inbox, state=self.state, now=now,
                               slack_update=self.slack_update,
-                              slack_views=self.slack_views)  # fmt: skip
+                              slack_views=self.slack_views, crm=crm)  # fmt: skip
         self.client = TestClient(_Draining(self.app), raise_server_exceptions=False)
 
 
