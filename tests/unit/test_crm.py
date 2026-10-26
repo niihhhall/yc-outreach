@@ -366,3 +366,30 @@ def test_create_app_takes_an_injected_crm(monkeypatch: pytest.MonkeyPatch) -> No
     fake = FakeCRM()
     web = Web(load_config(REPO_CONFIG), web_env(monkeypatch), crm=fake)
     assert web.app.state.deps.tracker._crm is fake
+
+
+def test_concurrent_records_create_one_company_and_person() -> None:
+    """Macroscope High on PR 31: find-then-create is serialized inside the process."""
+    import threading
+    import time as _time
+
+    fake = FakeAttio()
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/records/query"):
+            _time.sleep(0.02)  # widen the find/create window
+        return fake(request)
+
+    c = crm(slow)
+    start = threading.Barrier(4)
+
+    def go() -> None:
+        start.wait()
+        c.record(company(), founder(), contacted_update(Channel.EMAIL, AT))
+
+    threads = [threading.Thread(target=go) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (len(fake.companies), len(fake.people), len(fake.entries)) == (1, 1, 1)

@@ -9,6 +9,7 @@ or owner. One `founder_outreach` entry per person. Bodies are never logged.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Final
@@ -52,6 +53,7 @@ class AttioCRM:
         self._policy = policy or RetryPolicy()
         self._limiter = limiter or RateLimiter(rate=5.0)
         self._sleep = sleep
+        self._lock = threading.Lock()
 
     def close(self) -> None:
         self._client.close()
@@ -150,7 +152,11 @@ class AttioCRM:
         }})  # fmt: skip
 
     def record(self, company: Company, founder: Founder, update: CrmUpdate) -> None:
-        cid = self._company(company)
-        pid = self._person(founder, cid)
-        self._entry(pid, update)
+        """Find-then-create is serialized in this process (one client per process, see
+        factory.build_crm). Across processes it is not: the worker writes sends and the web
+        service writes webhook replies, which arrive after the send created the records."""
+        with self._lock:
+            cid = self._company(company)
+            pid = self._person(founder, cid)
+            self._entry(pid, update)
         log.info("crm_recorded", extra={"status": update.status})
