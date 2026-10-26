@@ -249,8 +249,21 @@ def test_run_stage_records_a_failed_result_with_class_and_clean_reason() -> None
                     company_id=cid)  # fmt: skip
     assert not res.ok
     (r,) = _rows(store)
-    assert (r.status, r.error_class, r.reason) == (
-        RunStatus.FAILED, "VendorError", "VendorError: 400 for [email]")  # fmt: skip
+    # Operator decision 2026-10-26: no free text in runs.reason, the class is enough.
+    assert (r.status, r.error_class, r.reason) == (RunStatus.FAILED, "VendorError", None)
+
+
+def test_a_none_result_is_a_failure_not_a_skip() -> None:
+    """Alex P2 on PR 29: fn() returning None is never recorded as a successful skip."""
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+
+    store, cid, fid = _founder_store()
+    with pytest.raises(AttributeError):
+        run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+                  lambda: None, company_id=cid)  # type: ignore[arg-type, return-value]  # fmt: skip
+    (r,) = _rows(store)
+    assert r.status is RunStatus.FAILED
 
 
 def test_founder_run_without_company_id_finds_the_company() -> None:

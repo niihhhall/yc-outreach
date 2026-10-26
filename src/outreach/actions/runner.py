@@ -1,7 +1,7 @@
 """Idempotent stage wrapper: key = record_id:stage; a finished stage is skipped on re-run.
 
 Every call also writes one run record (Store `add_run`, MARKEYE-91): stage, ids, ok, skipped
-or failed, error class, a clean short reason, attempt, duration and workflow id. Writing it is
+or failed, error class (never free text), attempt, duration and workflow id. Writing it is
 best-effort: a failed run write is logged and never changes the stage result.
 """
 
@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from outreach.adapters.store import Store
 from outreach.domain.enums import RecordKind, RunStatus, Stage
 from outreach.domain.models import RunRecord, StageResult
-from outreach.domain.runs import error_class_of, make_run_key, short_reason
+from outreach.domain.runs import error_class_of, make_run_key
 from outreach.domain.stages import check_stage_kind, idempotency_key, is_done
 from outreach.log import current_attempt, current_context, log_context
 
@@ -31,7 +31,6 @@ def _record(
     status: RunStatus,
     *,
     error_class: str | None = None,
-    reason: str | None = None,
 ) -> None:
     at = datetime.now(UTC)
     try:
@@ -41,7 +40,7 @@ def _record(
         store.add_run(RunRecord(
             run_key=make_run_key(record_id, stage, at), stage=stage,
             company_id=company_id, founder_id=ids["founder_id"], status=status,
-            error_class=error_class, reason=short_reason(reason), attempts=current_attempt(),
+            error_class=error_class, attempts=current_attempt(),
             duration_ms=max(0, round((time.monotonic() - started) * 1000)),
             workflow_id=current_context()["workflow_id"], at=at,
         ))  # fmt: skip
@@ -75,22 +74,26 @@ def run_stage(
         key = idempotency_key(record_id, stage)
         try:  # the stage lookup, the work and the stage write all count as the run
             done = is_done(store.get_stage(kind, record_id), stage)
-            result = None if done else fn()
-            if result is not None and result.ok:
-                store.mark_stage(kind, record_id, stage)
+            if done:
+                result = StageResult(ok=True, data={"skipped": True})
+            else:
+                result = fn()
+                if result.ok:
+                    store.mark_stage(kind, record_id, stage)
         except Exception as exc:  # class only: exception text comes from vendors and models
             _record(store, record_id, stage, ids, started, RunStatus.FAILED,
                     error_class=type(exc).__name__)  # fmt: skip
             raise
-        if result is None:
+        if done:
             log.info("stage_skipped", extra={"idempotency_key": key})
             _record(store, record_id, stage, ids, started, RunStatus.SKIPPED)
-            return StageResult(ok=True, data={"skipped": True})
+            return result
         if result.ok:
             log.info("stage_done", extra={"idempotency_key": key, "cost_usd": result.cost})
             _record(store, record_id, stage, ids, started, RunStatus.OK)
         else:
             log.error("stage_failed", extra={"idempotency_key": key, "error": result.error})
+            # Class only (operator, 2026-10-26): no free text reaches Airtable.
             _record(store, record_id, stage, ids, started, RunStatus.FAILED,
-                    error_class=error_class_of(result.error), reason=result.error)  # fmt: skip
+                    error_class=error_class_of(result.error))  # fmt: skip
         return result
