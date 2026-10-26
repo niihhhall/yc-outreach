@@ -154,7 +154,7 @@ class RunRecord(Record):
     founder_id: str | None = None
     status: RunStatus
     error_class: str | None = Field(default=None, max_length=80)
-    reason: str | None = Field(default=None, max_length=300)
+    reason: str | None = Field(default=None, max_length=200)  # = domain.runs.REASON_MAX
     attempts: int = Field(default=1, ge=1)
     duration_ms: int = Field(default=0, ge=0)
     workflow_id: str | None = None
