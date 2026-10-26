@@ -294,3 +294,75 @@ def test_attio_provider_needs_the_key_and_is_off_with_the_sandbox_ledger(
     assert built._sandbox is True
     ledgered = env_with(monkeypatch, ATTIO_API_KEY="k", SANDBOX_EMAIL="op@example.com")
     assert build_crm(cfg, ledgered) is None  # writes the undo ledger could not undo
+
+
+# ---------- review round 1 (PR 31) ----------
+
+
+def test_build_crm_reuses_one_client_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alex P1: one AttioCRM (one connection pool) per process, closable."""
+    from outreach.config import load_config
+    from outreach.services import factory
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    base = load_config(REPO_CONFIG)
+    providers = base.settings.providers.model_copy(update={"crm": "attio"})
+    cfg = base.model_copy(update={"settings": base.settings.model_copy(
+        update={"providers": providers})})  # fmt: skip
+    monkeypatch.setattr(factory, "_CRM_CACHE", {})
+    env = env_with(monkeypatch, ATTIO_API_KEY="k")
+    first, second = factory.build_crm(cfg, env), factory.build_crm(cfg, env)
+    assert first is second
+    assert isinstance(first, AttioCRM)
+    first.close()
+
+
+def test_a_disabled_crm_does_not_need_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alex P2: sandbox + undo ledger turns the CRM off before the key is required."""
+    from outreach.config import load_config
+    from outreach.services.factory import build_crm
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    base = load_config(REPO_CONFIG)
+    providers = base.settings.providers.model_copy(update={"crm": "attio"})
+    cfg = base.model_copy(update={"settings": base.settings.model_copy(
+        update={"providers": providers})})  # fmt: skip
+    assert build_crm(cfg, env_with(monkeypatch, SANDBOX_EMAIL="op@example.com")) is None
+
+
+def test_an_existing_entry_past_the_first_page_is_updated() -> None:
+    """Macroscope Medium: the person's entries are read page by page before a create."""
+    fake = FakeAttio()
+    c = crm(fake)
+    c.record(company(), founder(), contacted_update(Channel.EMAIL, AT))
+    real = fake.__call__
+    seen_offsets: list[str | None] = []
+
+    def paged(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/entries"):
+            offset = request.url.params.get("offset")
+            seen_offsets.append(offset)
+            if offset in (None, "0"):  # a full first page of other lists' entries
+                other = [{"list_api_slug": "other", "entry_id": f"x{i}"} for i in range(500)]
+                return httpx.Response(200, json={"data": other})
+        return real(request)
+
+    c2 = crm(paged)
+    c2.record(company(), founder(), reply_update("interested", AT))
+    assert len(fake.entries) == 1
+    (e,) = fake.entries.values()
+    assert e["status"] == "Interested"
+    assert seen_offsets == ["0", "500"]
+
+
+def test_create_app_takes_an_injected_crm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alex P2: the webhook CRM has an injection seam like every other dependency."""
+    from outreach.config import load_config
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.web_helpers import Web, web_env
+
+    fake = FakeCRM()
+    web = Web(load_config(REPO_CONFIG), web_env(monkeypatch), crm=fake)
+    assert web.app.state.deps.tracker._crm is fake

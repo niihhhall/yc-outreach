@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import httpx
 
@@ -47,6 +48,8 @@ from outreach.services.yc_oss import YcOssDirectory
 from outreach.services.yc_page import YCPageReader
 
 log = logging.getLogger(__name__)
+_CRM_CACHE: dict[tuple[str, bool], AttioCRM] = {}
+_CRM_LOCK = threading.Lock()
 
 
 def build_raw_store(cfg: AppConfig, env: EnvSettings) -> Store:
@@ -256,12 +259,16 @@ def build_crm(cfg: AppConfig, env: EnvSettings) -> CRM | None:
     not be undone by `outreach sandbox cleanup`."""
     if cfg.settings.providers.crm != "attio":
         return None
-    env.require("ATTIO_API_KEY")
     sandbox = sandbox_target(env) is not None
-    if sandbox and sandbox_ledger_on(env):
+    if sandbox and sandbox_ledger_on(env):  # off: the key is not needed
         log.warning("crm_off_sandbox_ledger")
         return None
-    return AttioCRM(env.value("ATTIO_API_KEY") or "", sandbox=sandbox)
+    env.require("ATTIO_API_KEY")
+    key = (env.value("ATTIO_API_KEY") or "", sandbox)
+    with _CRM_LOCK:  # one client (one connection pool) per process, reused by every run
+        if key not in _CRM_CACHE:
+            _CRM_CACHE[key] = AttioCRM(key[0], sandbox=sandbox)
+        return _CRM_CACHE[key]
 
 
 def build_error_notifier(env: EnvSettings) -> Notifier | None:
