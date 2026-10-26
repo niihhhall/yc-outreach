@@ -646,3 +646,58 @@ def test_delete_run() -> None:
     store_with(rec).delete_run("recRUN00000000001")
     assert rec.requests[0].method == "DELETE"
     assert str(rec.requests[0].url) == f"{ROOT}/runs/recRUN00000000001"
+
+
+# ---------- events are unique by payload_ref (MARKEYE-82 item 1) ----------
+
+
+def test_add_event_with_payload_ref_upserts_on_it() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}],
+                   "createdRecords": ["recEVENT000000001"], "updatedRecords": []})  # fmt: skip
+
+    rec = Recorder(answer)
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    out = store_with(rec).add_event(e)
+    assert out.id == "recEVENT000000001"
+    req = rec.requests[0]
+    assert req.method == "PATCH"
+    assert str(req.url) == f"{ROOT}/events"
+    body = rec.body()
+    assert body["performUpsert"] == {"fieldsToMergeOn": ["payload_ref"]}
+    assert body["records"][0]["fields"]["payload_ref"] == "<m1@example.com>"
+
+
+def test_add_event_twice_keeps_one_row() -> None:
+    rows: dict[str, dict[str, Any]] = {}
+
+    def upsert(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        key = sent["payload_ref"]
+        created = key not in rows
+        rows.setdefault(key, {"id": f"recEVENT00000000{len(rows) + 1}", "fields": sent})
+        rid = rows[key]["id"]
+        return ok({"records": [{"id": rid, "fields": sent}],
+                   "createdRecords": [rid] if created else [], "updatedRecords": [] if created else [rid]})  # fmt: skip # noqa: E501
+
+    rec = Recorder(upsert, upsert)
+    store = store_with(rec)
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    first, second = store.add_event(e), store.add_event(e)
+    assert first.id == second.id
+    assert len(rows) == 1
+
+
+def test_add_event_without_payload_ref_still_creates() -> None:
+    def echo(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}]})
+
+    rec = Recorder(echo)
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.ERROR, at=AT)
+    store_with(rec).add_event(e)
+    assert rec.requests[0].method == "POST"
+    assert "performUpsert" not in rec.body()

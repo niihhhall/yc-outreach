@@ -449,7 +449,16 @@ class AirtableStore:
 
     # ---------- events ----------
     def add_event(self, e: Event) -> Event:
-        return self._create(e)
+        """An event with a payload_ref (the inbox message id or webhook event id) is upserted
+        on that field (https://airtable.com/developers/web/api/update-multiple-records), so the
+        AgentMail webhook and `sync-replies` racing on one message leave one row (MARKEYE-82)."""
+        if not e.payload_ref:
+            return self._create(e)
+        body = self._request("PATCH", TABLES[Event], json={
+            "performUpsert": {"fieldsToMergeOn": ["payload_ref"]},
+            "records": [{"fields": to_fields(e, for_update=False)}],
+        })  # fmt: skip
+        return from_record(Event, body["records"][0])
 
     def list_events(self, founder_id: str) -> list[Event]:
         formula = f"{{founder_id}}={q(check_record_id(founder_id))}"

@@ -164,6 +164,10 @@ class RecordingStore:
     # ---------- events ----------
     def add_event(self, e: Event) -> Event:
         inner = self._inner
+        if e.payload_ref and e.founder_id:  # an upsert of a known row is not a sandbox create
+            for existing in inner.list_events(e.founder_id):
+                if existing.payload_ref == e.payload_ref:
+                    return inner.add_event(e)
         return self._created("events", lambda: inner.add_event(e), inner.delete_event)
 
     def list_events(self, founder_id: str) -> list[Event]:

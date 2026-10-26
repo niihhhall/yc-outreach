@@ -190,7 +190,19 @@ class InMemoryStore:
 
     # ---- events ----
     def add_event(self, e: Event) -> Event:
-        return self._create(self._events, e)
+        """Same rule as Airtable's upsert: one row per payload_ref (MARKEYE-82)."""
+        if not e.payload_ref:
+            return self._create(self._events, e)
+        with self._lock:
+            for rid, existing in self._events.items():
+                if existing.payload_ref == e.payload_ref:
+                    stored = e.model_copy(deep=True, update={"id": rid})
+                    self._events[rid] = stored
+                    return stored.model_copy(deep=True)
+            rid = new_record_id()
+            stored = e.model_copy(deep=True, update={"id": rid})
+            self._events[rid] = stored
+            return stored.model_copy(deep=True)
 
     def list_events(self, founder_id: str) -> list[Event]:
         return [
