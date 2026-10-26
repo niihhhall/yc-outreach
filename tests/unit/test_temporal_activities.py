@@ -916,3 +916,64 @@ def test_revise_timeout_covers_worst_llm_case(cfg: AppConfig) -> None:
     worst = 2 * per_call  # the redraft call and the gate's rewrite call
     assert REVISE_TIMEOUT.total_seconds() >= worst
     assert worst > ACTIVITY_TIMEOUT.total_seconds()  # the default 120 s would cut it
+
+
+# ---------- failure alerts (MARKEYE-91) ----------
+
+
+def _wf_env() -> ActivityEnvironment:
+    e = ActivityEnvironment()
+    e.info = dataclasses.replace(e.info, workflow_id="founder-sequence-recC",
+                                 workflow_namespace="yc-outreach.ujpgd")  # fmt: skip
+    return e
+
+
+class BrokenNotifier:
+    def post(self, text: str) -> None:
+        raise RuntimeError("slack down")
+
+
+@pytest.mark.parametrize("kind", ["stage_failed", "send_stopped"])
+def test_failure_alert_goes_to_the_error_channel_with_fix_and_link(
+    cfg: AppConfig, env: EnvSettings, kind: str
+) -> None:
+    main, errors = FakeNotifier(), FakeNotifier()
+    a = acts(cfg, env, InMemoryStore(), notifier=main, error_notifier=errors)
+    _wf_env().run(a.alert_operator, AlertInput(kind, "recC", "recF", "draft failed: VendorError"))
+    assert main.posts == []
+    [text] = errors.posts
+    assert text.startswith(f"[{kind}] company recC | founder recF | draft failed: VendorError\n")
+    assert "Fix (VendorError): " in text
+    assert text.endswith("/namespaces/yc-outreach.ujpgd/workflows/founder-sequence-recC")
+
+
+def test_failure_alert_without_error_channel_uses_the_main_channel(
+    cfg: AppConfig, env: EnvSettings
+) -> None:
+    main = FakeNotifier()
+    a = acts(cfg, env, InMemoryStore(), notifier=main, error_notifier=None)
+    _wf_env().run(a.alert_operator, AlertInput("stage_failed", "recC", detail="brief failed: X"))
+    [text] = main.posts
+    assert text.startswith("[stage_failed] company recC | brief failed: X\n")
+    assert "Temporal: " in text
+
+
+def test_failure_alert_falls_back_when_the_error_channel_fails(
+    cfg: AppConfig, env: EnvSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    main = FakeNotifier()
+    a = acts(cfg, env, InMemoryStore(), notifier=main, error_notifier=BrokenNotifier())
+    with caplog.at_level(logging.WARNING):
+        _wf_env().run(a.alert_operator, AlertInput("stage_failed", "recC", detail="x: AuthError"))
+    [text] = main.posts
+    assert "Fix (AuthError): " in text
+    assert any(r.getMessage() == "error_alert_failed" for r in caplog.records)
+
+
+def test_non_failure_alerts_never_go_to_the_error_channel(cfg: AppConfig, env: EnvSettings) -> None:
+    main, errors = FakeNotifier(), FakeNotifier()
+    a = acts(cfg, env, InMemoryStore(), notifier=main, error_notifier=errors)
+    for kind in ("reply", "review_blocked", "approval_needed"):
+        _wf_env().run(a.alert_operator, AlertInput(kind, "recC", "recF", "d"))
+    assert errors.posts == []
+    assert len(main.posts) == 3

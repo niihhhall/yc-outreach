@@ -37,6 +37,7 @@ from outreach.adapters.research import Researcher
 from outreach.adapters.store import Store
 from outreach.config import AppConfig, EnvSettings
 from outreach.domain.enums import Channel, ReviewStatus, Stage
+from outreach.domain.failures import FAILURE_KINDS, failure_text
 from outreach.domain.models import Company, Draft, Founder, StageResult
 from outreach.domain.review import (
     MAX_CHANGE_ROUNDS,
@@ -94,6 +95,7 @@ from outreach.workflows.contract import (
 )
 
 log = logging.getLogger(__name__)
+_UNSET: Any = object()  # error_notifier not given: build it from env on first use
 
 _EMAIL = re.compile(r"\S+@\S+")
 _MAX_ERROR = 300
@@ -201,6 +203,7 @@ class PipelineActivities:
         sender: Callable[[Store], Sender] | None = None,
         notifier: Notifier | None = None,
         reviser: Callable[[Store], Reviser] | None = None,
+        error_notifier: Notifier | None = _UNSET,
     ) -> None:
         self._cfg = cfg
         self._env = env
@@ -214,6 +217,7 @@ class PipelineActivities:
         self._sender = sender or self._build_sender
         self._reviser = reviser or self._build_reviser
         self._notifier = notifier
+        self._error_notifier = error_notifier  # _UNSET: built from env on first use
 
     # ---------- builders (same wiring as cli.get_*) ----------
 
@@ -291,6 +295,26 @@ class PipelineActivities:
             if self._notifier is None:
                 self._notifier = factory.build_notifier(self._env)
             return self._notifier
+
+    def error_notifier(self) -> Notifier | None:
+        """The failure alerts channel (SLACK_ERROR_CHANNEL), or None to use the main one."""
+        with self._store_lock:
+            if self._error_notifier is _UNSET:
+                self._error_notifier = factory.build_error_notifier(self._env)
+            return self._error_notifier
+
+    def _post_failure(self, inp: AlertInput) -> None:
+        info = activity.info()
+        text = failure_text(inp.kind, inp.company_id, inp.founder_id, inp.detail,
+                            info.workflow_id, info.workflow_namespace)  # fmt: skip
+        errors = self.error_notifier()
+        if errors is not None:
+            try:
+                errors.post(text)
+                return
+            except Exception as exc:  # the main channel still gets it
+                log.warning("error_alert_failed", extra={"error": type(exc).__name__})
+        self.notifier().post(text)
 
     # ---------- activities ----------
 
@@ -402,6 +426,9 @@ class PipelineActivities:
     def alert_operator(self, inp: AlertInput) -> None:
         """Ids, kind and reason codes only: never names, emails or bodies."""
         with _context("alert", inp.company_id, inp.founder_id):
+            if inp.kind in FAILURE_KINDS:
+                self._post_failure(inp)
+                return
             parts = [f"[{inp.kind}] company {inp.company_id}"]
             if inp.founder_id:
                 parts.append(f"founder {inp.founder_id}")

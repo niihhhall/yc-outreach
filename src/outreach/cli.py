@@ -792,6 +792,10 @@ def worker(
         check_worker_env(queue, cfg, env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
+    if not check:
+        from outreach.services import sentry
+
+        sentry.init_sentry(env, "worker")  # off without SENTRY_DSN
 
     async def main() -> str:
         client = await get_temporal_client(env)
@@ -833,10 +837,12 @@ def web(
 ) -> None:
     """Run the webhooks + dashboard service until Ctrl+C (Render: see docs/web.md).
     JSON logs go to stdout. Missing or bad secrets fail fast (exit 2, names only)."""
+    from outreach.services import sentry
     from outreach.web import create_app
 
     cfg, env = _load(config_dir)
     setup_logging(stream="stdout")
+    sentry.init_sentry(env, "web")  # before the app: a startup crash is reported too
     try:
         web_app = create_app(cfg, env)
     except ConfigError as exc:

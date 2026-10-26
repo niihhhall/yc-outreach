@@ -309,6 +309,8 @@ class EnvSettings(BaseSettings):
     SLACK_BOT_TOKEN: SecretStr | None = None
     SLACK_APPROVAL_CHANNEL: str | None = None
     SLACK_ERROR_CHANNEL: str | None = None
+    SENTRY_DSN: SecretStr | None = None  # Sentry error tracker (services/sentry.py)
+    SENTRY_AUTH_TOKEN: SecretStr | None = None  # laptop only: read Sentry issues, never on Render
     TYPESAFE_API_KEY: SecretStr | None = None
     TEMPORAL_ADDRESS: str | None = None
     TEMPORAL_NAMESPACE: str | None = None

@@ -28,6 +28,14 @@ SENDER = "ada@send.example.com"
 POSTAL = "1 Example Street, Example City 000000"
 
 
+@pytest.fixture(autouse=True)
+def _no_real_sentry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test ever starts the real Sentry client (a local .env may hold a real DSN)."""
+    import sentry_sdk
+
+    monkeypatch.setattr(sentry_sdk, "init", lambda **_kw: None)
+
+
 @pytest.fixture
 def config_dir(tmp_path: Path) -> Path:
     """Copy of the repo config the test may edit."""
