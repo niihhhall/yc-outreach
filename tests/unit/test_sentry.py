@@ -103,6 +103,17 @@ def test_scrub_keeps_only_safe_parts() -> None:
     assert "Hi Ada" not in repr(out)
 
 
+def test_scrub_leaves_a_logentry_without_message_alone() -> None:
+    """Alex P2 on PR 28: never write message=None into a logentry that had none."""
+    out = scrub_event({"logentry": {"formatted": "x", "params": ["ada@example.com"]}}, {})  # type: ignore[arg-type]
+    assert out == {"logentry": {"formatted": "x"}}
+
+
+def test_scrub_masks_formatted_logentry() -> None:
+    out = scrub_event({"logentry": {"message": "to %s", "formatted": "to ada@example.com"}}, {})  # type: ignore[arg-type]
+    assert out == {"logentry": {"message": "to %s", "formatted": f"to {EMAIL_MASK}"}}
+
+
 def test_scrub_survives_odd_shapes() -> None:
     assert scrub_event({}, {}) == {}
     assert scrub_event({"exception": {"values": None}, "request": None}, {}) is not None

@@ -61,7 +61,9 @@ def _scrub(event: dict[str, Any]) -> None:
     logentry = event.get("logentry")
     if isinstance(logentry, dict):
         logentry.pop("params", None)
-        logentry["message"] = _mask(logentry.get("message"))
+        for key in ("message", "formatted"):
+            if key in logentry:
+                logentry[key] = _mask(logentry[key])
     values = (event.get("exception") or {}).get("values") or []
     for exc in values if isinstance(values, list) else []:
         if not isinstance(exc, dict):
