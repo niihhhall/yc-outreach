@@ -755,6 +755,8 @@ def failures(
         last = r.last_at.strftime("%Y-%m-%d %H:%M UTC") if r.last_at else "?"
         print(f"\n{r.stage}  {r.error_class}  x{r.count}  last {last}")
         print(f"  companies: {', '.join(r.companies) or '-'}")
+        if r.founders:
+            print(f"  founders: {', '.join(r.founders)}")
         if r.last_reason:
             print(f"  last reason: {r.last_reason}")
         if r.fix:

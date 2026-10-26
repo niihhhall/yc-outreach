@@ -73,6 +73,7 @@ class FailureRow:
     error_class: str
     count: int = 0
     companies: list[str] = field(default_factory=list)
+    founders: list[str] = field(default_factory=list)
     last_at: datetime | None = None
     last_reason: str | None = None
 
@@ -84,14 +85,21 @@ class FailureRow:
 def failure_report(runs: Iterable[RunRecord]) -> list[FailureRow]:
     """Failed runs grouped by (stage, error class), first seen first."""
     rows: dict[tuple[str, str], FailureRow] = {}
+    seen: dict[tuple[str, str], tuple[dict[str, None], dict[str, None]]] = {}  # ordered sets
     for r in runs:
         if r.status is not RunStatus.FAILED:
             continue
         cls = r.error_class or DEFAULT_CLASS
-        row = rows.setdefault((r.stage, cls), FailureRow(r.stage, cls))
+        key = (r.stage, cls)
+        row = rows.setdefault(key, FailureRow(r.stage, cls))
+        companies, founders = seen.setdefault(key, ({}, {}))
         row.count += 1
-        if r.company_id and r.company_id not in row.companies:
-            row.companies.append(r.company_id)
+        if r.company_id:
+            companies[r.company_id] = None
+        if r.founder_id:
+            founders[r.founder_id] = None
         if row.last_at is None or r.at >= row.last_at:
             row.last_at, row.last_reason = r.at, r.reason
+    for key, row in rows.items():
+        row.companies, row.founders = list(seen[key][0]), list(seen[key][1])
     return list(rows.values())
