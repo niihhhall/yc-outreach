@@ -837,9 +837,8 @@ def web(
 ) -> None:
     """Run the webhooks + dashboard service until Ctrl+C (Render: see docs/web.md).
     JSON logs go to stdout. Missing or bad secrets fail fast (exit 2, names only)."""
-    from outreach.web import create_app
-
     from outreach.services import sentry
+    from outreach.web import create_app
 
     cfg, env = _load(config_dir)
     setup_logging(stream="stdout")
