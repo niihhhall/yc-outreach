@@ -131,6 +131,8 @@ services:
         sync: false
       - key: SENTRY_DSN           # error tracker, off when empty
         sync: false
+      - key: ATTIO_API_KEY        # CRM view for webhook replies (providers.crm: attio)
+        sync: false
       - key: WEBHOOK_SECRET       # Context.dev monitor webhook secret
         sync: false
       - key: DASHBOARD_USER

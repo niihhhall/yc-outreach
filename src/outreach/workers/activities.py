@@ -287,6 +287,7 @@ class PipelineActivities:
             store, factory.build_mailer(env), cfg.guardrails,
             sender_name=cfg.settings.copy_.sender_name, verifier=verifier,
             dns=factory.build_dns(), lock=factory.build_run_lock(), warnings=warnings,
+            crm=factory.build_crm(cfg, env),
         )  # fmt: skip
 
     def notifier(self) -> Notifier:

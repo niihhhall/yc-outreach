@@ -621,7 +621,7 @@ def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
     return Sender(
         get_store(cfg, env), factory.build_mailer(env), cfg.guardrails,
         sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
-        lock=factory.build_run_lock(), warnings=warnings,
+        lock=factory.build_run_lock(), warnings=warnings, crm=factory.build_crm(cfg, env),
     )  # fmt: skip
 
 
@@ -675,7 +675,8 @@ def get_tracker(cfg: AppConfig, env: EnvSettings, *, with_inbox: bool) -> Tracke
                    classifier=factory.build_reply_classifier(cfg, env) if with_inbox else None,
                    min_confidence=cfg.settings.jev.reply_min_confidence,
                    notifier=factory.build_notifier(env) if with_inbox else None,
-                   alert_classes=SYNC_ALERT_CLASSES)  # fmt: skip
+                   alert_classes=SYNC_ALERT_CLASSES,
+                   crm=factory.build_crm(cfg, env) if with_inbox else None)  # fmt: skip
 
 
 SYNC_ALERT_CLASSES = ("interested", "referral", "human")

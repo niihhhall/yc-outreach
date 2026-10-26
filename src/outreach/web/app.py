@@ -81,7 +81,8 @@ def create_app(
     # Only `human` alerts here: founder_sequence already alerts on interested and referral.
     tracker = Tracker(store, inbox, cfg.guardrails, sender_address=settings.inbox, now=clock,
                       classifier=classifier, min_confidence=cfg.settings.jev.reply_min_confidence,
-                      notifier=notifier, alert_classes=WEBHOOK_ALERT_CLASSES)  # fmt: skip
+                      notifier=notifier, alert_classes=WEBHOOK_ALERT_CLASSES,
+                      crm=factory.build_crm(cfg, env))  # fmt: skip
 
     def unix() -> float:
         return clock().timestamp()
