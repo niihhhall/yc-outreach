@@ -58,3 +58,39 @@ def test_failure_text_has_no_dashes() -> None:
     text = failure_text("stage_failed", "recC", "recF",
                         "a failed: " + " ".join(FIX_HINTS), WF, NS)  # fmt: skip
     assert find_dashes(text) == []
+
+
+# ---------- factory.build_error_notifier ----------
+
+
+def _env(**values: str) -> object:
+    from outreach.config import EnvSettings
+
+    return EnvSettings(_env_file=None, **values)  # type: ignore[call-arg]
+
+
+def test_error_notifier_needs_token_and_channel() -> None:
+    from outreach.services.factory import build_error_notifier
+
+    assert build_error_notifier(_env()) is None  # type: ignore[arg-type]
+    assert build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1")) is None  # type: ignore[arg-type]
+    assert build_error_notifier(_env(SLACK_ERROR_CHANNEL="C1")) is None  # type: ignore[arg-type]
+
+
+def test_error_notifier_posts_to_the_error_channel() -> None:
+    from outreach.services.factory import build_error_notifier
+    from outreach.services.notify import SlackNotifier
+
+    n = build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1", SLACK_ERROR_CHANNEL="C9",
+                                  SLACK_APPROVAL_CHANNEL="C1"))  # type: ignore[arg-type]  # fmt: skip
+    assert isinstance(n, SlackNotifier)
+    assert n._channel == "C9"
+
+
+def test_error_notifier_is_prefixed_in_sandbox() -> None:
+    from outreach.sandbox.mailer import SandboxNotifier
+    from outreach.services.factory import build_error_notifier
+
+    n = build_error_notifier(_env(SLACK_BOT_TOKEN="xoxb-1", SLACK_ERROR_CHANNEL="C9",
+                                  SANDBOX_EMAIL="op@example.com"))  # type: ignore[arg-type]  # fmt: skip
+    assert isinstance(n, SandboxNotifier)

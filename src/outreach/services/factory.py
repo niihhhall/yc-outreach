@@ -248,6 +248,15 @@ def build_notifier(env: EnvSettings) -> Notifier:
     return SandboxNotifier(notifier) if sandbox_target(env) is not None else notifier
 
 
+def build_error_notifier(env: EnvSettings) -> Notifier | None:
+    """Slack failure alerts channel (SLACK_ERROR_CHANNEL), or None when it is not set."""
+    token, channel = env.value("SLACK_BOT_TOKEN"), env.value("SLACK_ERROR_CHANNEL")
+    if not (token and channel):
+        return None
+    notifier: Notifier = SlackNotifier(token, channel)
+    return SandboxNotifier(notifier) if sandbox_target(env) is not None else notifier
+
+
 def _jev_client(cfg: AppConfig, env: EnvSettings, client: httpx.Client | None) -> JevClient:
     jev = cfg.settings.jev
     return JevClient(env.value("TYPESAFE_API_KEY"), model=jev.model, timeout_s=jev.timeout_s,
