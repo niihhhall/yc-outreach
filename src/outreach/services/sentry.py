@@ -39,7 +39,11 @@ def _path_only(url: Any) -> Any:
     if not isinstance(url, str):
         return url
     parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    host = parts.hostname or ""
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host  # no user:password@
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def scrub_event(raw: Event, _hint: Hint) -> Event | None:

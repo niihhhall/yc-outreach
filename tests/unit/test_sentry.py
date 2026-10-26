@@ -103,6 +103,15 @@ def test_scrub_keeps_only_safe_parts() -> None:
     assert "Hi Ada" not in repr(out)
 
 
+def test_scrub_drops_credentials_in_the_request_url() -> None:
+    """Alex P2 on PR 28: user:password@ in a URL never reaches Sentry."""
+    event = {
+        "request": {"method": "GET", "url": "https://user:secret@h.example:8443/dashboard?x=1"}
+    }
+    out = scrub_event(event, {})  # type: ignore[arg-type]
+    assert out == {"request": {"method": "GET", "url": "https://h.example:8443/dashboard"}}
+
+
 def test_scrub_leaves_a_logentry_without_message_alone() -> None:
     """Alex P2 on PR 28: never write message=None into a logentry that had none."""
     out = scrub_event({"logentry": {"formatted": "x", "params": ["ada@example.com"]}}, {})  # type: ignore[arg-type]
