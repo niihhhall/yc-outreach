@@ -55,6 +55,23 @@ def test_short_reason_masks_emails_and_caps_length() -> None:
     assert short_reason("  ") is None
 
 
+def test_short_reason_masks_dotless_emails() -> None:
+    """Alex P1 on PR 29: user@localhost style addresses are masked too."""
+    assert short_reason("to svc@internal and root@localhost") == "to [email] and [email]"
+
+
+def test_short_reason_masks_quoted_text_and_urls() -> None:
+    """CodeRabbit on PR 29: free text inside quotes and URLs never reach Airtable."""
+    out = short_reason("bad input 'Hi Ada, quick note' at https://x.example/p?q=1 \"Ada\"")
+    assert out == "bad input [text] at [url] [text]"
+
+
+def test_error_class_is_capped_to_the_model_limit() -> None:
+    """Alex P2 on PR 29: a huge leading token never breaks the run write."""
+    cls = error_class_of("A" + "b" * 200 + "Error: x")
+    assert len(cls) <= 80
+
+
 def test_short_reason_strips_dashes() -> None:
     out = short_reason("a \u2014 b \u2013 c")
     assert out is not None
@@ -194,6 +211,34 @@ def test_run_stage_records_a_failed_result_with_class_and_clean_reason() -> None
         RunStatus.FAILED, "VendorError", "VendorError: 400 for [email]")  # fmt: skip
 
 
+def test_run_stage_records_a_store_failure_around_the_stage() -> None:
+    """Macroscope High on PR 29: a failing get_stage or mark_stage is recorded too."""
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+    from outreach.errors import VendorError
+
+    store, cid, fid = _founder_store()
+
+    def down(*_a: Any) -> None:
+        raise VendorError("airtable", 503, "down", retryable=True)
+
+    store.mark_stage = down  # type: ignore[attr-defined]
+    with pytest.raises(VendorError):
+        run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+                  lambda: StageResult(ok=True), company_id=cid)  # fmt: skip
+    (r,) = _rows(store)
+    assert (r.status, r.error_class) == (RunStatus.FAILED, "VendorError")
+
+    store2, cid2, fid2 = _founder_store()
+    store2.get_stage = down  # type: ignore[attr-defined]
+    with pytest.raises(VendorError):
+        run_stage(store2, RecordKind.FOUNDER, fid2, Stage.DRAFT,  # type: ignore[arg-type]
+                  lambda: StageResult(ok=True), company_id=cid2)  # fmt: skip
+    (r2,) = _rows(store2)
+    assert r2.status is RunStatus.FAILED
+
+
 def test_run_stage_records_an_exception_and_reraises() -> None:
     from outreach.actions.runner import run_stage
     from outreach.domain.enums import RecordKind
@@ -207,7 +252,8 @@ def test_run_stage_records_an_exception_and_reraises() -> None:
     with pytest.raises(AuthError):
         run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT, boom, company_id=cid)  # type: ignore[arg-type]
     (r,) = _rows(store)
-    assert (r.status, r.error_class, r.reason) == (RunStatus.FAILED, "AuthError", "hunter 401")
+    # An exception's text comes from vendors and models: only its class is kept (CodeRabbit).
+    assert (r.status, r.error_class, r.reason) == (RunStatus.FAILED, "AuthError", None)
 
 
 def test_a_failing_run_write_never_breaks_the_stage(caplog: pytest.LogCaptureFixture) -> None:

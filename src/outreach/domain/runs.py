@@ -19,7 +19,11 @@ from outreach.domain.text import sanitize_dashes
 REASON_MAX: Final = 200
 DEFAULT_CLASS: Final = "StageFailed"
 EMAIL_MASK: Final = "[email]"
-_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+")
+CLASS_MAX: Final = 80  # RunRecord.error_class max_length
+# Any local@domain, dotless domains too (user@localhost).
+_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
+_URL = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")  # quoted text can be draft or vendor content
 _LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
 
 
@@ -48,17 +52,19 @@ def error_class_of(error: str | None) -> str:
     text = (error or "").strip()
     lead = _LEADING_CLASS.match(text)
     if lead:
-        return lead.group(1)
+        return lead.group(1)[:CLASS_MAX]
     known = error_classes(text)
     return known[0] if known else DEFAULT_CLASS
 
 
 def short_reason(text: str | None) -> str | None:
-    """Email addresses masked, dashes replaced, one line, at most REASON_MAX characters."""
+    """URLs, quoted text and email addresses masked, dashes replaced, one line, at most
+    REASON_MAX characters. Only for reasons the pipeline wrote; exception text is never kept."""
     if text is None or not text.strip():
         return None
-    clean = sanitize_dashes(_EMAIL.sub(EMAIL_MASK, " ".join(text.split())))
-    return clean[:REASON_MAX]
+    clean = _URL.sub("[url]", " ".join(text.split()))
+    clean = _EMAIL.sub(EMAIL_MASK, _QUOTED.sub("[text]", clean))
+    return sanitize_dashes(clean)[:REASON_MAX]
 
 
 @dataclass
