@@ -66,6 +66,17 @@ def test_short_reason_masks_quoted_text_and_urls() -> None:
     assert out == "bad input [text] at [url] [text]"
 
 
+def test_short_reason_keeps_contractions_and_possessives() -> None:
+    """Alex P1 on PR 29: apostrophes inside words are not quotes."""
+    assert short_reason("couldn't find the vendor's record") == "couldn't find the vendor's record"
+    assert short_reason("it's 'Hi Ada' here") == "it's [text] here"
+
+
+def test_reason_model_limit_matches_the_cap() -> None:
+    """Alex P2 on PR 29: the model bound and the domain cap are one number."""
+    assert RunRecord.model_fields["reason"].metadata[0].max_length == REASON_MAX
+
+
 def test_error_class_is_capped_to_the_model_limit() -> None:
     """Alex P2 on PR 29: a huge leading token never breaks the run write."""
     cls = error_class_of("A" + "b" * 200 + "Error: x")

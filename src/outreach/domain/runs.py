@@ -23,7 +23,9 @@ CLASS_MAX: Final = 80  # RunRecord.error_class max_length
 # Any local@domain, dotless domains too (user@localhost).
 _EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
 _URL = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
-_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")  # quoted text can be draft or vendor content
+# Quoted text can be draft or vendor content. A single quote counts only at a word edge, so
+# contractions and possessives (couldn't, vendor's) stay.
+_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"")
 _LEADING_CLASS = re.compile(r"^([A-Z][A-Za-z]+(?:Error|Failed|Stopped))\b")
 
 
