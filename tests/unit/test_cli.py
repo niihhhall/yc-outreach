@@ -722,6 +722,26 @@ def test_web_starts_sentry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert services == ["web"]
 
 
+def test_web_starts_sentry_before_the_app_is_built(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Alex P2 on PR 28: a crash while building the app must reach Sentry."""
+    import outreach.web
+
+    _web_env(monkeypatch, tmp_path)
+    services = _record_sentry(monkeypatch)
+    seen: list[list[str]] = []
+
+    def boom(*_a: Any, **_kw: Any) -> Any:
+        seen.append(list(services))
+        raise RuntimeError("startup crash")
+
+    monkeypatch.setattr(outreach.web, "create_app", boom)
+    result = runner.invoke(cli.app, ["web", *CFG])
+    assert isinstance(result.exception, RuntimeError)
+    assert seen == [["web"]]
+
+
 def test_worker_starts_sentry_but_check_does_not(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

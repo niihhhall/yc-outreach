@@ -839,15 +839,15 @@ def web(
     JSON logs go to stdout. Missing or bad secrets fail fast (exit 2, names only)."""
     from outreach.web import create_app
 
+    from outreach.services import sentry
+
     cfg, env = _load(config_dir)
     setup_logging(stream="stdout")
+    sentry.init_sentry(env, "web")  # before the app: a startup crash is reported too
     try:
         web_app = create_app(cfg, env)
     except ConfigError as exc:
         _fail(f"config error: {exc}", 2)
-    from outreach.services import sentry
-
-    sentry.init_sentry(env, "web")  # off without SENTRY_DSN
     # Render routes public traffic to 0.0.0.0:$PORT; binding only localhost would refuse it.
     run_web_server(web_app, "0.0.0.0", port)  # noqa: S104
 
