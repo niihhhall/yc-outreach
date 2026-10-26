@@ -59,6 +59,14 @@ class ReviewStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class RunStatus(StrEnum):
+    """One stage run (Airtable `runs.status`)."""
+
+    OK = "ok"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
 class EventType(StrEnum):
     REPLY = "reply"
     BOUNCE = "bounce"

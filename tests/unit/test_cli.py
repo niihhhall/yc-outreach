@@ -705,6 +705,49 @@ def test_web_runs_uvicorn_on_render_port(
     assert app.state.deps.settings.inbox == "ada@send.example.com"
 
 
+def test_failures_groups_by_stage_and_class(mem_store: InMemoryStore) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from outreach.domain.enums import RunStatus
+    from outreach.domain.models import RunRecord
+
+    now = datetime.now(UTC)
+
+    def add(stage: str, status: RunStatus, cls: str | None, company: str, ago: timedelta) -> None:
+        mem_store.add_run(RunRecord(run_key=f"{company}:{stage}:{ago}", stage=stage,
+                                    company_id=company, status=status, error_class=cls,
+                                    reason="llm 503" if cls else None, at=now - ago))  # fmt: skip
+
+    add("draft", RunStatus.FAILED, "VendorError", "recC1", timedelta(hours=1))
+    add("draft", RunStatus.FAILED, "VendorError", "recC2", timedelta(hours=2))
+    add("research", RunStatus.FAILED, "AuthError", "recC1", timedelta(hours=3))
+    add("draft", RunStatus.OK, None, "recC3", timedelta(hours=1))
+    add("brief", RunStatus.FAILED, "LLMParseError", "recC4", timedelta(days=3))  # too old
+    result = runner.invoke(cli.app, ["failures", "--since", "1d", *CFG])
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "3 failed stage runs in the last 1d" in out
+    assert "draft" in out
+    assert "VendorError" in out
+    assert "recC1, recC2" in out
+    assert "Fix: a vendor call failed after retries" in out
+    assert "AuthError" in out
+    assert "LLMParseError" not in out
+    assert "docs/troubleshooting.md" in out
+
+
+def test_failures_none(mem_store: InMemoryStore) -> None:
+    result = runner.invoke(cli.app, ["failures", *CFG])
+    assert result.exit_code == 0, result.output
+    assert "no failed stage runs in the last 1d" in result.output
+
+
+def test_failures_bad_since(mem_store: InMemoryStore) -> None:
+    result = runner.invoke(cli.app, ["failures", "--since", "soon", *CFG])
+    assert result.exit_code == 2
+    assert "since" in result.output
+
+
 def _record_sentry(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     from outreach.services import sentry
 

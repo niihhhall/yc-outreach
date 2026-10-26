@@ -31,6 +31,7 @@ from outreach.domain.models import (
     Event,
     Founder,
     Record,
+    RunRecord,
     Suppression,
     identity_hashes,
 )
@@ -60,6 +61,7 @@ TABLES: Final[dict[type[Record], str]] = {
     Draft: "drafts",
     Event: "events",
     Suppression: "suppressions",
+    RunRecord: "runs",
 }
 _RENAMES: Final[dict[type[Record], dict[str, str]]] = {Event: {"reply_class": "class"}}
 _LINKS: Final[dict[type[Record], tuple[str, str]]] = {
@@ -453,6 +455,16 @@ class AirtableStore:
         formula = f"{{founder_id}}={q(check_record_id(founder_id))}"
         return self._parse_rows(Event, self._list("events", formula))
 
+    # ---------- runs (MARKEYE-91: one row per stage run, ids and codes only) ----------
+    def add_run(self, r: RunRecord) -> RunRecord:
+        return self._create(r)
+
+    def list_runs(self, since: datetime) -> list[RunRecord]:
+        if since.tzinfo is None:
+            raise ValueError("since must be timezone-aware")
+        formula = f"IS_AFTER({{at}}, DATETIME_PARSE({q(_iso(since))}))"
+        return self._parse_rows(RunRecord, self._list("runs", formula))
+
     # ---------- suppressions ----------
     def add_suppression(self, s: Suppression) -> Suppression:
         return self._create(s)
@@ -534,6 +546,9 @@ class AirtableStore:
 
     def delete_event(self, id: str) -> None:
         self._delete(Event, id)
+
+    def delete_run(self, id: str) -> None:
+        self._delete(RunRecord, id)
 
     def delete_suppression(self, id: str) -> None:
         self._delete(Suppression, id)

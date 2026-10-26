@@ -977,3 +977,17 @@ def test_non_failure_alerts_never_go_to_the_error_channel(cfg: AppConfig, env: E
         _wf_env().run(a.alert_operator, AlertInput(kind, "recC", "recF", "d"))
     assert errors.posts == []
     assert len(main.posts) == 3
+
+
+def test_activity_context_carries_the_temporal_attempt() -> None:
+    from outreach.log import current_attempt
+
+    e = ActivityEnvironment()
+    e.info = dataclasses.replace(e.info, attempt=3)
+
+    def inside() -> int:
+        with activities_module._context("draft", "recC"):
+            return current_attempt()
+
+    assert e.run(inside) == 3
+    assert current_attempt() == 1

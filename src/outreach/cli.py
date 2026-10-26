@@ -725,6 +725,46 @@ def report(config_dir: ConfigDirOpt = None) -> None:
 
 
 @app.command()
+def failures(
+    since: Annotated[
+        str, typer.Option("--since", help="Window: 30m, 12h, 1d or 2w (default 1d).")
+    ] = "1d",
+    config_dir: ConfigDirOpt = None,
+) -> None:
+    """Failed stage runs grouped by stage and error class, with the fix (ids only)."""
+    from outreach.domain.failures import GUIDE
+    from outreach.domain.runs import failure_report, parse_since
+
+    try:
+        window = parse_since(since)
+    except ValueError as exc:
+        _fail(str(exc), 2)
+    cfg, env = _load(config_dir)
+    try:
+        runs = get_store(cfg, env).list_runs(datetime.now(UTC) - window)
+    except OutreachError as exc:
+        _fail(f"failures failed: {type(exc).__name__}: {exc}", 1)
+    rows = failure_report(runs)
+    label = since.strip().lower()
+    if not rows:
+        print(f"no failed stage runs in the last {label}")
+        return
+    total = sum(r.count for r in rows)
+    print(f"{total} failed stage runs in the last {label}, by stage and error class:")
+    for r in rows:
+        last = r.last_at.strftime("%Y-%m-%d %H:%M UTC") if r.last_at else "?"
+        print(f"\n{r.stage}  {r.error_class}  x{r.count}  last {last}")
+        print(f"  companies: {', '.join(r.companies) or '-'}")
+        if r.founders:
+            print(f"  founders: {', '.join(r.founders)}")
+        if r.last_reason:
+            print(f"  last reason: {r.last_reason}")
+        if r.fix:
+            print(f"  Fix: {r.fix}")
+    print(f"\nGuide: {GUIDE}")
+
+
+@app.command()
 def notify(config_dir: ConfigDirOpt = None) -> None:
     """Post the approval summary (Slack if configured, else here)."""
     cfg, env = _load(config_dir)

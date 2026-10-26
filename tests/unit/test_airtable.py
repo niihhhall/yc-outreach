@@ -578,3 +578,71 @@ def test_an_inconclusive_record_read_never_means_gone() -> None:
     )  # fmt: skip
     with pytest.raises(AuthError):
         store.delete_founder("recFOUNDER0000001")
+
+
+# ---------- runs (MARKEYE-91 PR 2) ----------
+
+
+def _run(**kw: Any) -> Any:
+    from outreach.domain.enums import RunStatus
+    from outreach.domain.models import RunRecord
+
+    base: dict[str, Any] = {
+        "run_key": "recFOUNDER0000001:draft:2026-10-21T08:00:00.000Z",
+        "stage": "draft",
+        "company_id": "recCOMPANY0000001",
+        "founder_id": "recFOUNDER0000001",
+        "status": RunStatus.FAILED,
+        "error_class": "VendorError",
+        "reason": "llm 503",
+        "attempts": 2,
+        "duration_ms": 1234,
+        "workflow_id": "founder-sequence-x",
+        "at": AT,
+    }
+    return RunRecord(**{**base, **kw})
+
+
+def test_add_run_writes_the_runs_table_with_plain_fields() -> None:
+    def echo(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recRUN00000000001", "fields": sent}]})
+
+    rec = Recorder(echo)
+    out = store_with(rec).add_run(_run())
+    assert out.id == "recRUN00000000001"
+    req = rec.requests[0]
+    assert req.method == "POST"
+    assert str(req.url) == f"{ROOT}/runs"
+    fields = rec.body()["records"][0]["fields"]
+    assert fields == {"run_key": "recFOUNDER0000001:draft:2026-10-21T08:00:00.000Z",
+                      "stage": "draft", "company_id": "recCOMPANY0000001",
+                      "founder_id": "recFOUNDER0000001", "status": "failed",
+                      "error_class": "VendorError", "reason": "llm 503", "attempts": 2,
+                      "duration_ms": 1234, "workflow_id": "founder-sequence-x",
+                      "at": "2026-10-21T08:00:00.000Z"}  # fmt: skip
+
+
+def test_list_runs_since_filters_on_at() -> None:
+    row = {"id": "recRUN00000000001", "fields": {
+        "run_key": "k", "stage": "draft", "status": "failed", "attempts": 1,
+        "duration_ms": 5, "at": "2026-10-21T08:00:00.000Z"}}  # fmt: skip
+    rec = Recorder(ok({"records": [row, {"id": "recRUN00000000002", "fields": {}}]}))
+    runs = store_with(rec).list_runs(AT)
+    assert [r.id for r in runs] == ["recRUN00000000001"]  # the blank row is skipped
+    assert rec.param("filterByFormula") == (
+        "IS_AFTER({at}, DATETIME_PARSE('2026-10-21T08:00:00.000Z'))"
+    )
+    assert str(rec.requests[0].url).startswith(f"{ROOT}/runs?")
+
+
+def test_list_runs_needs_an_aware_time() -> None:
+    with pytest.raises(ValueError, match="timezone"):
+        store_with(Recorder()).list_runs(datetime(2026, 10, 21))  # noqa: DTZ001
+
+
+def test_delete_run() -> None:
+    rec = Recorder(ok({"id": "recRUN00000000001", "deleted": True}))
+    store_with(rec).delete_run("recRUN00000000001")
+    assert rec.requests[0].method == "DELETE"
+    assert str(rec.requests[0].url) == f"{ROOT}/runs/recRUN00000000001"

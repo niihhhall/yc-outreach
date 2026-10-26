@@ -37,7 +37,7 @@ if sys.platform == "win32":
 else:
     import fcntl
 
-Table = Literal["companies", "founders", "drafts", "events", "suppressions"]
+Table = Literal["companies", "founders", "drafts", "events", "suppressions", "runs"]
 Op = Literal["create", "update", "pending_create"]
 Locker = Callable[[], AbstractContextManager[None]]
 RECORD_ID_PATTERN = r"^rec[A-Za-z0-9]{14}$"

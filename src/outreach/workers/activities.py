@@ -54,7 +54,7 @@ from outreach.domain.review import (
 )
 from outreach.domain.stages import is_done
 from outreach.errors import ConfigError, OutreachError
-from outreach.log import log_context
+from outreach.log import attempt_context, log_context
 from outreach.sandbox.policy import sandbox_target
 from outreach.services import factory
 from outreach.workers.errors import to_application_error
@@ -119,7 +119,7 @@ def _workflow_id() -> str | None:
 def _context(stage: str, company_id: str | None, founder_id: str | None = None) -> Iterator[None]:
     """JSON log context + exception mapping for one activity call."""
     with log_context(company_id=company_id, founder_id=founder_id, stage=stage,
-                     workflow_id=_workflow_id()):  # fmt: skip
+                     workflow_id=_workflow_id()), attempt_context(_attempt()):  # fmt: skip
         try:
             yield
         except OutreachError as exc:

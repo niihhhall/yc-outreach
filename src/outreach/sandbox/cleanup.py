@@ -84,7 +84,7 @@ def _get(store: Store, table: str, id: str) -> Record:
 def _deleter(store: Store, table: str) -> Callable[[str], None]:
     return {"companies": store.delete_company, "founders": store.delete_founder,
             "drafts": store.delete_draft, "events": store.delete_event,
-            "suppressions": store.delete_suppression}[table]  # fmt: skip
+            "suppressions": store.delete_suppression, "runs": store.delete_run}[table]  # fmt: skip
 
 
 def _updater(store: Store, rec: Record) -> None:

@@ -14,7 +14,7 @@ from outreach.domain.text import sanitize_dashes
 SANDBOX_PREFIX: Final = "[SANDBOX] "
 DEFAULT_SANDBOX_POSTAL: Final = "Sandbox test, not a real send"
 LEDGER_KEY: Final = "sandbox-ledger"  # StateStore key: .state/sandbox-ledger.json
-LEDGER_TABLES: Final = ("companies", "founders", "drafts", "events", "suppressions")
+LEDGER_TABLES: Final = ("companies", "founders", "drafts", "events", "suppressions", "runs")
 UPDATABLE_TABLES: Final = ("companies", "founders", "drafts")
 MAX_ADDRESS: Final = 254
 _ADDRESS = re.compile(r"[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
