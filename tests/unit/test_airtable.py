@@ -449,10 +449,11 @@ def test_find_draft_by_message_id_formula() -> None:
     assert hit.id == "recDRAFT000000001"
     assert rec.param("filterByFormula", 0) == "{message_id}='<a\\'b\\\\c@x>'"
     assert store.find_draft_by_message_id("<none@x>") is None
-    with pytest.raises(ValueError, match="message id"):
-        store.find_draft_by_message_id("")
-    with pytest.raises(ValueError, match="message id"):
-        store.find_draft_by_message_id("x" * 999)
+    # MARKEYE-82 item 3: an id that cannot be ours is None in every store, never an error,
+    # and costs no request.
+    assert store.find_draft_by_message_id("") is None
+    assert store.find_draft_by_message_id("x" * 999) is None
+    assert len(rec.requests) == 2
 
 
 def test_find_founders_by_email_formula() -> None:

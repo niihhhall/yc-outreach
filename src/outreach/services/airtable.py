@@ -438,9 +438,10 @@ class AirtableStore:
         return self._update(d)
 
     def find_draft_by_message_id(self, message_id: str) -> Draft | None:
-        """The draft we sent as `message_id` (first match), or None."""
+        """The draft we sent as `message_id` (first match), or None (also for an id no draft
+        could have: empty or over 998 chars, without a request)."""
         if not message_id or len(message_id) > MAX_MESSAGE_ID:
-            raise ValueError("message id must be 1 to 998 chars")
+            return None
         rows = self._parse_rows(Draft, self._list("drafts", f"{{message_id}}={q(message_id)}"))
         return rows[0] if rows else None
 

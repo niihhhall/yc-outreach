@@ -177,6 +177,8 @@ class InMemoryStore:
         return self._update(self._drafts, "draft", d)
 
     def find_draft_by_message_id(self, message_id: str) -> Draft | None:
+        if not message_id or len(message_id) > 998:  # same rule as AirtableStore
+            return None
         for d in self._drafts.values():
             if d.message_id and d.message_id == message_id:
                 return d.model_copy(deep=True)
