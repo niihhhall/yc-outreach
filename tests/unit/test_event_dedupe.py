@@ -58,3 +58,37 @@ def test_sandbox_ledger_records_only_the_first_create() -> None:
     second = store.add_event(reply())
     assert first.id == second.id
     assert ledger.counts()["events"]["created"] == 1
+
+
+# ---------- review round 1 (PR 30) ----------
+
+
+def test_a_known_payload_ref_returns_the_existing_row_unchanged() -> None:
+    """Alex P2 / Macroscope High: a second add never rewrites the first row's fields."""
+    store = InMemoryStore()
+    first = store.add_event(reply().model_copy(update={"sent_message_id": "<ours@x>"}))
+    second = store.add_event(reply().model_copy(update={"reply_class": "not_now"}))
+    assert second.id == first.id
+    (only,) = store.list_events(FID)
+    assert (only.reply_class, only.sent_message_id) == ("interested", "<ours@x>")
+
+
+def test_find_event_by_payload_ref_is_global() -> None:
+    store = InMemoryStore()
+    saved = store.add_event(reply())
+    assert store.find_event_by_payload_ref("<m1@example.com>") == saved
+    assert store.find_event_by_payload_ref("<other@x>") is None
+    assert store.find_event_by_payload_ref("") is None
+
+
+def test_sandbox_never_writes_over_a_pre_existing_event() -> None:
+    """Macroscope High / CodeRabbit Major: a real row (made before the sandbox, any founder)
+    is returned untouched and nothing is ledgered."""
+    raw = InMemoryStore()
+    real = raw.add_event(reply().model_copy(update={"founder_id": "recOTHERFOUNDER01"}))
+    ledger = SandboxLedger(InMemoryStateStore())
+    store = RecordingStore(raw, ledger)
+    got = store.add_event(reply().model_copy(update={"reply_class": "not_now"}))
+    assert got == real
+    assert raw.find_event_by_payload_ref("<m1@example.com>") == real
+    assert ledger.entries() == []

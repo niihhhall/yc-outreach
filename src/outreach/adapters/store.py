@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Final, Protocol
 
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import Company, Draft, Event, Founder, RunRecord, Suppression
+
+MAX_MESSAGE_ID: Final = 998  # RFC 5322 line limit: a longer message id is not one of ours
 
 
 class Store(Protocol):
@@ -44,7 +46,9 @@ class Store(Protocol):
     def find_founders_by_email(self, email: str) -> list[Founder]: ...  # case-insensitive
 
     # events
+    # One row per payload_ref: a known one returns the stored event untouched (MARKEYE-82)
     def add_event(self, e: Event) -> Event: ...
+    def find_event_by_payload_ref(self, payload_ref: str) -> Event | None: ...
     def list_events(self, founder_id: str) -> list[Event]: ...
 
     # stage runs (MARKEYE-91): one row per stage run, ids and short codes only

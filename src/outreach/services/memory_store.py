@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime
 from typing import TypeVar
 
+from outreach.adapters.store import MAX_MESSAGE_ID
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import (
     Company,
@@ -171,13 +172,13 @@ class InMemoryStore:
             if sent_since is not None and (d.sent_at is None or d.sent_at <= sent_since):
                 continue
             out.append(d.model_copy(deep=True))
-        return out if limit is None else out[: max(1, limit)]
+        return out if limit is None else out[: max(0, limit)]
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(self._drafts, "draft", d)
 
     def find_draft_by_message_id(self, message_id: str) -> Draft | None:
-        if not message_id or len(message_id) > 998:  # same rule as AirtableStore
+        if not message_id or len(message_id) > MAX_MESSAGE_ID:  # same rule as AirtableStore
             return None
         for d in self._drafts.values():
             if d.message_id and d.message_id == message_id:
@@ -193,19 +194,26 @@ class InMemoryStore:
 
     # ---- events ----
     def add_event(self, e: Event) -> Event:
-        """Same rule as Airtable's upsert: one row per payload_ref (MARKEYE-82)."""
+        """Same rule as AirtableStore: one row per payload_ref, a known one is returned
+        untouched (MARKEYE-82)."""
         if not e.payload_ref:
             return self._create(self._events, e)
         with self._lock:
-            for rid, existing in self._events.items():
+            for existing in self._events.values():
                 if existing.payload_ref == e.payload_ref:
-                    stored = e.model_copy(deep=True, update={"id": rid})
-                    self._events[rid] = stored
-                    return stored.model_copy(deep=True)
+                    return existing.model_copy(deep=True)
             rid = new_record_id()
             stored = e.model_copy(deep=True, update={"id": rid})
             self._events[rid] = stored
             return stored.model_copy(deep=True)
+
+    def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
+        if not payload_ref or len(payload_ref) > MAX_MESSAGE_ID:
+            return None
+        for e in self._events.values():
+            if e.payload_ref == payload_ref:
+                return e.model_copy(deep=True)
+        return None
 
     def list_events(self, founder_id: str) -> list[Event]:
         return [

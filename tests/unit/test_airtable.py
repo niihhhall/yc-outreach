@@ -658,12 +658,12 @@ def test_add_event_with_payload_ref_upserts_on_it() -> None:
         return ok({"records": [{"id": "recEVENT000000001", "fields": sent}],
                    "createdRecords": ["recEVENT000000001"], "updatedRecords": []})  # fmt: skip
 
-    rec = Recorder(answer)
+    rec = Recorder(ok({"records": []}), answer)  # lookup finds nothing, then the upsert
     e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
               payload_ref="<m1@example.com>", at=AT)  # fmt: skip
     out = store_with(rec).add_event(e)
     assert out.id == "recEVENT000000001"
-    req = rec.requests[0]
+    req = rec.requests[1]
     assert req.method == "PATCH"
     assert str(req.url) == f"{ROOT}/events"
     body = rec.body()
@@ -683,7 +683,10 @@ def test_add_event_twice_keeps_one_row() -> None:
         return ok({"records": [{"id": rid, "fields": sent}],
                    "createdRecords": [rid] if created else [], "updatedRecords": [] if created else [rid]})  # fmt: skip # noqa: E501
 
-    rec = Recorder(upsert, upsert)
+    def lookup(_request: httpx.Request) -> httpx.Response:
+        return ok({"records": list(rows.values())})
+
+    rec = Recorder(lookup, upsert, lookup)  # second add finds the row and writes nothing
     store = store_with(rec)
     e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
               payload_ref="<m1@example.com>", at=AT)  # fmt: skip
@@ -708,3 +711,24 @@ def test_list_drafts_limit_sends_max_records() -> None:
     rec = Recorder(ok({"records": []}))
     store_with(rec).list_drafts(sent=False, limit=300)
     assert rec.param("maxRecords") == "300"
+
+
+def test_add_event_finds_an_existing_payload_ref_and_writes_nothing() -> None:
+    """PR 30 review: look up first; only a missing row is upserted."""
+    row = {"id": "recEVENT000000009", "fields": {
+        "founder_id": "recFOUNDER0000001", "type": "reply", "class": "interested",
+        "payload_ref": "<m1@example.com>", "at": "2026-10-21T08:00:00.000Z"}}  # fmt: skip
+    rec = Recorder(ok({"records": [row]}))
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="not_now",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    out = store_with(rec).add_event(e)
+    assert out.id == "recEVENT000000009"
+    assert out.reply_class == "interested"
+    assert [r.method for r in rec.requests] == ["GET"]
+    assert rec.param("filterByFormula") == "{payload_ref}='<m1@example.com>'"
+
+
+def test_list_drafts_limit_zero_reads_nothing() -> None:
+    rec = Recorder()
+    assert store_with(rec).list_drafts(limit=0) == []
+    assert rec.requests == []

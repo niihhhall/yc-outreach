@@ -23,6 +23,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from outreach.adapters.store import MAX_MESSAGE_ID
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import (
     YC_URL_PATTERN,
@@ -45,7 +46,7 @@ API_URL: Final = "https://api.airtable.com/v0/"
 VENDOR: Final = "airtable"
 MAX_BATCH: Final = 10
 PAGE_SIZE: Final = 100
-MAX_MESSAGE_ID: Final = 998  # RFC 5322 line limit: a longer id is not one of ours
+
 
 RECORD_ID = re.compile(r"^rec[A-Za-z0-9]{14}$")
 BASE_ID = re.compile(r"^app[A-Za-z0-9]{14}$")
@@ -283,8 +284,8 @@ class AirtableStore:
         params: dict[str, str] = {"pageSize": str(PAGE_SIZE)}
         if formula:
             params["filterByFormula"] = formula
-        if limit is not None:  # Airtable stops paging after maxRecords
-            params["maxRecords"] = str(max(1, limit))
+        if limit is not None:  # Airtable stops paging after maxRecords (callers pass >= 1)
+            params["maxRecords"] = str(limit)
         while True:
             body = self._request("GET", table, params=params)
             yield from body.get("records", [])
@@ -429,6 +430,8 @@ class AirtableStore:
         sent_since: datetime | None = None,
         limit: int | None = None,
     ) -> list[Draft]:
+        if limit is not None and limit <= 0:
+            return []
         formula = self.drafts_formula(
             founder_id=founder_id, approved=approved, sent=sent, sent_since=sent_since
         )
@@ -460,11 +463,22 @@ class AirtableStore:
         AgentMail webhook and `sync-replies` racing on one message leave one row (MARKEYE-82)."""
         if not e.payload_ref:
             return self._create(e)
+        existing = self.find_event_by_payload_ref(e.payload_ref)
+        if existing is not None:  # recorded already: returned untouched, nothing written
+            return existing
+        # Only a row nobody has written yet; a racing writer is merged into one row.
         body = self._request("PATCH", TABLES[Event], json={
             "performUpsert": {"fieldsToMergeOn": ["payload_ref"]},
             "records": [{"fields": to_fields(e, for_update=False)}],
         })  # fmt: skip
         return from_record(Event, body["records"][0])
+
+    def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
+        """The event recorded for this inbox message or webhook event id (any founder)."""
+        if not payload_ref or len(payload_ref) > MAX_MESSAGE_ID:
+            return None
+        rows = self._parse_rows(Event, self._list("events", f"{{payload_ref}}={q(payload_ref)}"))
+        return rows[0] if rows else None
 
     def list_events(self, founder_id: str) -> list[Event]:
         formula = f"{{founder_id}}={q(check_record_id(founder_id))}"
