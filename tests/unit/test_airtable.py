@@ -449,10 +449,11 @@ def test_find_draft_by_message_id_formula() -> None:
     assert hit.id == "recDRAFT000000001"
     assert rec.param("filterByFormula", 0) == "{message_id}='<a\\'b\\\\c@x>'"
     assert store.find_draft_by_message_id("<none@x>") is None
-    with pytest.raises(ValueError, match="message id"):
-        store.find_draft_by_message_id("")
-    with pytest.raises(ValueError, match="message id"):
-        store.find_draft_by_message_id("x" * 999)
+    # MARKEYE-82 item 3: an id that cannot be ours is None in every store, never an error,
+    # and costs no request.
+    assert store.find_draft_by_message_id("") is None
+    assert store.find_draft_by_message_id("x" * 999) is None
+    assert len(rec.requests) == 2
 
 
 def test_find_founders_by_email_formula() -> None:
@@ -646,3 +647,102 @@ def test_delete_run() -> None:
     store_with(rec).delete_run("recRUN00000000001")
     assert rec.requests[0].method == "DELETE"
     assert str(rec.requests[0].url) == f"{ROOT}/runs/recRUN00000000001"
+
+
+# ---------- events are unique by payload_ref (MARKEYE-82 item 1) ----------
+
+
+def test_add_event_with_payload_ref_upserts_on_it() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}],
+                   "createdRecords": ["recEVENT000000001"], "updatedRecords": []})  # fmt: skip
+
+    rec = Recorder(ok({"records": []}), answer)  # lookup finds nothing, then the upsert
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    out = store_with(rec).add_event(e)
+    assert out.id == "recEVENT000000001"
+    req = rec.requests[1]
+    assert req.method == "PATCH"
+    assert str(req.url) == f"{ROOT}/events"
+    body = rec.body()
+    assert body["performUpsert"] == {"fieldsToMergeOn": ["payload_ref"]}
+    assert body["records"][0]["fields"]["payload_ref"] == "<m1@example.com>"
+
+
+def test_add_event_twice_keeps_one_row() -> None:
+    rows: dict[str, dict[str, Any]] = {}
+
+    def upsert(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        key = sent["payload_ref"]
+        created = key not in rows
+        rows.setdefault(key, {"id": f"recEVENT00000000{len(rows) + 1}", "fields": sent})
+        rid = rows[key]["id"]
+        return ok({"records": [{"id": rid, "fields": sent}],
+                   "createdRecords": [rid] if created else [], "updatedRecords": [] if created else [rid]})  # fmt: skip # noqa: E501
+
+    def lookup(_request: httpx.Request) -> httpx.Response:
+        return ok({"records": list(rows.values())})
+
+    rec = Recorder(lookup, upsert, lookup)  # second add finds the row and writes nothing
+    store = store_with(rec)
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    first, second = store.add_event(e), store.add_event(e)
+    assert first.id == second.id
+    assert len(rows) == 1
+
+
+def test_add_event_without_payload_ref_still_creates() -> None:
+    def echo(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}]})
+
+    rec = Recorder(echo)
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.ERROR, at=AT)
+    store_with(rec).add_event(e)
+    assert rec.requests[0].method == "POST"
+    assert "performUpsert" not in rec.body()
+
+
+def test_list_drafts_limit_sends_max_records() -> None:
+    rec = Recorder(ok({"records": []}))
+    store_with(rec).list_drafts(sent=False, limit=300)
+    assert rec.param("maxRecords") == "300"
+
+
+def test_add_event_finds_an_existing_payload_ref_and_writes_nothing() -> None:
+    """PR 30 review: look up first; only a missing row is upserted."""
+    row = {"id": "recEVENT000000009", "fields": {
+        "founder_id": "recFOUNDER0000001", "type": "reply", "class": "interested",
+        "payload_ref": "<m1@example.com>", "at": "2026-10-21T08:00:00.000Z"}}  # fmt: skip
+    rec = Recorder(ok({"records": [row]}))
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="not_now",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    out = store_with(rec).add_event(e)
+    assert out.id == "recEVENT000000009"
+    assert out.reply_class == "interested"
+    assert [r.method for r in rec.requests] == ["GET"]
+    assert rec.param("filterByFormula") == "{payload_ref}='<m1@example.com>'"
+
+
+def test_list_drafts_limit_zero_reads_nothing() -> None:
+    rec = Recorder()
+    assert store_with(rec).list_drafts(limit=0) == []
+    assert rec.requests == []
+
+
+def test_insert_event_reads_created_from_the_upsert_answer() -> None:
+    """PR 30 round 2: the upsert says whether this call created the row."""
+
+    def lost(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)["records"][0]["fields"]
+        return ok({"records": [{"id": "recEVENT000000001", "fields": sent}],
+                   "createdRecords": [], "updatedRecords": ["recEVENT000000001"]})  # fmt: skip
+
+    e = Event(founder_id="recFOUNDER0000001", type=EventType.REPLY, reply_class="interested",
+              payload_ref="<m1@example.com>", at=AT)  # fmt: skip
+    _, created = store_with(Recorder(lost)).insert_event(e)
+    assert created is False

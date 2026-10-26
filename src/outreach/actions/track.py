@@ -422,10 +422,7 @@ class Tracker:
 
     def _sent_draft(self, message_id: str) -> Draft | None:
         """Our sent draft with this message id, or None (also for ids no draft could have)."""
-        try:
-            d = self._store.find_draft_by_message_id(message_id)
-        except ValueError:
-            return None
+        d = self._store.find_draft_by_message_id(message_id)  # None for impossible ids too
         return d if d is not None and d.sent_at is not None and d.message_id else None
 
     def _webhook_index(self, m: InboxMessage, sender: str) -> _Index:

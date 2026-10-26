@@ -23,6 +23,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from outreach.adapters.store import MAX_MESSAGE_ID
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import (
     YC_URL_PATTERN,
@@ -45,7 +46,7 @@ API_URL: Final = "https://api.airtable.com/v0/"
 VENDOR: Final = "airtable"
 MAX_BATCH: Final = 10
 PAGE_SIZE: Final = 100
-MAX_MESSAGE_ID: Final = 998  # RFC 5322 line limit: a longer id is not one of ours
+
 
 RECORD_ID = re.compile(r"^rec[A-Za-z0-9]{14}$")
 BASE_ID = re.compile(r"^app[A-Za-z0-9]{14}$")
@@ -277,10 +278,14 @@ class AirtableStore:
         # Bodies are not logged/raised verbatim: they can echo personal data.
         raise VendorError(VENDOR, status, f"{table}: {err_type}", retryable=False)
 
-    def _list(self, table: str, formula: str | None) -> Iterator[dict[str, Any]]:
+    def _list(
+        self, table: str, formula: str | None, *, limit: int | None = None
+    ) -> Iterator[dict[str, Any]]:
         params: dict[str, str] = {"pageSize": str(PAGE_SIZE)}
         if formula:
             params["filterByFormula"] = formula
+        if limit is not None:  # Airtable stops paging after maxRecords (callers pass >= 1)
+            params["maxRecords"] = str(limit)
         while True:
             body = self._request("GET", table, params=params)
             yield from body.get("records", [])
@@ -423,19 +428,23 @@ class AirtableStore:
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,
     ) -> list[Draft]:
+        if limit is not None and limit <= 0:
+            return []
         formula = self.drafts_formula(
             founder_id=founder_id, approved=approved, sent=sent, sent_since=sent_since
         )
-        return self._parse_rows(Draft, self._list("drafts", formula))
+        return self._parse_rows(Draft, self._list("drafts", formula, limit=limit))
 
     def update_draft(self, d: Draft) -> Draft:
         return self._update(d)
 
     def find_draft_by_message_id(self, message_id: str) -> Draft | None:
-        """The draft we sent as `message_id` (first match), or None."""
+        """The draft we sent as `message_id` (first match), or None (also for an id no draft
+        could have: empty or over 998 chars, without a request)."""
         if not message_id or len(message_id) > MAX_MESSAGE_ID:
-            raise ValueError("message id must be 1 to 998 chars")
+            return None
         rows = self._parse_rows(Draft, self._list("drafts", f"{{message_id}}={q(message_id)}"))
         return rows[0] if rows else None
 
@@ -449,7 +458,41 @@ class AirtableStore:
 
     # ---------- events ----------
     def add_event(self, e: Event) -> Event:
-        return self._create(e)
+        """An event with a payload_ref (the inbox message id or webhook event id) is upserted
+        on that field (https://airtable.com/developers/web/api/update-multiple-records), so the
+        AgentMail webhook and `sync-replies` racing on one message leave one row (MARKEYE-82)."""
+        if not e.payload_ref:
+            return self._create(e)
+        existing = self.find_event_by_payload_ref(e.payload_ref)
+        if existing is not None:  # recorded already: returned untouched, nothing written
+            return existing
+        return self.insert_event(e)[0]
+
+    def insert_event(self, e: Event) -> tuple[Event, bool]:
+        """Upsert on payload_ref; True when this call created the row (createdRecords).
+
+        Airtable has no unique constraint, so two writers that both missed the lookup above
+        both upsert: one row is kept, and the later writer's fields win on it. Both describe
+        the same inbox message (same founder, id and time), so only the class can differ; a
+        lost race is logged (`event_upsert_merged`) for the operator to check."""
+        if not e.payload_ref:
+            return self._create(e), True
+        body = self._request("PATCH", TABLES[Event], json={
+            "performUpsert": {"fieldsToMergeOn": ["payload_ref"]},
+            "records": [{"fields": to_fields(e, for_update=False)}],
+        })  # fmt: skip
+        saved = from_record(Event, body["records"][0])
+        created = saved.id in (body.get("createdRecords") or [])
+        if not created:
+            log.warning("event_upsert_merged", extra={"event_id": saved.id})
+        return saved, created
+
+    def find_event_by_payload_ref(self, payload_ref: str) -> Event | None:
+        """The event recorded for this inbox message or webhook event id (any founder)."""
+        if not payload_ref:
+            return None
+        rows = self._parse_rows(Event, self._list("events", f"{{payload_ref}}={q(payload_ref)}"))
+        return rows[0] if rows else None
 
     def list_events(self, founder_id: str) -> list[Event]:
         formula = f"{{founder_id}}={q(check_record_id(founder_id))}"

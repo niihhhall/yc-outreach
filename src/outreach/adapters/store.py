@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Final, Protocol
 
 from outreach.domain.enums import RecordKind, Stage
 from outreach.domain.models import Company, Draft, Event, Founder, RunRecord, Suppression
+
+MAX_MESSAGE_ID: Final = 998  # RFC 5322 line limit: a longer message id is not one of ours
 
 
 class Store(Protocol):
@@ -35,14 +37,20 @@ class Store(Protocol):
         approved: bool | None = None,
         sent: bool | None = None,
         sent_since: datetime | None = None,
+        limit: int | None = None,  # at most this many rows (Airtable maxRecords)
     ) -> list[Draft]: ...
     def update_draft(self, d: Draft) -> Draft: ...
     # webhook lookups (one targeted query each, never a full table scan)
+    # None when no draft has it, and also for an id that cannot be ours (empty, over 998 chars)
     def find_draft_by_message_id(self, message_id: str) -> Draft | None: ...
     def find_founders_by_email(self, email: str) -> list[Founder]: ...  # case-insensitive
 
     # events
+    # One row per payload_ref: a known one returns the stored event untouched (MARKEYE-82)
     def add_event(self, e: Event) -> Event: ...
+    # The write itself: (event, True) only when this call created the row
+    def insert_event(self, e: Event) -> tuple[Event, bool]: ...
+    def find_event_by_payload_ref(self, payload_ref: str) -> Event | None: ...
     def list_events(self, founder_id: str) -> list[Event]: ...
 
     # stage runs (MARKEYE-91): one row per stage run, ids and short codes only

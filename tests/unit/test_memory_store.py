@@ -133,6 +133,8 @@ def test_find_draft_by_message_id(store: InMemoryStore) -> None:
     assert hit is not None
     assert hit.id == sent.id
     assert store.find_draft_by_message_id("<missing@x>") is None
+    assert store.find_draft_by_message_id("") is None  # same rule as Airtable (MARKEYE-82)
+    assert store.find_draft_by_message_id("x" * 999) is None
 
 
 def test_find_founders_by_email(store: InMemoryStore) -> None:
