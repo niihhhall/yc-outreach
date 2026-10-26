@@ -92,3 +92,39 @@ def test_failure_report_empty() -> None:
 
 def test_since_window_is_aware() -> None:
     assert (AT - timedelta(days=1)).tzinfo is UTC
+
+
+# ---------- stores ----------
+
+
+def test_memory_store_lists_runs_after_since() -> None:
+    from outreach.services.memory_store import InMemoryStore
+
+    store = InMemoryStore()
+    old = store.add_run(
+        run("draft", RunStatus.OK).model_copy(update={"at": AT - timedelta(days=2)})
+    )
+    new = store.add_run(run("draft", RunStatus.FAILED, "VendorError"))
+    assert [r.id for r in store.list_runs(AT - timedelta(days=1))] == [new.id]
+    assert old.id is not None
+    with pytest.raises(ValueError, match="timezone"):
+        store.list_runs(datetime(2026, 10, 26))  # noqa: DTZ001
+    store.delete_run(new.id or "")
+    assert store.list_runs(AT - timedelta(days=3)) == [old]
+
+
+def test_sandbox_ledger_records_run_creates_and_cleanup_deletes_them() -> None:
+    from outreach.sandbox.cleanup import run_cleanup
+    from outreach.sandbox.ledger import SandboxLedger
+    from outreach.sandbox.recording import RecordingStore
+    from outreach.services.memory_store import InMemoryStateStore, InMemoryStore
+
+    raw = InMemoryStore()
+    ledger = SandboxLedger(InMemoryStateStore())
+    store = RecordingStore(raw, ledger)
+    saved = store.add_run(run("draft", RunStatus.OK))
+    assert ledger.counts()["runs"]["created"] == 1
+    assert ledger.created("runs", saved.id or "")
+    report = run_cleanup(raw, ledger, dry_run=False)
+    assert report.ok
+    assert raw.list_runs(AT - timedelta(days=1)) == []

@@ -20,7 +20,15 @@ from typing import Any, TypeVar
 
 from outreach.adapters.store import Store
 from outreach.domain.enums import RecordKind, Stage
-from outreach.domain.models import Company, Draft, Event, Founder, Record, Suppression
+from outreach.domain.models import (
+    Company,
+    Draft,
+    Event,
+    Founder,
+    Record,
+    RunRecord,
+    Suppression,
+)
 from outreach.domain.stages import check_stage_kind, is_done
 from outreach.errors import GuardrailError
 from outreach.sandbox.ledger import SandboxLedger, Table, changed_fields, pending_match, snapshot
@@ -161,6 +169,14 @@ class RecordingStore:
     def list_events(self, founder_id: str) -> list[Event]:
         return self._inner.list_events(founder_id)
 
+    # ---------- runs ----------
+    def add_run(self, r: RunRecord) -> RunRecord:
+        inner = self._inner
+        return self._created("runs", lambda: inner.add_run(r), inner.delete_run)
+
+    def list_runs(self, since: datetime) -> list[RunRecord]:
+        return self._inner.list_runs(since)
+
     # ---------- suppressions ----------
     def add_suppression(self, s: Suppression) -> Suppression:
         inner = self._inner
@@ -202,6 +218,9 @@ class RecordingStore:
         self._refuse_delete()
 
     def delete_event(self, id: str) -> None:
+        self._refuse_delete()
+
+    def delete_run(self, id: str) -> None:
         self._refuse_delete()
 
     def delete_suppression(self, id: str) -> None:

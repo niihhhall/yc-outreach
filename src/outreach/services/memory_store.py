@@ -14,6 +14,7 @@ from outreach.domain.models import (
     Event,
     Founder,
     Record,
+    RunRecord,
     Suppression,
     matches_suppression,
 )
@@ -47,6 +48,7 @@ class InMemoryStore:
         self._drafts: dict[str, Draft] = {}
         self._events: dict[str, Event] = {}
         self._suppressions: dict[str, Suppression] = {}
+        self._runs: dict[str, RunRecord] = {}
         self._pasted: dict[str, tuple[str, str | None]] = {}  # record id -> (raw yc_url, name)
         self._lock = threading.Lock()
 
@@ -194,6 +196,18 @@ class InMemoryStore:
         return [
             e.model_copy(deep=True) for e in self._events.values() if e.founder_id == founder_id
         ]
+
+    # ---- runs ----
+    def add_run(self, r: RunRecord) -> RunRecord:
+        return self._create(self._runs, r)
+
+    def list_runs(self, since: datetime) -> list[RunRecord]:
+        if since.tzinfo is None:
+            raise ValueError("since must be timezone-aware")
+        return [r.model_copy(deep=True) for r in self._runs.values() if r.at > since]
+
+    def delete_run(self, id: str) -> None:
+        self._delete(self._runs, "run", id)
 
     # ---- suppressions ----
     def add_suppression(self, s: Suppression) -> Suppression:
