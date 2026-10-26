@@ -434,7 +434,6 @@ def test_a_dry_run_sender_never_needs_the_attio_key(monkeypatch: pytest.MonkeyPa
 def test_a_send_recorded_late_still_reaches_the_crm(gcfg: Any) -> None:
     """Alex P2 on PR 31: the mail went out but the draft write failed: the view still gets it."""
     from outreach.actions.send import Sender
-    from outreach.errors import VendorError as VE
     from tests.unit.test_send import GOOD_DNS, NOW, FakeLock, FakeMailer, FakeVerifier, setup
 
     store, (did,) = setup(gcfg)
@@ -444,7 +443,7 @@ def test_a_send_recorded_late_still_reaches_the_crm(gcfg: Any) -> None:
     def flaky(d: Any) -> Any:
         calls["n"] += 1
         if calls["n"] == 2:  # 1: the claim, 2: recording sent_at
-            raise VE("airtable", 503, "down", retryable=True)
+            raise VendorError("airtable", 503, "down", retryable=True)
         return real(d)
 
     store.update_draft = flaky  # type: ignore[method-assign]
