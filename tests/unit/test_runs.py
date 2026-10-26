@@ -101,6 +101,13 @@ def test_short_reason_strips_dashes() -> None:
     assert find_dashes(out) == []
 
 
+def test_run_record_stage_must_be_a_known_stage() -> None:
+    """Alex P2 on PR 29: stage is validated like every other stage field."""
+    assert run("draft", RunStatus.OK).stage is Stage.DRAFT
+    with pytest.raises(ValueError, match="stage"):
+        RunRecord(run_key="k", stage="nonsense", status=RunStatus.OK, at=AT)  # type: ignore[arg-type]
+
+
 def test_run_record_rejects_negative_numbers() -> None:
     with pytest.raises(ValueError, match="attempts"):
         run("draft", RunStatus.OK, attempts=0)

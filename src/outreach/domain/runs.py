@@ -93,8 +93,8 @@ def failure_report(runs: Iterable[RunRecord]) -> list[FailureRow]:
         if r.status is not RunStatus.FAILED:
             continue
         cls = r.error_class or DEFAULT_CLASS
-        key = (r.stage, cls)
-        row = rows.setdefault(key, FailureRow(r.stage, cls))
+        key = (r.stage.value, cls)
+        row = rows.setdefault(key, FailureRow(r.stage.value, cls))
         companies, founders = seen.setdefault(key, ({}, {}))
         row.count += 1
         if r.company_id:

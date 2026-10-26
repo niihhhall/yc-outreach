@@ -39,7 +39,7 @@ def _record(
         if company_id is None and ids["founder_id"]:  # a caller without the company id
             company_id = store.get_founder(ids["founder_id"]).company_id
         store.add_run(RunRecord(
-            run_key=make_run_key(record_id, stage, at), stage=stage.value,
+            run_key=make_run_key(record_id, stage, at), stage=stage,
             company_id=company_id, founder_id=ids["founder_id"], status=status,
             error_class=error_class, reason=short_reason(reason), attempts=current_attempt(),
             duration_ms=max(0, round((time.monotonic() - started) * 1000)),

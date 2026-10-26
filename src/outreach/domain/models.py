@@ -149,7 +149,7 @@ class RunRecord(Record):
     emails or message text (`domain.runs.short_reason` cleans the reason)."""
 
     run_key: str = Field(min_length=1, max_length=200)  # record_id:stage:time
-    stage: str = Field(min_length=1, max_length=40)
+    stage: Stage
     company_id: str | None = None
     founder_id: str | None = None
     status: RunStatus
