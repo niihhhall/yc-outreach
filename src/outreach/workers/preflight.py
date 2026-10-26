@@ -28,8 +28,10 @@ def required_worker_env(
     names.append("REOON_API_KEY")  # factory.build_verifier: email_find and send need it
     names += ["AGENTMAIL_API_KEY", "AGENTMAIL_INBOX"]  # factory.build_mailer / build_inbox
     # factory.build_crm: on unless the local sandbox ledger turns it off
-    ledger_off = env is not None and sandbox_target(env) is not None and sandbox_ledger_on(env)
-    if providers.crm == "attio" and not ledger_off:
+    crm_off_by_ledger = (
+        env is not None and sandbox_target(env) is not None and sandbox_ledger_on(env)
+    )
+    if providers.crm == "attio" and not crm_off_by_ledger:
         names.append("ATTIO_API_KEY")
     return tuple(names)
 
