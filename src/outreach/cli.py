@@ -732,8 +732,6 @@ def failures(
     config_dir: ConfigDirOpt = None,
 ) -> None:
     """Failed stage runs grouped by stage and error class, with the fix (ids only)."""
-    from datetime import UTC, datetime
-
     from outreach.domain.failures import GUIDE
     from outreach.domain.runs import failure_report, parse_since
 
