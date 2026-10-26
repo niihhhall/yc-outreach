@@ -211,6 +211,40 @@ def test_run_stage_records_a_failed_result_with_class_and_clean_reason() -> None
         RunStatus.FAILED, "VendorError", "VendorError: 400 for [email]")  # fmt: skip
 
 
+def test_founder_run_without_company_id_finds_the_company() -> None:
+    """Macroscope High on PR 29: founder stages called without company_id still record it,
+    and an enclosing log context company is not overwritten."""
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+    from outreach.log import current_context, log_context
+
+    store, cid, fid = _founder_store()
+    run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+              lambda: StageResult(ok=True))  # fmt: skip
+    seen: list[str | None] = []
+
+    def work() -> StageResult:
+        seen.append(current_context()["company_id"])
+        return StageResult(ok=False, error="x")
+
+    with log_context(company_id="recFROMCONTEXT001"):
+        run_stage(store, RecordKind.FOUNDER, fid, Stage.GATE, work)  # type: ignore[arg-type]
+    first, second = sorted(_rows(store), key=lambda r: r.stage)
+    assert first.company_id == cid  # looked up from the founder
+    assert second.company_id == "recFROMCONTEXT001"
+    assert seen == ["recFROMCONTEXT001"]
+
+
+def test_failure_report_lists_founders() -> None:
+    runs = [run("draft", RunStatus.FAILED, "VendorError", founder_id="recF1", company_id="recC"),
+            run("draft", RunStatus.FAILED, "VendorError", founder_id="recF1", company_id="recC"),
+            run("draft", RunStatus.FAILED, "VendorError", founder_id="recF2")]  # fmt: skip
+    (row,) = failure_report(runs)
+    assert row.founders == ["recF1", "recF2"]
+    assert row.companies == ["recC"]
+
+
 def test_run_stage_records_a_store_failure_around_the_stage() -> None:
     """Macroscope High on PR 29: a failing get_stage or mark_stage is recorded too."""
     from outreach.actions.runner import run_stage

@@ -35,9 +35,12 @@ def _record(
 ) -> None:
     at = datetime.now(UTC)
     try:
+        company_id = ids["company_id"]
+        if company_id is None and ids["founder_id"]:  # a caller without the company id
+            company_id = store.get_founder(ids["founder_id"]).company_id
         store.add_run(RunRecord(
             run_key=make_run_key(record_id, stage, at), stage=stage.value,
-            company_id=ids["company_id"], founder_id=ids["founder_id"], status=status,
+            company_id=company_id, founder_id=ids["founder_id"], status=status,
             error_class=error_class, reason=short_reason(reason), attempts=current_attempt(),
             duration_ms=max(0, round((time.monotonic() - started) * 1000)),
             workflow_id=current_context()["workflow_id"], at=at,
@@ -57,9 +60,13 @@ def run_stage(
 ) -> StageResult:
     """Run `fn` unless the record already passed `stage`. Exceptions propagate to the caller."""
     check_stage_kind(kind, stage)
+    if kind is RecordKind.COMPANY:
+        company_id = record_id
+    else:  # keep an enclosing context's company (activities set it) when none is passed
+        company_id = company_id or current_context()["company_id"]
     ctx = {
         "stage": stage.value,
-        "company_id": record_id if kind is RecordKind.COMPANY else company_id,
+        "company_id": company_id,
         "founder_id": record_id if kind is RecordKind.FOUNDER else None,
     }
     ids = {"company_id": ctx["company_id"], "founder_id": ctx["founder_id"]}
