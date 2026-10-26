@@ -413,3 +413,45 @@ def test_worker_preflight_needs_the_attio_key_only_when_the_crm_is_on(
     assert "ATTIO_API_KEY" in required_worker_env(PIPELINE_QUEUE, cfg, env_with(monkeypatch))
     ledgered = env_with(monkeypatch, SANDBOX_EMAIL="op@example.com")
     assert "ATTIO_API_KEY" not in required_worker_env(PIPELINE_QUEUE, cfg, ledgered)
+
+
+def test_a_dry_run_sender_never_needs_the_attio_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alex P1 on PR 31: `outreach send --dry-run` builds no CRM."""
+    from outreach import cli
+    from outreach.config import load_config
+    from tests.conftest import REPO_CONFIG
+    from tests.unit.test_temporal_contract import env_with
+
+    base = load_config(REPO_CONFIG)
+    providers = base.settings.providers.model_copy(update={"crm": "attio", "store": "memory"})
+    cfg = base.model_copy(update={"settings": base.settings.model_copy(
+        update={"providers": providers})})  # fmt: skip
+    env = env_with(monkeypatch, AGENTMAIL_API_KEY="k", AGENTMAIL_INBOX="ada@send.example.com")
+    sender = cli.get_sender(cfg, env, dry_run=True)
+    assert sender._crm is None
+
+
+def test_a_send_recorded_late_still_reaches_the_crm(gcfg: Any) -> None:
+    """Alex P2 on PR 31: the mail went out but the draft write failed: the view still gets it."""
+    from outreach.actions.send import Sender
+    from outreach.errors import VendorError as VE
+    from tests.unit.test_send import GOOD_DNS, NOW, FakeLock, FakeMailer, FakeVerifier, setup
+
+    store, (did,) = setup(gcfg)
+    real = store.update_draft
+    calls = {"n": 0}
+
+    def flaky(d: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 2:  # 1: the claim, 2: recording sent_at
+            raise VE("airtable", 503, "down", retryable=True)
+        return real(d)
+
+    store.update_draft = flaky  # type: ignore[method-assign]
+    crm_ = FakeCRM()
+    s = Sender(store, FakeMailer(), gcfg, sender_name="Sam", verifier=FakeVerifier(),
+               dns=GOOD_DNS, lock=FakeLock(), now=lambda: NOW, crm=crm_)  # fmt: skip
+    report = s.run()
+    assert report.sent == [did]
+    assert report.error
+    assert len(crm_.calls) == 1

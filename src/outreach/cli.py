@@ -621,7 +621,8 @@ def get_sender(cfg: AppConfig, env: EnvSettings, *, dry_run: bool) -> Sender:
     return Sender(
         get_store(cfg, env), factory.build_mailer(env), cfg.guardrails,
         sender_name=cfg.settings.copy_.sender_name, verifier=verifier, dns=factory.build_dns(),
-        lock=factory.build_run_lock(), warnings=warnings, crm=factory.build_crm(cfg, env),
+        lock=factory.build_run_lock(), warnings=warnings,
+        crm=None if dry_run else factory.build_crm(cfg, env),  # a dry run never writes
     )  # fmt: skip
 
 

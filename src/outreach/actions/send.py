@@ -363,6 +363,7 @@ class Sender:
                     report.sent.append(did)  # the mailer accepted it
                     report.error = (f"sent {did} but could not record it "
                                     f"({type(exc).__name__}): set sent_at by hand")  # fmt: skip
+                    sync_crm(self._crm, self._store, founder, contacted_update(d.channel, now))
                     log.error("send_record_failed_stopping", extra={"error": type(exc).__name__})
                     return report  # the claim stays: the next run blocks this draft
                 if founder.id:
