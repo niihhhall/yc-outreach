@@ -31,6 +31,23 @@ def current_context() -> dict[str, str | None]:
     return {name: var.get() for name, var in _vars.items()}
 
 
+# Temporal activity attempt (1 = first try), for the run record; not a log field.
+_attempt: Final[ContextVar[int]] = ContextVar("outreach_attempt", default=1)
+
+
+def current_attempt() -> int:
+    return _attempt.get()
+
+
+@contextmanager
+def attempt_context(attempt: int) -> Iterator[None]:
+    token = _attempt.set(max(1, int(attempt)))
+    try:
+        yield
+    finally:
+        _attempt.reset(token)
+
+
 @contextmanager
 def log_context(**fields: str | None) -> Iterator[None]:
     """Bind context fields for the duration of the block; nested blocks restore on exit."""

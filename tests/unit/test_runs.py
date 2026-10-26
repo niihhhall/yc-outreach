@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -128,3 +129,102 @@ def test_sandbox_ledger_records_run_creates_and_cleanup_deletes_them() -> None:
     report = run_cleanup(raw, ledger, dry_run=False)
     assert report.ok
     assert raw.list_runs(AT - timedelta(days=1)) == []
+
+
+# ---------- run_stage writes one run row per call ----------
+
+
+def _founder_store() -> tuple[object, str, str]:
+    from outreach.services.memory_store import InMemoryStore
+    from tests.conftest import make_company, make_founder
+
+    store = InMemoryStore()
+    c = store.create_company(make_company())
+    f = store.create_founder(make_founder(id=None, company_id=c.id, stage=Stage.VERIFY))
+    return store, c.id or "", f.id or ""
+
+
+def _rows(store: object) -> list[RunRecord]:
+    return store.list_runs(datetime(2000, 1, 1, tzinfo=UTC))  # type: ignore[attr-defined, no-any-return]
+
+
+def test_run_stage_records_ok_with_ids_attempt_and_workflow() -> None:
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+    from outreach.log import attempt_context, log_context
+
+    store, cid, fid = _founder_store()
+    with log_context(workflow_id="founder-sequence-x"), attempt_context(2):
+        run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+                  lambda: StageResult(ok=True), company_id=cid)  # fmt: skip
+    (r,) = _rows(store)
+    assert (r.stage, r.status, r.company_id, r.founder_id) == ("draft", RunStatus.OK, cid, fid)
+    assert (r.attempts, r.workflow_id, r.error_class, r.reason) == (
+        2, "founder-sequence-x", None, None)  # fmt: skip
+    assert r.run_key.startswith(f"{fid}:draft:")
+    assert r.duration_ms >= 0
+
+
+def test_run_stage_records_skip() -> None:
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+
+    store, cid, fid = _founder_store()
+    run_stage(store, RecordKind.FOUNDER, fid, Stage.VERIFY,  # type: ignore[arg-type]
+              lambda: StageResult(ok=True), company_id=cid)  # fmt: skip
+    (r,) = _rows(store)
+    assert r.status is RunStatus.SKIPPED
+    assert r.attempts == 1  # outside an activity
+
+
+def test_run_stage_records_a_failed_result_with_class_and_clean_reason() -> None:
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+
+    store, cid, fid = _founder_store()
+    res = run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+                    lambda: StageResult(ok=False, error="VendorError: 400 for ada@example.com"),
+                    company_id=cid)  # fmt: skip
+    assert not res.ok
+    (r,) = _rows(store)
+    assert (r.status, r.error_class, r.reason) == (
+        RunStatus.FAILED, "VendorError", "VendorError: 400 for [email]")  # fmt: skip
+
+
+def test_run_stage_records_an_exception_and_reraises() -> None:
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.errors import AuthError
+
+    store, cid, fid = _founder_store()
+
+    def boom() -> Any:
+        raise AuthError("hunter 401")
+
+    with pytest.raises(AuthError):
+        run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT, boom, company_id=cid)  # type: ignore[arg-type]
+    (r,) = _rows(store)
+    assert (r.status, r.error_class, r.reason) == (RunStatus.FAILED, "AuthError", "hunter 401")
+
+
+def test_a_failing_run_write_never_breaks_the_stage(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from outreach.actions.runner import run_stage
+    from outreach.domain.enums import RecordKind
+    from outreach.domain.models import StageResult
+
+    store, cid, fid = _founder_store()
+
+    def broken(_r: RunRecord) -> RunRecord:
+        raise RuntimeError("airtable down")
+
+    store.add_run = broken  # type: ignore[attr-defined]
+    with caplog.at_level(logging.WARNING):
+        res = run_stage(store, RecordKind.FOUNDER, fid, Stage.DRAFT,  # type: ignore[arg-type]
+                        lambda: StageResult(ok=True), company_id=cid)  # fmt: skip
+    assert res.ok
+    assert any(rec.getMessage() == "run_record_failed" for rec in caplog.records)
