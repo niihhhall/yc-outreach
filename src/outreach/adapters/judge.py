@@ -23,7 +23,14 @@ class JudgeUnavailableError(OutreachError):
 
 @dataclass(frozen=True)
 class DraftVerdict:
-    probabilities: dict[str, float]  # question id -> P(check passes)
+    """`probabilities`: question id -> the raw answer, whose meaning depends on the id.
+    For ids in `outreach.domain.gate.JEV_PROBLEM_QUESTIONS` (`no_placeholder`,
+    `claims_supported`) it is P(the problem is there): high is BAD. For every other id it is
+    P(the check passes): high is good. Never compare these numbers yourself; call
+    `outreach.domain.gate.decide_jev`, which applies the right direction and the
+    `jev.gate_threshold` switch (MARKEYE-88)."""
+
+    probabilities: dict[str, float]
 
 
 @dataclass(frozen=True)
