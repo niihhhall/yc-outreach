@@ -27,6 +27,8 @@ from outreach.domain.enums import Channel, GateResult, ModelRole, RecordKind, Re
 from outreach.domain.gate import (
     ALLOWED_NUMBERS,
     CAPS,
+    JEV_STRICT,
+    JEV_THRESHOLDS,
     SUBJECT_MAX_WORDS,
     check_draft,
     decide_jev,
@@ -41,7 +43,6 @@ log = logging.getLogger(__name__)
 
 NOT_REWRITABLE: Final = frozenset({"placeholder"})
 JEV_UNAVAILABLE: Final = "jev_unavailable"
-JEV_MIN_THRESHOLD: Final = 0.8  # same floor as settings.jev.gate_threshold
 
 SYSTEM: Final = """You fix one outreach message so it passes every check listed.
 Keep the meaning, the opening fact, the gift link, any "I also reached out to ..." line and
@@ -67,16 +68,18 @@ class Gate:
         playbook: PlaybookConfig | None = None,
         *,
         judge: Judge | None = None,
-        jev_threshold: float = 0.8,
+        jev_threshold: float = JEV_STRICT,
     ) -> None:
         """`judge` set (providers.gate: jev): drafts that pass the rules are also asked to
-        Jev; only every p >= `jev_threshold` passes, anything else is `unchecked`."""
+        Jev; only a draft passing every question at `jev_threshold` (0.6 or 0.8, see
+        domain.gate.JEV_THRESHOLDS) passes, anything else is `unchecked`. Any other value
+        counts as strict (0.8)."""
         self._store = store
         self._llm = llm
         self._defaults = defaults
         self._playbook = playbook or PlaybookConfig()
         self._judge = judge
-        self._jev_threshold = max(jev_threshold, JEV_MIN_THRESHOLD)  # never looser
+        self._jev_threshold = jev_threshold if jev_threshold in JEV_THRESHOLDS else JEV_STRICT
 
     @property
     def store(self) -> Store:

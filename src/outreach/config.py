@@ -25,6 +25,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from outreach.domain.enums import ModelRole
+from outreach.domain.gate import JEV_THRESHOLDS
 from outreach.domain.sandbox import DEFAULT_SANDBOX_POSTAL, parse_sandbox_email
 from outreach.errors import ConfigError
 
@@ -135,13 +136,21 @@ class SequenceConfig(_Strict):
 
 
 class JevConfig(_Strict):
-    """Jev (TypeSafe) gate + reply triage (P2, docs/jev.md). The bounds are safety floors:
-    YAML may tighten them, never loosen them."""
+    """Jev (TypeSafe) gate + reply triage (P2, docs/jev.md). `gate_threshold` is a switch
+    with two settings, 0.6 or 0.8 (domain.gate.JEV_THRESHOLDS, MARKEYE-88). The reply bound
+    is a safety floor: YAML may tighten it, never loosen it."""
 
-    gate_threshold: float = Field(default=0.8, ge=0.8, le=1.0)  # every Noul p must reach it
+    gate_threshold: float = 0.6
     reply_min_confidence: float = Field(default=0.6, ge=0.6, le=1.0)  # below -> `human`
     timeout_s: float = Field(default=10.0, gt=0, le=60)
     model: NonEmpty = "jev-latest"
+
+    @field_validator("gate_threshold")
+    @classmethod
+    def _switch(cls, value: float) -> float:
+        if value not in JEV_THRESHOLDS:
+            raise ValueError(f"must be one of {', '.join(map(str, JEV_THRESHOLDS))}")
+        return value
 
 
 class SettingsConfig(_Strict):
