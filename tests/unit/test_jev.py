@@ -17,7 +17,7 @@ from outreach.actions.gate import Gate
 from outreach.adapters.judge import DraftVerdict, JudgeUnavailableError
 from outreach.config import EnvSettings, load_config
 from outreach.domain import GateResult
-from outreach.domain.gate import JEV_QUESTIONS, decide_jev
+from outreach.domain.gate import JEV_PROBLEM_QUESTIONS, JEV_QUESTIONS, decide_jev
 from outreach.errors import ConfigError
 from outreach.services import factory
 from outreach.services.jev import JEV_URL, JevClient, JevGate, UnavailableJudge
@@ -35,7 +35,13 @@ def noul(probs: dict[str, float]) -> dict[str, Any]:
 
 
 def all_p(p: float) -> dict[str, float]:
-    return dict.fromkeys(JEV_QUESTIONS, p)
+    """Jev `p` sure that every check passes: noul p for the positive questions, 1 - p (the
+    chance of a problem) for the problem questions."""
+    return good(p, round(1.0 - p, 9))
+
+
+def good(positive: float, problem: float) -> dict[str, float]:
+    return {q: problem if q in JEV_PROBLEM_QUESTIONS else positive for q in JEV_QUESTIONS}
 
 
 class FakeJev:
@@ -92,11 +98,47 @@ class CountingJudge:
 def test_decide_jev_boundary_and_malformed() -> None:
     assert decide_jev(all_p(0.8), 0.8) == ()
     assert decide_jev(all_p(0.79), 0.8) == tuple(JEV_QUESTIONS)
-    partial = all_p(1.0)
+    partial = all_p(0.8)
     del partial["single_cta"]
     assert decide_jev(partial, 0.8) == ("single_cta",)
-    assert decide_jev({**all_p(1.0), "no_placeholder": float("nan")}, 0.8) == ("no_placeholder",)
-    assert decide_jev({**all_p(1.0), "specific_fact": 1.5}, 0.8) == ("specific_fact",)
+    assert decide_jev({**all_p(0.8), "no_placeholder": float("nan")}, 0.8) == ("no_placeholder",)
+    assert decide_jev({**all_p(0.8), "specific_fact": 1.5}, 0.8) == ("specific_fact",)
+
+
+def test_problem_questions_ask_what_is_wrong() -> None:
+    """MARKEYE-88: placeholder and claims are asked as "is something wrong" (noul = P(problem)),
+    the other two as "is it right" (noul = P(pass))."""
+    assert set(JEV_PROBLEM_QUESTIONS) == {"no_placeholder", "claims_supported"}
+    assert set(JEV_PROBLEM_QUESTIONS) < set(JEV_QUESTIONS)
+    assert "contain a template placeholder" in JEV_QUESTIONS["no_placeholder"]
+    assert "neither the facts nor the copy values" in JEV_QUESTIONS["claims_supported"]
+
+
+# The lowest scores the good drafts got on each question in the MARKEYE-88 eval.
+EVAL_GOOD_WORST = {"specific_fact": 0.89, "single_cta": 0.82, "no_placeholder": 0.05,
+                   "claims_supported": 0.49}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("threshold", "probs", "failed"),
+    [
+        # 0.6: flag when Jev leans toward a problem.
+        (0.6, good(0.6, 0.59), ()),
+        (0.6, good(0.59, 0.0), ("specific_fact", "single_cta")),
+        (0.6, good(1.0, 0.6), ("no_placeholder", "claims_supported")),
+        (0.6, EVAL_GOOD_WORST, ()),
+        # 0.8: strict, Jev at least 80% sure the draft is fine.
+        (0.8, good(0.8, 0.2), ()),
+        (0.8, good(0.79, 0.0), ("specific_fact", "single_cta")),
+        (0.8, good(1.0, 0.21), ("no_placeholder", "claims_supported")),
+        (0.8, EVAL_GOOD_WORST, ("claims_supported",)),
+        # Any other value counts as strict.
+        (0.5, good(1.0, 0.21), ("no_placeholder", "claims_supported")),
+    ],
+)
+def test_threshold_switch(threshold: float, probs: dict[str, float],
+                          failed: tuple[str, ...]) -> None:  # fmt: skip
+    assert decide_jev(probs, threshold) == failed
 
 
 # ---------- gate action ----------
@@ -116,8 +158,8 @@ def test_rules_failure_is_never_overridden_by_jev() -> None:
     [
         (all_p(0.79), GateResult.UNCHECKED),
         (all_p(0.8), GateResult.PASS),
-        ({**all_p(1.0), "claims_supported": 0.8}, GateResult.PASS),
-        ({**all_p(1.0), "claims_supported": 0.79}, GateResult.UNCHECKED),
+        ({**all_p(1.0), "claims_supported": 0.2}, GateResult.PASS),
+        ({**all_p(1.0), "claims_supported": 0.21}, GateResult.UNCHECKED),
     ],
     ids=["all-0.79", "all-0.8", "one-at-0.8", "one-at-0.79"],
 )
@@ -260,8 +302,9 @@ def test_no_body_logging(reply: Any, caplog: pytest.LogCaptureFixture) -> None:
 
 def test_jev_config_bounds(config_dir: Path) -> None:
     cfg = load_config(config_dir)
-    assert (cfg.settings.jev.gate_threshold, cfg.settings.jev.reply_min_confidence) == (0.8, 0.6)
-    for key, value in (("jev.gate_threshold", 0.79), ("jev.reply_min_confidence", 0.59),
+    assert (cfg.settings.jev.gate_threshold, cfg.settings.jev.reply_min_confidence) == (0.6, 0.6)
+    for key, value in (("jev.gate_threshold", 0.7), ("jev.gate_threshold", 0.9),
+                       ("jev.gate_threshold", 0.5), ("jev.reply_min_confidence", 0.59),
                        ("providers.gate", "llm"), ("providers.replies", "magic")):  # fmt: skip
         edit_yaml(config_dir / "settings.yaml", **{key: value})
         with pytest.raises(ConfigError):
@@ -269,8 +312,21 @@ def test_jev_config_bounds(config_dir: Path) -> None:
         edit_yaml(config_dir / "settings.yaml", **{key: ...})
         if key.startswith("providers.gate"):
             edit_yaml(config_dir / "settings.yaml", **{key: "rules"})
-    edit_yaml(config_dir / "settings.yaml", **{"jev.gate_threshold": 0.9})
-    assert load_config(config_dir).settings.jev.gate_threshold == 0.9
+    for value in (0.6, 0.8):  # the switch: exactly these two settings
+        edit_yaml(config_dir / "settings.yaml", **{"jev.gate_threshold": value})
+        assert load_config(config_dir).settings.jev.gate_threshold == value
+
+
+@pytest.mark.parametrize(("threshold", "expected"), [(0.6, GateResult.PASS),
+                                                    (0.8, GateResult.UNCHECKED)])  # fmt: skip
+def test_gate_uses_the_switch(threshold: float, expected: GateResult) -> None:
+    """A claims score of 0.49 (a good draft in the eval) passes at 0.6, not at 0.8."""
+    fake = FakeJev(noul({**all_p(1.0), "claims_supported": 0.49}))
+    _, store, fid, did = _setup(GOOD, None)
+    Gate(store, None, COPY, judge=JevGate(jev_client(fake)), jev_threshold=threshold).gate_founder(
+        fid
+    )
+    assert store.get_draft(did).gate_result is expected
 
 
 def _env(monkeypatch: pytest.MonkeyPatch, **values: str) -> EnvSettings:
