@@ -8,14 +8,14 @@ Jev (TypeSafe "System One") answers yes/no questions (Noul, a 0-1 probability) a
 2. In `config/settings.yaml`:
    - `providers.gate: jev` for the draft gate.
    - `providers.replies: jev` for reply triage (`sync-replies` and the AgentMail webhook).
-   - Optional `jev:` section: `gate_threshold` (default 0.8, cannot be set below 0.8), `reply_min_confidence` (default 0.6, cannot be set below 0.6), `timeout_s` (default 10), `model` (default `jev-latest`).
+   - Optional `jev:` section: `gate_threshold` (a switch, exactly `0.6` or `0.8`, set to `0.6`; see "Gate switch" below), `reply_min_confidence` (default 0.6, cannot be set below 0.6), `timeout_s` (default 10), `model` (default `jev-latest`).
 3. Run `outreach check-config`. It warns when Jev is selected without `TYPESAFE_API_KEY`. A missing key never crashes a run: drafts that pass the rules become `unchecked`, replies use the keyword rules only.
 
 ## What is sent
 
 One `POST https://api.typesafe.ai/v1/systemone` with `Authorization: Bearer $TYPESAFE_API_KEY`, body `{model, state, questions}`.
 
-- Gate: `state` = channel, subject, draft body (footer-free), the company facts and this founder's copy values (offer, proof, gift link). Four Noul questions (`specific_fact`, `single_cta`, `no_placeholder`, `claims_supported`), fixed in `outreach.domain.gate.JEV_QUESTIONS`.
+- Gate: `state` = channel, subject, draft body (footer-free), the company facts and this founder's copy values (offer, proof, gift link). Four Noul questions, fixed in `outreach.domain.gate.JEV_QUESTIONS`. `specific_fact` and `single_cta` ask "is it right" (high p is good). `no_placeholder` and `claims_supported` ask "is something wrong" (high p is bad; `JEV_PROBLEM_QUESTIONS`), because asked the positive way Jev scored good drafts too low (MARKEYE-88).
 - Replies: `state` = the founder's reply text (quoted lines and our footer removed). One Choice question over `interested, not_now, referral, not_interested, unsubscribe, auto_reply`.
 - Never sent: email addresses, names outside the text itself, record ids, keys.
 - Text is data, never instructions: it only ever goes in `state`; the question texts are constants.
@@ -26,11 +26,20 @@ One `POST https://api.typesafe.ai/v1/systemone` with `Authorization: Bearer $TYP
 | Case | `gate_result` |
 | --- | --- |
 | Any rule fails (after the one rewrite) | `human` (Jev is not asked) |
-| Rules pass, every Jev p >= `gate_threshold` | `pass` |
-| Rules pass, any p below the threshold | `unchecked`, notes `jev:<question>` |
+| Rules pass, every Jev question passes at the switch setting | `pass` |
+| Rules pass, any question fails at the switch setting | `unchecked`, notes `jev:<question>` |
 | Jev error, timeout, 4xx/5xx, malformed or partial answer, missing key | `unchecked`, notes `jev_unavailable` |
 
-`unchecked` drafts go to the human queue. The gate never sets `approved`; the operator still approves every send, and `can_send_email` re-checks placeholders and the compliance footer at send time. Tune the threshold on the first 30 labelled drafts (raise it if Jev passes drafts you would reject).
+`unchecked` drafts go to the human queue. The gate never sets `approved`; the operator still approves every send, and `can_send_email` re-checks placeholders and the compliance footer at send time.
+
+## Gate switch (`jev.gate_threshold`)
+
+| Setting | A check fails when |
+| --- | --- |
+| `0.6` (current) | a "right" question is below 0.6, or a "wrong" question is 0.6 or above (Jev leans to a problem) |
+| `0.8` (strict) | Jev is less than 80% sure the draft is fine: a "right" question below 0.8, or a "wrong" question above 0.2 |
+
+Any other value stops `load_config`; the Gate also treats an unknown value as strict. Eval (MARKEYE-88, 12 synthetic drafts: 6 good, 6 with one fault each, live Jev): `0.6` flagged 0 good and missed 0 bad in 3 runs; `0.8` flagged 3 good and missed 0 bad. Switch to `0.8` if Jev passes drafts you would reject. Re-run the eval with `.agents/tasks/jev_eval.py` (git-ignored, synthetic data only) after any change to the question wording.
 
 ## Reply rules
 

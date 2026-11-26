@@ -16,7 +16,7 @@ Contract: `run(record_id) -> StageResult{ok, data, cost, error}`; reads/writes v
 | Mailer | AgentMail |: |
 | Store | Airtable | Postgres (later) |
 | Notifier | Slack | stdout |
-| Gate (P2, `providers.gate: jev`) | rules first, then Jev (one Noul call, p >= `jev.gate_threshold`) | `gate_result=unchecked` (human queue) on error, timeout, missing key or low p |
+| Gate (P2, `providers.gate: jev`) | rules first, then Jev (one Noul call, judged by the `jev.gate_threshold` switch: 0.6 or 0.8, docs/jev.md) | `gate_result=unchecked` (human queue) on error, timeout, missing key or low p |
 | Reply triage (P2, `providers.replies: jev`) | keyword rules first, then Jev Choice | rules class on Jev failure; `human` below `jev.reply_min_confidence`; a rules opt-out always wins (docs/jev.md) |
 
 ## Data (Airtable)
