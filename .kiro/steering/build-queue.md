@@ -33,7 +33,7 @@ Reminder for every session: items 1, 1b, 2 and 11 were added by the operator on 
 ## Housekeeping
 
 - Done 2026-10-29: README rewritten (freeCodeCamp structure) and GitHub About text and topics updated; 14 fully empty rows deleted from Airtable `founders`; read-only `founders.batch` lookup column added (design.md Data section).
-- Linear not yet updated for the 2026-10-29 list load (the Linear connection was unavailable): add a comment on MARKEYE-22 with the item 5 numbers.
+- Linear updated for the 2026-10-29 list load: comment on MARKEYE-22 with the numbers.
 - Research budget before T13/T21: the research stage spends Tavily credits per company website (`limits.tavily_credits` 32 a day), so about 15 companies a day can be researched on the free plan.
 - Founder personal data retention: about 2,800 founders are stored; `data.retention_days` is 90 but no deletion job exists yet.
 - Operator still to do: delete the Render API key and remove `RENDER_API_KEY` from `.env`; rotate the Bright Data zone password and the Slack Verification Token.
