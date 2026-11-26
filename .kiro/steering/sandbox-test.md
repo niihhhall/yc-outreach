@@ -18,9 +18,11 @@ Rules while demo mode is on:
 - Add companies with `outreach intake-manual` (own company) or by pasting rows in Airtable. Load the YC list only when the operator says so.
 - Do not touch the other Render services (`alexreview-ai`, `omnichy-web`, `markeye-whatsapp-agent`, `codeverity-backend`).
 
-## Current state (2026-10-24)
+## Current state (2026-10-29)
 
-Live: `outreach-web` and `outreach-pipeline-worker` on Render, AgentMail webhook and Slack interactivity pointed at the web service. First end-to-end run on Markeye worked (draft, Slack approve, send, reply `interested`). No Temporal schedule exists.
+Live: `outreach-web` and `outreach-pipeline-worker` on Render, AgentMail webhook and Slack interactivity pointed at the web service. First end-to-end run on Markeye worked (draft, Slack approve, send, reply `interested`), and the Slack draft review checklist passed end to end (MARKEYE-92). No Temporal schedule exists.
+
+YC list loaded on the operator's order (2026-10-29): 1,457 active companies of the 2025 to 2027 batches at stage `intake`, plus 2,823 founders (2,807 with LinkedIn) read from the public YC pages only. Nothing was researched, drafted or sent. Applying the Schedule starts 5 of them per day, so do not run `outreach schedule apply` before go-live.
 
 Before go-live: offer, proof, sender, postal address, warmed domain, `markeye.space` SPF/DKIM (MARKEYE-33); remove the three sandbox switches from both Render services and redeploy; then `outreach schedule apply`.
 

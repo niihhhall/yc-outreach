@@ -27,12 +27,15 @@ Reminder for every session: items 1, 1b, 2 and 11 were added by the operator on 
 ## After the builds, in this order
 
 1. MARKEYE-33: the real offer, proof, sender, postal address, warmed sending domain, and `markeye.space` SPF (add `include:_spf.google.com`) and DKIM. The operator deferred this on purpose to the end.
-2. Go-live: remove `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD`, `SANDBOX_LEDGER` from both Render services and redeploy; run `outreach schedule apply`; load the YC list only when the operator says so.
-3. MARKEYE-79: make the repo public (history scan or a fresh repo).
+2. Go-live: remove `SANDBOX_EMAIL`, `SANDBOX_ALLOW_CLOUD`, `SANDBOX_LEDGER` from both Render services and redeploy; run `outreach schedule apply`. The YC list is ALREADY loaded (1,457 companies at intake, see item 5), so the first `daily_batch` after `schedule apply` starts `sequence.companies_per_day` (5) of them that same evening. Decide the order and the research budget before applying the Schedule.
+3. MARKEYE-79: make the repo public. Operator decision 2026-10-29: the very last step, after go-live. Checklist is a comment on MARKEYE-79 (rotate keys, remove the real Plyxl founder lines from two skill files, full-history secret scan, preferred route: a fresh public repo with one clean commit).
 
 ## Housekeeping
 
-- MARKEYE-86 (sandbox test) can be closed: the old cleanup step was replaced by the one-environment decision.
+- Done 2026-10-29: README rewritten (freeCodeCamp structure) and GitHub About text and topics updated; 14 fully empty rows deleted from Airtable `founders`; read-only `founders.batch` lookup column added (design.md Data section).
+- Linear not yet updated for the 2026-10-29 list load (the Linear connection was unavailable): add a comment on MARKEYE-22 with the item 5 numbers.
+- Research budget before T13/T21: the research stage spends Tavily credits per company website (`limits.tavily_credits` 32 a day), so about 15 companies a day can be researched on the free plan.
+- Founder personal data retention: about 2,800 founders are stored; `data.retention_days` is 90 but no deletion job exists yet.
 - Operator still to do: delete the Render API key and remove `RENDER_API_KEY` from `.env`; rotate the Bright Data zone password and the Slack Verification Token.
 
 ## What is already done (so nobody asks the operator again)
