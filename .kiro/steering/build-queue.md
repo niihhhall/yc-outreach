@@ -20,7 +20,7 @@ Reminder for every session: items 1, 1b, 2 and 11 were added by the operator on 
 | 6 | T21: ramp to 20 per day | MARKEYE-30 | After the demo works |
 | 7 | T19: Context.dev monitors (careers pages) | MARKEYE-28 | Idea: build after the offer |
 | 8 | Attio CRM adapter | MARKEYE-85 | DONE 2026-10-26 (done early on the operator's order): PR 31 merged as 6aeb5b3, deployed. Write-only view, OFF until `providers.crm: attio` is set and ATTIO_API_KEY is on both Render services |
-| 9 | Small follow-ups: past ISO return date and JevClient close, rare Temporal test flake | MARKEYE-83, MARKEYE-80 | Cleanup |
+| 9 | Small follow-ups: past ISO return date and JevClient close, rare Temporal test flake | MARKEYE-83, MARKEYE-80 | DONE 2026-10-29: PR 33 (a898b0a) and PR 34 (a77295c), both Alex 5/5. The flake was a hang inside the Temporal time-skipping test server; it is contained (60 s limit, one server per test, one rerun on a hang), root cause not found |
 | 10 | T20: social plugin (opt-in, off by default) | MARKEYE-29 | Most risk, late |
 | 11 | Memory setup: Agent Memory MCP (basic mode), save hook, decision log, chat export | MARKEYE-90 | DONE 2026-10-29 on the operator's order: `memory` MCP server (mcp-agent-memory 1.1.1, basic mode) in `~/.kiro/settings/mcp.json`, rule `.kiro/steering/memory.md`, hooks `.kiro/hooks/memory-save-on-stop.json` and `memory-handover-before-summary.json`, log `docs/decisions.md` |
 
