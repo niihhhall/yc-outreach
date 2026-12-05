@@ -349,6 +349,16 @@ def test_return_date_uses_an_explicit_year() -> None:
     assert return_date("back Dec 25", today) == date(2026, 12, 25)
 
 
+def test_return_date_ignores_a_past_dated_departure() -> None:
+    """MARKEYE-83: a date already passed ("away since 2026-09-01", "left Sep 1, 2026") is a
+    departure date, never a return date, whether ISO or with an explicit year."""
+    today = date(2026, 10, 23)
+    assert return_date("Away since 2026-09-01.", today) is None
+    assert return_date("left Sep 1, 2026", today) is None
+    assert return_date("away since 2026-09-01, back 2026-11-02", today) == date(2026, 11, 2)
+    assert return_date("back today, 2026-10-23", today) == date(2026, 10, 23)
+
+
 def test_return_date_ignores_a_recent_past_year_less_departure() -> None:
     today = date(2026, 10, 23)
     assert return_date("away from Oct 22", today) is None

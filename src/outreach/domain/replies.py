@@ -149,8 +149,10 @@ _MONTH_DAY: Final = re.compile(
 def return_date(text: str, today: date) -> date | None:
     """The return date of an out-of-office reply: an ISO date (2026-11-02) or "Month D[, YYYY]"
     (November 2nd; without a year, the next one on or after `today`, unless it passed within the
-    last 60 days: then it is a departure date and is ignored). With several dates (a departure
-    and a return) the latest wins, so we never contact early. Anything else -> None."""
+    last 60 days: then it is a departure date and is ignored). A dated day before `today` (ISO
+    or with an explicit year) is a departure date too and is ignored (MARKEYE-83). With several
+    dates (a departure and a return) the latest wins, so we never contact early. Anything else
+    -> None."""
     found: list[date] = []
     for m in _ISO_DATE.finditer(text):
         try:
@@ -173,7 +175,8 @@ def return_date(text: str, today: date) -> date | None:
                 break
             if year == today.year and (today - candidate).days <= _RECENT_PAST_DAYS:
                 break  # a departure date just passed ("away from Oct 22"), not next year
-    return max(found) if found else None
+    upcoming = [d for d in found if d >= today]  # a passed date is never a return date
+    return max(upcoming) if upcoming else None
 
 
 def address_of(header: str) -> str:
