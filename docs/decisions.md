@@ -5,7 +5,8 @@ One dated line per decision, newest first. Quotes are the operator's own words. 
 ## 2026-10-29
 
 - Memory setup (MARKEYE-90): "apply #6 as well". Done with the memory MCP server, the steering rule, two hooks and this file.
-- MARKEYE-80 (Temporal test hang): "fix #4".
+- MARKEYE-80 (Temporal test hang): "fix #4". PR 34 open, Alex 5/5, waiting for the operator's merge yes.
+- MARKEYE-83: "merge done". PR 33 merged as a898b0a.
 - MARKEYE-22 demo: research, offers, drafts and review wait for the operator: "please wait while I craft my offers ... just wait for further instructions".
 - Repo visibility: "I have already made this repo public". MARKEYE-79 (history scan, remove real Plyxl founder lines) stays at the end.
 - Review bots: "If Greptile is not answering, do not use it. Just use the existing ones that are answering, such as Alex". Earlier the same day: "don't use CodeRabbit right now; use Greptile instead".
