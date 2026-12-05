@@ -396,6 +396,18 @@ def test_retry_after_wait_is_capped() -> None:
     assert max(sleeps) <= 5.0
 
 
+def test_close_only_closes_a_client_it_owns() -> None:
+    """MARKEYE-83: an injected httpx client belongs to the caller; JevClient closes only the
+    client it created itself."""
+    injected = httpx.Client(transport=httpx.MockTransport(FakeJev()))
+    JevClient(KEY, client=injected).close()
+    assert not injected.is_closed
+    injected.close()
+    own = JevClient(KEY)
+    own.close()
+    assert own._client.is_closed  # the owned client is really closed
+
+
 class _BadVerdictJudge:
     """Returns a malformed verdict (probabilities is not a mapping) instead of raising."""
 

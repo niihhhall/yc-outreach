@@ -88,6 +88,7 @@ class JevClient:
         self._url = url
         self._model = model
         self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
+        self._owns_client = client is None  # an injected client belongs to the caller
         self._client = client or httpx.Client(timeout=httpx.Timeout(timeout_s, connect=5.0))
         self._policy = RetryPolicy(max_retries=max_retries, cap=5.0)
         # Retry-After can be hours: never hold the caller (a webhook lock) longer than the cap.
@@ -137,7 +138,9 @@ class JevClient:
         raise JudgeUnavailableError(f"jev unavailable: {reason}")
 
     def close(self) -> None:
-        self._client.close()
+        """Close the httpx client only if this JevClient created it (MARKEYE-83)."""
+        if self._owns_client:
+            self._client.close()
 
 
 class JevGate:
