@@ -65,7 +65,12 @@ from outreach.workflows.founder_sequence import FounderSequence
 from tests.conftest import REPO_CONFIG
 from tests.unit.test_temporal_contract import env_with
 
-pytestmark = [pytest.mark.temporal, pytest.mark.asyncio(loop_scope="module")]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.asyncio(loop_scope="module"),
+    # A hang (WorkflowHangError) is rerun once on a fresh server; any real failure is not.
+    pytest.mark.flaky(reruns=1, only_rerun=["WorkflowHangError"]),
+]
 
 SETTINGS = SequenceSettings(social_enabled=False, founder_gap_days=1, not_now_pause_days=30,
                             stop_classes=("not_interested", "unsubscribe"),
@@ -73,7 +78,9 @@ SETTINGS = SequenceSettings(social_enabled=False, founder_gap_days=1, not_now_pa
 FOUNDERS = ["f1", "f2", "f3"]
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
+# One time-skipping server per test (MARKEYE-80): a stuck server never carries over to the next
+# test, and the rerun of a hung test (pytestmark) gets a fresh one. Costs about 0.3 s per test.
+@pytest_asyncio.fixture(scope="function", loop_scope="module")
 async def wf_env() -> AsyncIterator[WorkflowEnvironment]:
     dest = Path(os.environ.get("TEMPORAL_TEST_SERVER_DIR")
                 or Path.home() / ".cache" / "temporal-test-server")  # fmt: skip
@@ -264,6 +271,23 @@ async def start(env: WorkflowEnvironment, queue: str, settings: SequenceSettings
     )  # fmt: skip
 
 
+class WorkflowHangError(AssertionError):
+    """The time-skipping test server stopped skipping time and a workflow never finished
+    (MARKEYE-80: about 1 run in 10 on Windows, also seen in CI). The test fails fast with this
+    error and is rerun once on a fresh server, instead of holding the suite until CI kills it."""
+
+
+RESULT_TIMEOUT_S = 60.0  # real seconds; a healthy test finishes in well under 5
+
+
+async def wait_result(handle: WorkflowHandle[Any, Any], timeout: float = RESULT_TIMEOUT_S) -> Any:
+    """`handle.result()` with a time limit (it lets the server skip workflow time)."""
+    try:
+        return await asyncio.wait_for(handle.result(), timeout)
+    except TimeoutError:
+        raise WorkflowHangError(f"workflow {handle.id} did not finish in {timeout:.0f}s") from None
+
+
 async def until(handle: WorkflowHandle[Any, Any], check: Callable[[SequenceState], bool],
                 timeout: float = 20.0) -> SequenceState:  # fmt: skip
     """Poll the `state` query (real time: the server only skips time while awaiting result)."""
@@ -309,7 +333,7 @@ async def test_manual_start_loads_settings(wf_env: WorkflowEnvironment) -> None:
         handle = await start(wf_env, queue, settings=None)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await handle.signal(FounderSequence.reply, "unsubscribe")
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.names()[0] == ACT_LOAD_SETTINGS
     assert (result.status, result.stop_reason) == ("stopped", "reply:unsubscribe")
 
@@ -321,7 +345,7 @@ async def test_social_step_runs_only_when_enabled(wf_env: WorkflowEnvironment) -
         handle = await start(wf_env, queue, settings=social)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await approve_all(handle, fakes)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert [a.founder_id for n, a in fakes.calls if n == ACT_SOCIAL_STEP] == FOUNDERS
 
@@ -334,7 +358,7 @@ async def _first_send_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: 
         await approve_all(handle, fakes)
         await until(handle, lambda s: len(s.sent) == 1 and s.status == "waiting")
         await handle.signal(FounderSequence.reply, reply)
-        return await handle.result()
+        return await wait_result(handle)
 
 
 @pytest.mark.parametrize("reply", ["not_interested", "unsubscribe"])
@@ -381,7 +405,7 @@ async def test_not_now_pauses_30_days(wf_env: WorkflowEnvironment) -> None:
         assert abs(until_at - (signaled + timedelta(days=30))) < timedelta(minutes=1)
         await wf_env.sleep(timedelta(days=29))
         await until(handle, lambda s: len(s.sent) >= 2)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert fakes.sends() == FOUNDERS
     assert datetime.fromisoformat(result.sent["f2"]) >= until_at
@@ -393,7 +417,7 @@ async def test_stop_before_approval_sends_nothing(wf_env: WorkflowEnvironment) -
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await handle.signal(FounderSequence.reply, "unsubscribe")
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "stopped"
     assert fakes.sends() == []
 
@@ -404,7 +428,7 @@ async def test_non_retryable_error_fails_without_retry(wf_env: WorkflowEnvironme
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
         with pytest.raises(WorkflowFailureError):
-            await handle.result()
+            await wait_result(handle)
     assert fakes.names().count(ACT_RESEARCH) == 1
     assert ACT_EMAIL_FIND not in fakes.names()
     (alert,) = fakes.alerts()
@@ -417,7 +441,7 @@ async def test_retry_policy_three_attempts(wf_env: WorkflowEnvironment) -> None:
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
         with pytest.raises(WorkflowFailureError):
-            await handle.result()
+            await wait_result(handle)
     assert fakes.names().count(ACT_RESEARCH) == 3
     flaky = Fakes(research_fail=2)
     async with running(wf_env, flaky) as queue:
@@ -434,7 +458,7 @@ async def test_transient_block_retries_same_founder_next_day(wf_env: WorkflowEnv
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await approve_all(handle, fakes)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == ["f1", "f1", "f2", "f3"]
     assert set(result.sent) == {"f1", "f3"}
     assert result.blocked == {"f2": ["suppressed"]}
@@ -450,7 +474,7 @@ async def test_reverify_skipped_retries_same_founder_later(wf_env: WorkflowEnvir
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
         await approve_all(handle, fakes)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == ["f1", "f1", "f2", "f3"]
     assert set(result.sent) == set(FOUNDERS)
     assert result.blocked == {}
@@ -469,7 +493,7 @@ async def _lock_held_then_reply(env: WorkflowEnvironment, fakes: Fakes, reply: s
             await asyncio.sleep(0.05)
         await handle.signal(FounderSequence.reply, reply)
         signaled = await env.get_current_time()
-        return await handle.result(), signaled
+        return await wait_result(handle), signaled
 
 
 @pytest.mark.parametrize("reply", ["unsubscribe", "interested"])
@@ -566,11 +590,11 @@ async def test_replay_is_deterministic(wf_env: WorkflowEnvironment) -> None:
         await eventually(lambda: fakes.revised() == ["d-f1"])
         await handle.signal(FounderSequence.review, "d-f1")
         await approve_all(handle, fakes)
-        await handle.result()
+        await wait_result(handle)
         batch = await wf_env.client.start_workflow(
             DailyBatch.run, DailyBatchInput(), id=f"daily-batch-{uuid.uuid4()}", task_queue=queue
         )
-        await batch.result()
+        await wait_result(batch)
     replayer = Replayer(workflows=[FounderSequence, DailyBatch])
     for h in (handle, batch):
         await replayer.replay_workflow(await h.fetch_history())
@@ -611,7 +635,7 @@ async def test_review_waits_per_founder_and_sends_in_pitch_order(
         assert fakes.sends() == ["f1"]
         fakes.ready.update({"f2", "f3"})
         await handle.signal(FounderSequence.review, "d-f2")
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert fakes.sends() == FOUNDERS
     assert all(b - a >= timedelta(days=1) for a, b in itertools.pairwise(_times(result)))
@@ -633,7 +657,7 @@ async def test_late_approval_after_the_gap_is_sent_not_passed_over(
         assert fakes.sends() == ["f1"]
         fakes.ready.update({"f2", "f3"})
         await handle.signal(FounderSequence.review, "d-f2")
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert result.blocked == {}
     t = _times(result)
@@ -656,7 +680,7 @@ async def test_reject_holds_next_founder_then_redraft_and_approve_sends(
         await eventually(lambda: fakes.revised() == ["d-f1"])
         fakes.ready.add("f1")
         await handle.signal(FounderSequence.review, "d-f1")
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert result.status == "completed"
 
@@ -767,7 +791,7 @@ async def test_no_draft_founder_alerts_once_and_keeps_waiting(
         fakes.alert_fail_kinds = {"review_blocked"}
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert fakes.sends() == FOUNDERS
     (blocked,) = fakes.kinds("review_blocked")
@@ -788,7 +812,7 @@ async def test_stop_answers_queued_revisions(wf_env: WorkflowEnvironment) -> Non
         await handle.signal(FounderSequence.revise, "d-f3")
         await asyncio.sleep(0.2)
         fakes.revise_hold.set()
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "stopped"
     assert fakes.revised() == ["d-f1"]
     assert sorted(fakes.revise_failures()) == ["d-f2", "d-f3"]
@@ -804,7 +828,7 @@ async def test_recheck_failed_alerts_and_keeps_waiting(wf_env: WorkflowEnvironme
     fakes.ready.update({"f2", "f3"})
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert result.status == "completed"
     (blocked,) = fakes.kinds("review_blocked")
@@ -824,7 +848,7 @@ async def test_existing_tests_wait_for_awaiting_approval_with_default_fake(
         await asyncio.sleep(0.2)
         assert fakes.sends() == []
         await approve_all(handle, fakes)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert result.approved is True
 
@@ -837,7 +861,7 @@ async def test_pause_during_review_wait_holds_the_send(wf_env: WorkflowEnvironme
         await handle.signal(FounderSequence.reply, "not_now")
         signaled = await wf_env.get_current_time()
         await approve_all(handle, fakes)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert datetime.fromisoformat(result.sent["f1"]) >= signaled + timedelta(days=30)
 
@@ -849,7 +873,7 @@ async def test_poll_picks_up_airtable_tick_without_signal(wf_env: WorkflowEnviro
         await until(handle, lambda s: s.status == "awaiting_approval")
         waited = await wf_env.get_current_time()
         fakes.ready.update(FOUNDERS)  # ticked in Airtable: no signal at all
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     sent = datetime.fromisoformat(result.sent["f1"])
     assert timedelta(hours=5) <= sent - waited <= timedelta(hours=7)
@@ -862,7 +886,7 @@ async def test_review_timeout_blocks_founder_and_moves_on(wf_env: WorkflowEnviro
         handle = await start(wf_env, queue)
         await until(handle, lambda s: s.status == "awaiting_approval")
         waited = await wf_env.get_current_time()
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.blocked == {"f1": ["review_timeout"]}
     assert fakes.sends() == ["f2", "f3"]
     # `waited` is read a moment after the wait began: allow a minute of clock slack
@@ -898,7 +922,7 @@ async def test_pause_after_passing_recheck_rechecks_before_send(
         await handle.signal(FounderSequence.reply, "not_now")  # while review_state runs
         await asyncio.sleep(0.2)
         hold.set()
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert _f1_reviews_before_sends(fakes) == [["approved", "recheck_failed", "approved"]]
     assert result.status == "completed"
@@ -910,7 +934,7 @@ async def test_lock_retry_rechecks_before_send(wf_env: WorkflowEnvironment) -> N
     fakes.ready.update({"f2", "f3"})
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == ["f1", *FOUNDERS]
     assert _f1_reviews_before_sends(fakes) == [["approved"], ["recheck_failed", "approved"]]
     assert result.status == "completed"
@@ -926,7 +950,7 @@ async def test_review_timeout_resets_the_lock_waits_for_the_next_founder(
     fakes.ready.update({"f2", "f3"})
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert result.blocked == {"f1": ["review_timeout"]}
     assert fakes.sends() == ["f1", *["f2"] * (LOCK_RETRY_MAX + 1), "f3"]
@@ -946,7 +970,7 @@ async def test_wake_up_during_review_state_read_is_not_lost(wf_env: WorkflowEnvi
         await asyncio.sleep(0.2)
         released = await wf_env.get_current_time()
         hold.set()
-        result = await handle.result()
+        result = await wait_result(handle)
     assert fakes.sends() == FOUNDERS
     assert datetime.fromisoformat(result.sent["f1"]) - released < timedelta(hours=1)
 
@@ -960,7 +984,7 @@ async def test_closed_founder_goes_through_the_sender(wf_env: WorkflowEnvironmen
     fakes.ready.update({"f1", "f3"})
     async with running(wf_env, fakes) as queue:
         handle = await start(wf_env, queue)
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "completed"
     assert fakes.sends() == FOUNDERS
     assert result.blocked == {"f2": ["nothing_to_send"]}
@@ -985,7 +1009,7 @@ async def test_revise_while_closing_for_a_queued_draft_is_answered_once(
         await handle.signal(FounderSequence.revise, "d-f2")  # already queued
         await asyncio.sleep(0.2)
         fakes.revise_hold.set()
-        result = await handle.result()
+        result = await wait_result(handle)
     assert result.status == "stopped"
     assert fakes.revise_failures() == ["d-f2"]
     details = [a.detail for a in fakes.kinds("stage_failed")]

@@ -34,6 +34,7 @@ dev = [
     "pre-commit==4.7.0",
     "pytest==9.1.1",
     "pytest-asyncio==1.4.0",
+    "pytest-rerunfailures==16.7",
     "ruff==0.17.1",
     "types-pyyaml==6.0.12.20260906",
 ]
