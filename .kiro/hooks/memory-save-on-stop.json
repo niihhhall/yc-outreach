@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Save decisions at the end of a turn",
+      "trigger": "Stop",
+      "description": "MARKEYE-90 step 3: remind the agent to save after a turn that changed state.",
+      "action": {
+        "type": "agent",
+        "prompt": "If this turn changed state (an operator decision, a merge, a deploy, Airtable or Linear changes), make sure the decision is in docs/decisions.md (one dated line, operator's words) and call memory_append_session with a short summary of durable decisions. Never store founder data, replies or secret values. If nothing changed, do nothing."
+      }
+    }
+  ]
+}

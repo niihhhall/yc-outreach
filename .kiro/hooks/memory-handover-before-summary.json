@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Handover note before a chat summary",
+      "trigger": "PreCompact",
+      "description": "MARKEYE-90 step 6: before Kiro summarizes the chat, save what a new session would need.",
+      "action": {
+        "type": "agent",
+        "prompt": "The chat is about to be summarized. Before it is: (1) make sure .kiro/steering/build-queue.md and the Linear issue for the current work hold the current state, what is open, what the operator deferred and why, and what the operator already provided (names only, never secret values); commit and push doc changes to main. (2) Add any new operator decision as one dated line to docs/decisions.md, quoting the operator's words. (3) Call memory_append_session with a short summary of durable decisions only (no founder data, no replies, no keys)."
+      }
+    }
+  ]
+}
