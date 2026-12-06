@@ -4,7 +4,7 @@ One dated line per decision, newest first. Quotes are the operator's own words. 
 
 ## 2026-10-29
 
-- Company profile and signals (funding type, what they do, hiring, funding, scaling, social, a short note for the email): "You can build this, but only for all 2027 batches ... for a test run". Tavily and Exa credits allowed; the operator offers other tools (Firecrawl, TinyFish, open-source scrapers) on request. Done for the 21 companies of the 2027 batches; LinkedIn posts not read (no scraping behind a login).
+- Company profile and signals (funding type, what they do, hiring, funding, scaling, social, a short note for the email): "You can build this, but only for all 2027 batches ... for a test run". Tavily and Exa credits allowed; the operator offers other tools (Firecrawl, TinyFish, open-source scrapers) on request. Done for the 21 companies of the 2027 batches; LinkedIn posts not read (no scraping behind a login). Then "add this to the founders table": 11 read-only lookup columns on `founders`.
 - Job outreach (operator's own GTM internship or junior role): target YC founders "that are hiring" and those "not hiring" (VC funded, "they will need intern or junior role persons"), "after this ... target agencies, like the GTM agencies". 3 groups (GTM role posted, hiring other roles, not hiring). Steps 1 and 2 (hiring and remote columns, read the YC jobs pages): operator said "yes"; done, nothing sent.
 - Memory setup (MARKEYE-90): "apply #6 as well". Done with the memory MCP server, the steering rule, two hooks and this file.
 - MARKEYE-80 (Temporal test hang): "fix #4", then "merge it". PR 34 merged as a77295c.
