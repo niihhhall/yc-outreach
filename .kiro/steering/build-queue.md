@@ -24,6 +24,13 @@ Reminder for every session: items 1, 1b, 2 and 11 were added by the operator on 
 | 10 | T20: social plugin (opt-in, off by default) | MARKEYE-29 | Most risk, late |
 | 11 | Memory setup: Agent Memory MCP (basic mode), save hook, decision log, chat export | MARKEYE-90 | DONE 2026-10-29 on the operator's order: `memory` MCP server (mcp-agent-memory 1.1.1, basic mode) in `~/.kiro/settings/mcp.json`, rule `.kiro/steering/memory.md`, hooks `.kiro/hooks/memory-save-on-stop.json` and `memory-handover-before-summary.json`, log `docs/decisions.md` |
 
+## Job outreach (operator's own GTM internship or junior role, 2026-10-29)
+
+Goal: pitch YC founders who are hiring and those who are not, then GTM agencies (docs/decisions.md). Steps 1 and 2 DONE 2026-10-29 (read and label only, nothing sent), script `.agents/tasks/hiring_label.py` (git-ignored, resumable, 1 YC page a second):
+- Airtable `companies`: new columns hiring, remote, open_jobs, gtm_jobs, intern_jobs, gtm_roles, jobs_url, jobs_checked_at; `founders`: read-only lookups hiring, remote, gtm_jobs, intern_jobs (design.md).
+- Result on 1,457 companies: 448 hiring, all 448 jobs pages read (0 unreadable). Group A (GTM role open) 172 companies, 310 GTM roles, 32 of them remote; 66 companies with an internship open, 37 of them also GTM. Group B (hiring, no GTM role) 276. Group C (not hiring) 1,008.
+- Next (waiting on the operator): one offer line per group, then drafts in demo mode. Agencies need a non-YC source. Real sends need go-live (MARKEYE-33).
+
 ## After the builds, in this order
 
 1. MARKEYE-33: the real offer, proof, sender, postal address, warmed sending domain, and `markeye.space` SPF (add `include:_spf.google.com`) and DKIM. The operator deferred this on purpose to the end.
