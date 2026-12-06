@@ -4,6 +4,7 @@ One dated line per decision, newest first. Quotes are the operator's own words. 
 
 ## 2026-10-29
 
+- Job outreach (operator's own GTM internship or junior role): target YC founders "that are hiring" and those "not hiring" (VC funded, "they will need intern or junior role persons"), "after this ... target agencies, like the GTM agencies". Proposed 3 groups (GTM role posted, hiring other roles, not hiring) and `hiring` and `remote` columns; waiting for the operator's go. Nothing sent.
 - Memory setup (MARKEYE-90): "apply #6 as well". Done with the memory MCP server, the steering rule, two hooks and this file.
 - MARKEYE-80 (Temporal test hang): "fix #4", then "merge it". PR 34 merged as a77295c.
 - MARKEYE-83: "merge done". PR 33 merged as a898b0a.
